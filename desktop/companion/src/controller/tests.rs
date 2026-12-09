@@ -1,0 +1,2061 @@
+use super::*;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
+use std::sync::mpsc;
+use std::time::Instant;
+
+fn seed(target: &str) -> String {
+    format!(
+        "# do not rewrite on restore\nversion = 1\nrevision = 7\n[last_confirmed]\nshader_path = '/missing/seed.glsl'\nshader_source = 'seed'\nselected_output = {target}\n"
+    )
+}
+
+fn quiet_fixture(root: &Path) -> Controller {
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    Controller::new(bin, root.into(), root.join("config"), Default::default())
+}
+
+#[test]
+fn quiet_persists_without_a_confirmed_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    assert!(!c.dir.exists() && c.quiet() == Quiet::Off);
+    assert!(c.work(Job(1, Action::SetQuiet(true), 0)).is_ok());
+    assert!(crate::quiet::enabled(&c.dir).unwrap());
+    assert!(!c.dir.join(store::PROFILE_FILENAME).exists());
+    drop(c);
+
+    let mut c = quiet_fixture(root);
+    assert_eq!(c.quiet(), Quiet::On);
+    assert!(c.work(Job(1, Action::LoginRestore, 0)).is_ok());
+    assert!(c.work(Job(2, Action::SetQuiet(false), 0)).is_ok());
+    assert!(!crate::quiet::enabled(&c.dir).unwrap());
+    assert!(!c.dir.join(store::PROFILE_FILENAME).exists() && !root.join("pid").exists());
+}
+
+#[test]
+fn quiet_saves_before_teardown_and_exit_requires_explicit_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let c = quiet_fixture(root);
+    let dir = c.dir.clone();
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let saved = seed("'test-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    fs::write(&disk, &saved).unwrap();
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || c.run(incoming, |r| reports.send(r).unwrap()));
+    let step = |id, action, epoch| {
+        jobs.send(Job(id, action, epoch)).unwrap();
+        responses.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    assert!(step(1, Action::Restore, 0).playback == Playback::Running);
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    let process = Path::new("/proc").join(&pid);
+    let unchanged = step(2, Action::SetQuiet(false), 0);
+    assert_eq!(unchanged.quiet_epoch, 0);
+    assert!(
+        unchanged.quiet == Quiet::Off
+            && unchanged.playback == Playback::Running
+            && process.exists()
+    );
+
+    let on = step(3, Action::SetQuiet(true), 0);
+    assert!(on.quiet == Quiet::On && on.playback == Playback::Paused && !on.retry);
+    assert!(crate::quiet::enabled(&dir).unwrap() && !process.exists());
+    assert!(
+        step(4, Action::Resume, on.quiet_epoch)
+            .text
+            .starts_with("Turn off Quiet")
+    );
+    let off = step(5, Action::SetQuiet(false), on.quiet_epoch);
+    assert!(off.quiet == Quiet::Off && off.playback == Playback::Paused);
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert!(step(6, Action::Resume, off.quiet_epoch).playback == Playback::Running);
+    assert_ne!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
+fn quiet_restart_loads_draft_and_clears_parked_retry_instead_of_replaying_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let saved = seed("{policy = 'all'}") + "brightness = 27\n";
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, &saved).unwrap();
+    fs::write(root.join("absent"), "").unwrap();
+    let shader = root.join("new.glsl");
+    fs::write(&shader, "new source").unwrap();
+    let apply = || {
+        Action::Apply(
+            ShaderSource::Library(shader.clone()),
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            100,
+        )
+    };
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    assert!(c.work(Job(2, apply(), 0)).unwrap().contains("Waiting"));
+    assert!(c.waiting.is_some() && c.retry);
+    c.work(Job(3, Action::SetQuiet(true), 0)).unwrap();
+    assert!(c.waiting.is_none() && !c.retry);
+    fs::remove_file(root.join("absent")).unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    for action in [apply(), Action::Resume, Action::Retry] {
+        assert!(
+            c.work(Job(4, action, 1))
+                .unwrap_err()
+                .starts_with("Turn off Quiet")
+        );
+    }
+    drop(c);
+
+    for startup in [Action::Restore, Action::LoginRestore, Action::LoadDraft] {
+        let mut c = quiet_fixture(root);
+        assert_eq!(c.quiet(), Quiet::On);
+        c.work(Job(1, startup, 0)).unwrap();
+        assert_eq!(
+            c.restored.take().unwrap().5,
+            Path::new("/missing/seed.glsl")
+        );
+        assert_eq!(c.restored_brightness, Some(27));
+        assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    }
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::Restore, 0)).unwrap();
+    c.work(Job(2, Action::SetQuiet(false), 0)).unwrap();
+    c.work(Job(3, Action::Retry, 1)).unwrap();
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+    assert!(
+        c.work(Job(4, apply(), 1))
+            .unwrap()
+            .contains("Confirmed new")
+    );
+}
+
+#[test]
+fn quiet_persistence_errors_reconcile_visible_on_and_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = quiet_fixture(tmp.path());
+    private_dir(&c.dir).unwrap();
+    fs::write(c.dir.join(store::PROFILE_FILENAME), seed("'test-output'")).unwrap();
+    c.work(Job(1, Action::Restore, 0)).unwrap();
+    assert!(
+        c.set_quiet_with(true, |_, _| Err(io::Error::other("write failed")))
+            .is_err()
+    );
+    assert!(c.quiet() == Quiet::Off && c.renderer.is_some());
+    for (enable, state) in [(true, Quiet::On), (false, Quiet::Off)] {
+        let why = c
+            .set_quiet_with(enable, |dir, enable| {
+                crate::quiet::set_enabled(dir, enable)?;
+                Err(io::Error::other("injected directory sync failure"))
+            })
+            .unwrap_err();
+        assert!(why.starts_with("Could not save Quiet mode:"));
+        assert!(why.contains(state.status()));
+        assert_eq!(c.quiet(), state);
+        assert!(c.renderer.is_none());
+        assert_eq!(crate::quiet::enabled(&c.dir).unwrap(), enable);
+    }
+}
+
+#[test]
+fn quiet_stops_both_controllers_on_one_profile_and_reports_repair_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let primary_root = root.join("first-display");
+    let peer_root = root.join("other-display");
+    fs::create_dir(&primary_root).unwrap();
+    fs::create_dir(&peer_root).unwrap();
+    let primary = quiet_fixture(&primary_root);
+    let dir = primary.dir.clone();
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let saved = seed("'test-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    fs::write(&disk, &saved).unwrap();
+    let fixture = quiet_fixture(&peer_root);
+    let peer = Controller::new(
+        fixture.bin,
+        peer_root.clone(),
+        dir.clone(),
+        Default::default(),
+    );
+    let start = |c: Controller| {
+        let (jobs, incoming) = mpsc::channel();
+        let (reports, response) = mpsc::channel();
+        let worker = std::thread::spawn(move || c.run(incoming, |r| reports.send(r).unwrap()));
+        jobs.send(Job(1, Action::Restore, 0)).unwrap();
+        let report = response.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(report.playback == Playback::Running);
+        (jobs, response, worker)
+    };
+    let (one, from_one, first) = start(primary);
+    let (two, from_two, other) = start(peer);
+    let first_pid = fs::read_to_string(primary_root.join("pid")).unwrap();
+    let other_pid = fs::read_to_string(peer_root.join("pid")).unwrap();
+    let recv = |rx: &mpsc::Receiver<Report>| rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    one.send(Job(2, Action::SetQuiet(true), 0)).unwrap();
+    assert_eq!(recv(&from_one).quiet, Quiet::On);
+    let notice = recv(&from_two);
+    assert!(notice.quiet_event && notice.quiet == Quiet::On && notice.id == 1);
+    assert!(notice.playback == Playback::Paused && !notice.retry);
+    for pid in [&first_pid, &other_pid] {
+        assert!(!Path::new("/proc").join(pid).exists());
+    }
+    one.send(Job(3, Action::SetQuiet(false), 1)).unwrap();
+    let off = recv(&from_one);
+    let peer_off = recv(&from_two);
+    assert!(off.quiet == Quiet::Off && peer_off.quiet == Quiet::Off && peer_off.quiet_event);
+    assert!(off.playback == Playback::Paused && peer_off.playback == Playback::Paused);
+
+    let record = dir.join(crate::quiet::FILENAME);
+    fs::write(&record, b"bad").unwrap();
+    assert_eq!(recv(&from_one).quiet, Quiet::Unavailable);
+    assert_eq!(recv(&from_two).quiet, Quiet::Unavailable);
+    assert!(
+        from_two.recv_timeout(QUIET_POLL * 3).is_err(),
+        "repeated unreadable state churned"
+    );
+    fs::write(&record, b"off\n").unwrap();
+    assert_eq!(recv(&from_one).quiet, Quiet::Off);
+    let repaired = recv(&from_two);
+    assert!(repaired.quiet_event && repaired.quiet == Quiet::Off);
+    assert_eq!(
+        fs::read_to_string(primary_root.join("pid")).unwrap(),
+        first_pid
+    );
+    assert_eq!(
+        fs::read_to_string(peer_root.join("pid")).unwrap(),
+        other_pid
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+    drop((one, two));
+    first.join().unwrap();
+    other.join().unwrap();
+}
+
+#[test]
+fn quiet_missed_cycle_stops_old_wallpaper_and_rejects_stale_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let c = quiet_fixture(root);
+    crate::quiet::set_enabled(&c.dir, true).unwrap();
+    crate::quiet::set_enabled(&c.dir, false).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, seed("'test-output'")).unwrap();
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::Restore, 0)).unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    let old_record = c.quiet.identity;
+    crate::quiet::set_enabled(&c.dir, true).unwrap();
+    crate::quiet::set_enabled(&c.dir, false).unwrap();
+
+    let stale = c.work(Job(2, Action::Retry, 0)).unwrap_err();
+    assert!(stale.starts_with("Quiet mode changed"));
+    assert_eq!(c.quiet(), Quiet::Off);
+    assert_ne!(
+        c.quiet.identity, old_record,
+        "missed cycle kept old identity"
+    );
+    assert!(!Path::new("/proc").join(&pid).exists() && !c.retry && c.paused);
+    assert!(c.work(Job(3, Action::Resume, 0)).is_err());
+    c.work(Job(4, Action::Resume, 1)).unwrap();
+    assert_ne!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+}
+
+#[test]
+fn quiet_interrupts_a_stalled_renderer_handshake_without_waiting_for_timeout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let c = quiet_fixture(root);
+    let dir = c.dir.clone();
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let saved = seed("'test-output'");
+    fs::write(&disk, &saved).unwrap();
+    fs::write(root.join("hold-ready"), "").unwrap();
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || c.run(incoming, |r| reports.send(r).unwrap()));
+    jobs.send(Job(1, Action::Restore, 0)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !root.join("at-ready").exists() {
+        assert!(Instant::now() < deadline, "fixture never blocked startup");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    crate::quiet::set_enabled(&dir, true).unwrap();
+    let result = responses.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(result.id == 1 && result.quiet == Quiet::On && !result.retry);
+    assert!(!Path::new("/proc").join(pid).exists());
+    assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
+fn quiet_stops_apply_before_a_held_profile_write_settles() {
+    interrupted_save(false, false, SaveInterrupt::Quiet);
+}
+
+#[test]
+fn quiet_revokes_a_replacement_before_its_held_save_succeeds() {
+    interrupted_save(true, false, SaveInterrupt::Quiet);
+}
+
+#[test]
+fn failed_held_replacement_does_not_restore_until_explicit_resume() {
+    interrupted_save(true, true, SaveInterrupt::Quiet);
+}
+
+#[test]
+fn output_loss_retires_the_renderer_before_its_held_save_succeeds() {
+    interrupted_save(true, false, SaveInterrupt::OutputLost);
+}
+
+#[test]
+fn shutdown_reaps_playback_but_a_detached_writer_keeps_the_gate_until_settlement() {
+    interrupted_save(false, false, SaveInterrupt::Shutdown);
+}
+
+#[test]
+fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_root = tmp.path().join("a");
+    let b_root = tmp.path().join("b");
+    fs::create_dir(&a_root).unwrap();
+    fs::create_dir(&b_root).unwrap();
+    let a = quiet_fixture(&a_root);
+    let dir = a.dir.clone();
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let prior = seed("'test-output'");
+    fs::write(&disk, &prior).unwrap();
+    let b_bin = quiet_fixture(&b_root).bin;
+    let mut b = Controller::new(b_bin, b_root.clone(), dir.clone(), Default::default());
+    b.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    assert_eq!(b.saved.as_ref().unwrap().revision, 7);
+    assert!(b.renderer.is_none() && !b_root.join("pid").exists());
+
+    let a_shader = a_root.join("a.glsl");
+    let b_shader = b_root.join("b.glsl");
+    fs::write(&a_shader, "A candidate").unwrap();
+    fs::write(&b_shader, "B candidate").unwrap();
+    let apply = |shader, audio| {
+        Action::Apply(
+            ShaderSource::Library(shader),
+            DisplayTarget::Named("test-output".into()),
+            Default::default(),
+            audio,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            store::FULL_BRIGHTNESS,
+        )
+    };
+    let timeout = Duration::from_secs(5);
+
+    std::thread::scope(|scope| {
+        let (jobs, incoming) = mpsc::channel();
+        let (reports, replies) = mpsc::channel();
+        let a_worker = scope.spawn(move || {
+            a.run(incoming, |r| {
+                let _ = reports.send(r);
+            })
+        });
+        let reply = || replies.recv_timeout(timeout).expect("A controller report");
+        jobs.send(Job(1, Action::LoadDraft, 0)).unwrap();
+        let loaded = reply();
+        assert!(loaded.id == 1 && loaded.quiet == Quiet::Off && loaded.restored.is_some());
+
+        let (entered, held) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let _hook = store::test_hooks::before_next_replace(&dir, move || {
+            entered.send(()).map_err(io::Error::other)?;
+            blocked
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(io::Error::other)
+        });
+        jobs.send(Job(2, apply(a_shader, AudioMode::Off), loaded.quiet_epoch))
+            .unwrap();
+        held.recv_timeout(timeout)
+            .expect("A writer held before rename, after READY");
+        let a_pid = fs::read_to_string(a_root.join("pid")).unwrap();
+        assert!(Path::new("/proc").join(&a_pid).exists());
+        assert_eq!(
+            fs::read_to_string(a_root.join("source")).unwrap(),
+            "A candidate"
+        );
+        assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+
+        crate::quiet::set_enabled(&dir, true).unwrap();
+        let a_on = reply();
+        assert!(a_on.id == 2 && a_on.quiet_event && a_on.quiet == Quiet::On);
+        assert!(!Path::new("/proc").join(&a_pid).exists());
+        assert!(b.refresh_quiet().is_some() && b.quiet() == Quiet::On);
+        let b_on_epoch = b.quiet.epoch;
+        crate::quiet::set_enabled(&dir, false).unwrap();
+        let a_off = reply();
+        assert!(a_off.id == 2 && a_off.quiet_event && a_off.quiet == Quiet::Off);
+        assert!(b.refresh_quiet().is_some() && b.quiet() == Quiet::Off);
+        let epoch = b.quiet.epoch;
+        assert!(epoch > b_on_epoch && a_off.quiet_epoch > a_on.quiet_epoch);
+        assert_eq!(b.saved.as_ref().unwrap().revision, 7);
+        assert!(!b.paused && !b.recovery && b.renderer.is_none());
+        assert_eq!(fs::read_to_string(&disk).unwrap(), prior);
+
+        let result = b.work(Job(
+            2,
+            apply(b_shader.clone(), AudioMode::SystemPlayback),
+            epoch,
+        ));
+        let spawned = b_root.join("pid").exists();
+        assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+        assert_eq!(fs::read_to_string(&disk).unwrap(), prior);
+        release.send(()).unwrap();
+        let settled = reply();
+        assert!(settled.id == 2 && !settled.quiet_event && settled.quiet == Quiet::Off);
+        assert!(settled.playback != Playback::Running && settled.confirmed_apply.is_none());
+        let winner = store::load(&dir).unwrap().unwrap();
+        assert_eq!(winner.revision, 8);
+        assert_eq!(winner.profile.shader_source, "A candidate");
+        assert_eq!(fs::read_to_string(a_root.join("pid")).unwrap(), a_pid);
+        drop(jobs);
+        a_worker.join().unwrap();
+
+        assert!(!spawned, "B spawned before A settled: {result:?}");
+        let blocked = result.unwrap_err();
+        assert!(blocked.starts_with("Another wallpaper transaction"));
+        eprintln!(
+            "B Library Apply at Quiet-Off epoch {epoch} while A was held: {blocked} No B PID; only A committed revision 8."
+        );
+        assert!(b.waiting.is_none());
+        b.work(Job(3, Action::Retry, epoch)).unwrap();
+        assert!(
+            !b_root.join("pid").exists(),
+            "Retry replayed rejected Apply"
+        );
+        assert_eq!(store::load(&dir).unwrap(), Some(winner));
+
+        // A new, explicit Apply on the refreshed draft can now start and save.
+        assert!(
+            b.work(Job(4, apply(b_shader, AudioMode::SystemPlayback), epoch))
+                .unwrap()
+                .contains("revision 9")
+        );
+        assert_eq!(
+            fs::read_to_string(b_root.join("source")).unwrap(),
+            "B candidate"
+        );
+        let b_pid = fs::read_to_string(b_root.join("pid")).unwrap();
+        drop(b);
+        assert!(!Path::new("/proc").join(&b_pid).exists());
+    });
+}
+
+#[test]
+fn gate_precedes_apply_validation_and_restore_but_not_draft_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    fs::write(c.dir.join(store::PROFILE_FILENAME), seed("'test-output'")).unwrap();
+    let gate = PlaybackGate::acquire(&c.dir).unwrap();
+    assert!(c.work(Job(1, Action::LoadDraft, 0)).is_ok());
+    assert!(c.work(Job(2, Action::Retry, 0)).is_ok());
+    let invalid = || {
+        Action::Apply(
+            ShaderSource::Library(root.join("missing.glsl")),
+            DisplayTarget::Named("-invalid".into()),
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            store::FULL_BRIGHTNESS,
+        )
+    };
+    for action in [
+        invalid(),
+        Action::Resume,
+        Action::Restore,
+        Action::LoginRestore,
+    ] {
+        assert!(
+            c.work(Job(3, action, 0))
+                .unwrap_err()
+                .starts_with("Another wallpaper transaction")
+        );
+    }
+    assert!(c.defer_restore && c.waiting.is_none() && !root.join("pid").exists());
+    drop(gate);
+    assert_eq!(
+        c.work(Job(4, invalid(), 0)).unwrap_err(),
+        "Expected one literal output name."
+    );
+    assert!(
+        c.work(Job(5, Action::Resume, 0))
+            .unwrap()
+            .starts_with("Restored seed")
+    );
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    let gate = PlaybackGate::acquire(&c.dir).unwrap();
+    assert!(
+        c.work(Job(6, Action::Retry, 0))
+            .unwrap_err()
+            .starts_with("Another wallpaper transaction")
+    );
+    assert!(Path::new("/proc").join(&pid).exists());
+    assert!(c.work(Job(7, Action::Pause, 0)).is_ok());
+    assert!(!Path::new("/proc").join(pid).exists());
+    drop(gate);
+}
+
+#[derive(Clone, Copy)]
+enum SaveInterrupt {
+    Quiet,
+    OutputLost,
+    Shutdown,
+}
+
+fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let c = quiet_fixture(root);
+    let stop = c.stop.clone();
+    let dir = c.dir.clone();
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let saved = seed("'test-output'");
+    fs::write(&disk, &saved).unwrap();
+    let old = store::load(&dir).unwrap().unwrap();
+    let shader = root.join("next.glsl");
+    fs::write(&shader, "next source").unwrap();
+    let candidate = store::SavedProfile {
+        revision: old.revision + 1,
+        profile: ConfirmedProfile {
+            shader_path: shader.to_str().unwrap().into(),
+            shader_source: "next source".into(),
+            brightness: if replace { 43 } else { old.profile.brightness },
+            ..old.profile.clone()
+        },
+    };
+    let timeout = Duration::from_secs(5);
+
+    std::thread::scope(|scope| {
+        let (jobs, incoming) = mpsc::channel();
+        let (reports, responses) = mpsc::channel();
+        let (exited, done) = mpsc::channel();
+        let worker = scope.spawn(move || {
+            c.run(incoming, |r| {
+                let _ = reports.send(r);
+            });
+            exited.send(()).unwrap();
+        });
+        let reply = |id| {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let report = responses
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("controller reply");
+                assert!(
+                    report.confirmed_apply.is_none(),
+                    "unexpected confirmation: {}",
+                    report.text
+                );
+                if report.id == id && !report.quiet_event {
+                    break report;
+                }
+            }
+        };
+        jobs.send(Job(1, Action::Restore, 0)).unwrap();
+        let restored = reply(1);
+        assert!(restored.playback == Playback::Running && restored.quiet == Quiet::Off);
+        let original_pid = fs::read_to_string(root.join("pid")).unwrap();
+
+        let (entered, held) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let _hook = store::test_hooks::before_next_replace(&dir, move || {
+            entered.send(()).map_err(io::Error::other)?;
+            blocked
+                .recv_timeout(Duration::from_secs(15))
+                .map_err(io::Error::other)?;
+            if fail_save {
+                Err(io::Error::other("injected pre-rename failure"))
+            } else {
+                Ok(())
+            }
+        });
+        jobs.send(Job(
+            2,
+            Action::Apply(
+                ShaderSource::Library(shader.clone()),
+                old.profile.selected_output.clone(),
+                old.profile.render,
+                old.profile.audio,
+                old.profile.recipe,
+                old.profile.overrides.clone(),
+                candidate.profile.brightness,
+            ),
+            restored.quiet_epoch,
+        ))
+        .unwrap();
+        held.recv_timeout(timeout)
+            .expect("Apply did not reach pre-rename after SWAPPED or READY");
+        let pid = fs::read_to_string(root.join("pid")).unwrap();
+        let process = Path::new("/proc").join(&pid);
+        assert!(process.exists());
+        assert_eq!(pid != original_pid, replace);
+        let source = if replace { "source" } else { "apply-source" };
+        assert_eq!(fs::read(root.join(source)).unwrap(), b"next source");
+        assert_eq!(fs::read(&disk).unwrap(), saved.as_bytes());
+        assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+
+        match interrupt {
+            SaveInterrupt::Quiet => crate::quiet::set_enabled(&dir, true).unwrap(),
+            SaveInterrupt::OutputLost => {
+                // The PID belongs to this test's owned protocol mock.
+                assert_eq!(
+                    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGUSR1) },
+                    0
+                );
+            }
+            SaveInterrupt::Shutdown => stop.store(true, Ordering::Release),
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !process.exists(),
+            "renderer still alive while the profile write is held"
+        );
+
+        if matches!(interrupt, SaveInterrupt::Shutdown) {
+            done.recv_timeout(timeout)
+                .expect("controller waited on the held writer at shutdown");
+            worker.join().unwrap();
+            assert_eq!(fs::read(&disk).unwrap(), saved.as_bytes());
+            assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+            assert!(
+                matches!(
+                    PlaybackGate::acquire(&dir),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                ),
+                "Quit released the playback gate before the writer settled"
+            );
+            release.send(()).unwrap();
+            let deadline = Instant::now() + timeout;
+            let _gate = loop {
+                match PlaybackGate::acquire(&dir) {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(SAVE_POLL)
+                    }
+                    settled => break settled.unwrap(),
+                }
+            };
+            assert_eq!(store::load(&dir).unwrap(), Some(candidate));
+            assert!(!root.join("finalized").exists());
+            eprintln!(
+                "Controller exited and child was reaped before writer release; gate stayed busy until the revision-8 save settled."
+            );
+            let detached_intent = recovery::read(_gate.directory()).unwrap().unwrap();
+            drop(_gate);
+            let mut fresh = quiet_fixture(root);
+            assert!(
+                fresh
+                    .work(Job(1, Action::Resume, 0))
+                    .unwrap()
+                    .starts_with("Restored next")
+            );
+            let gate = PlaybackGate::acquire(&dir).unwrap();
+            assert_eq!(
+                recovery::read(gate.directory()).unwrap(),
+                Some(detached_intent)
+            );
+            return;
+        }
+
+        if matches!(interrupt, SaveInterrupt::Quiet) {
+            let on = responses
+                .recv_timeout(timeout)
+                .expect("Quiet On notification before release");
+            assert!(
+                on.quiet_event
+                    && on.quiet == Quiet::On
+                    && on.playback == Playback::Paused
+                    && !on.retry
+            );
+            crate::quiet::set_enabled(&dir, false).unwrap();
+            let off = responses
+                .recv_timeout(timeout)
+                .expect("Quiet Off notification before release");
+            assert!(off.quiet_event && off.quiet == Quiet::Off && off.quiet_epoch > on.quiet_epoch);
+            jobs.send(Job(3, Action::Retry, restored.quiet_epoch))
+                .unwrap();
+            jobs.send(Job(
+                4,
+                Action::Apply(
+                    ShaderSource::Library(shader.clone()),
+                    old.profile.selected_output.clone(),
+                    old.profile.render,
+                    old.profile.audio,
+                    old.profile.recipe,
+                    old.profile.overrides.clone(),
+                    candidate.profile.brightness,
+                ),
+                restored.quiet_epoch,
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    responses.recv_timeout(QUIET_POLL * 2),
+                    Err(RecvTimeoutError::Timeout)
+                ),
+                "queued playback bypassed the unsettled write"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("pid")).unwrap(),
+            pid,
+            "interruption restarted playback"
+        );
+        assert_eq!(fs::read(&disk).unwrap(), saved.as_bytes());
+        assert!(!root.join("finalized").exists());
+        release.send(()).unwrap();
+        let settled = reply(2);
+        assert!(
+            settled.quiet == Quiet::Off
+                && settled.playback != Playback::Running
+                && !process.exists()
+        );
+        if matches!(interrupt, SaveInterrupt::Quiet) {
+            assert!(
+                settled.quiet_epoch > restored.quiet_epoch && settled.playback == Playback::Paused
+            );
+            assert!(reply(3).text.starts_with("Quiet mode changed"));
+            assert!(reply(4).text.starts_with("Quiet mode changed"));
+        } else {
+            assert!(settled.retry && settled.text.contains("Waiting for display"));
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("pid")).unwrap(),
+            pid,
+            "settlement restarted playback"
+        );
+        assert!(
+            !root.join("finalized").exists(),
+            "superseded trial finalized"
+        );
+        let visible = store::load(&dir).unwrap().unwrap();
+        let after = fs::read(&disk).unwrap();
+        if fail_save {
+            assert_eq!(visible, old);
+            assert!(settled.text.contains("injected pre-rename failure"));
+            assert_eq!(after, saved.as_bytes());
+        } else {
+            assert!(settled.text.starts_with("Saved; playback unconfirmed."));
+            assert_eq!(visible, candidate, "unexpected late save contents");
+        }
+        assert!(
+            !root.join("rolled-back").exists(),
+            "superseded trial received ROLLBACK"
+        );
+
+        // Explicit recovery reads the settled record; removing the source path
+        // rules out reopening the draft. Resume must not write another revision.
+        fs::remove_file(&shader).unwrap();
+        let recover = if matches!(interrupt, SaveInterrupt::Quiet) {
+            Action::Resume
+        } else {
+            Action::Retry
+        };
+        jobs.send(Job(5, recover, settled.quiet_epoch)).unwrap();
+        assert!(reply(5).playback == Playback::Running);
+        let resumed_pid = fs::read_to_string(root.join("pid")).unwrap();
+        assert_ne!(resumed_pid, pid);
+        assert_eq!(
+            fs::read(root.join("source")).unwrap(),
+            visible.profile.shader_source.as_bytes()
+        );
+        assert_eq!(fs::read(&disk).unwrap(), after);
+        drop(jobs);
+        worker.join().unwrap();
+        assert!(!Path::new("/proc").join(resumed_pid).exists());
+    });
+}
+
+#[test]
+fn missing_finalize_reply_leaves_one_save_and_requires_explicit_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, seed("'test-output'")).unwrap();
+    c.work(Job(1, Action::Restore, 0)).unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    fs::write(root.join("lose-finalize-reply"), "").unwrap();
+    let shader = root.join("next.glsl");
+    fs::write(&shader, "next source").unwrap();
+    let err = c
+        .work(Job(
+            2,
+            Action::Apply(
+                ShaderSource::Library(shader.clone()),
+                DisplayTarget::Named("test-output".into()),
+                Default::default(),
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                store::FULL_BRIGHTNESS,
+            ),
+            0,
+        ))
+        .unwrap_err();
+    assert!(err.starts_with("Saved; playback unconfirmed."));
+    assert!(root.join("finalized").exists() && !root.join("rolled-back").exists());
+    assert!(c.retry && c.confirmed_apply.is_none() && c.renderer.is_none());
+    assert!(!Path::new("/proc").join(pid).exists());
+    let saved = store::load(&c.dir).unwrap().unwrap();
+    assert_eq!(saved.revision, 8);
+    assert_eq!(saved.profile.shader_source, "next source");
+    let bytes = fs::read(&disk).unwrap();
+    fs::remove_file(shader).unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap()
+            .starts_with("Restored next")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("source")).unwrap(),
+        "next source"
+    );
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+}
+
+#[test]
+fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let original = seed("'test-output'");
+    fs::write(&disk, &original).unwrap();
+    c.work(Job(1, Action::Restore, 0)).unwrap();
+    let expected = c.saved.clone();
+    let profile = ConfirmedProfile {
+        shader_source: "candidate".into(),
+        ..expected.as_ref().unwrap().profile.clone()
+    };
+    let gate = PlaybackGate::acquire(&c.dir).unwrap();
+    let intent = Intent::new(expected.as_ref(), &profile).unwrap();
+    intent.publish(gate.directory()).unwrap();
+    drop(gate);
+    let quiet = c.work(Job(2, Action::SetQuiet(true), 0)).unwrap();
+    c.work(Job(3, Action::SetQuiet(false), 1)).unwrap();
+    let epoch = c.quiet.epoch;
+    assert!(c.paused && epoch == 2);
+    let witness = c.dir.join(recovery::NAME.to_str().unwrap());
+    let intent_bytes = fs::read(&witness).unwrap();
+    let mut peer = quiet_fixture(root);
+    peer.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let third = original.replace("revision = 7", "revision = 8")
+        + "brightness = 42\naudio = 'system-playback'\n";
+    fs::write(&disk, &third).unwrap();
+    let notice = c.reconcile_stopped_save(
+        &Candidate {
+            profile,
+            expected: expected.clone(),
+            restore: false,
+            initialize_draft: false,
+            apply_id: Some(2),
+        },
+        SaveSettlement {
+            result: Ok(Err(StoreError::DurabilityUncertain(io::Error::other(
+                "injected directory sync failure",
+            )))),
+            revoked: Some(quiet),
+        },
+    );
+    assert!(notice.contains("could not be reconciled"));
+    assert!(c.recovery && c.renderer.is_none());
+    assert_eq!(c.saved, expected);
+    let pid = fs::read(root.join("pid")).unwrap();
+    assert!(c.work(Job(4, Action::Resume, epoch)).is_err());
+    let reinspection = c.work(Job(5, Action::Retry, epoch)).unwrap_err();
+    assert!(reinspection.contains("neither the previous record nor the attempted save"));
+    assert!(c.work(Job(6, Action::Resume, epoch)).is_err());
+    assert!(c.renderer.is_none() && c.recovery);
+
+    // A cached, explicitly selected Library shader cannot replace the
+    // unresolved witness or start an audio-enabled trial on this profile.
+    let library = root.join("deliberate.glsl");
+    fs::write(&library, "explicit input").unwrap();
+    let apply = Action::Apply(
+        ShaderSource::Library(library),
+        DisplayTarget::Named("test-output".into()),
+        Default::default(),
+        AudioMode::SystemPlayback,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        100,
+    );
+    assert!(
+        peer.work(Job(2, apply, 0))
+            .unwrap_err()
+            .contains("neither the previous record")
+    );
+    let mut fresh = quiet_fixture(root);
+    for (id, action) in [
+        Action::Resume,
+        Action::LoadDraft,
+        Action::Retry,
+        Action::Resume,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(fresh.work(Job(id as u64 + 1, action, 0)).is_err());
+    }
+    assert!(peer.renderer.is_none() && fresh.renderer.is_none());
+    assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), third);
+    assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
+    eprintln!(
+        "Same-revision third record requests capture; original Retry/Resume and fresh/cached peers refused it without a new PID; witness unchanged."
+    );
+
+    fs::write(&disk, "version = [\n").unwrap();
+    assert!(fresh.work(Job(6, Action::Retry, 0)).is_err());
+    assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
+
+    // Reinspection may admit a proven match, but does not consume the witness.
+    fs::write(&disk, &original).unwrap();
+    assert!(fresh.work(Job(7, Action::Retry, 0)).is_ok());
+    assert!(
+        fresh
+            .work(Job(8, Action::Resume, 0))
+            .unwrap()
+            .starts_with("Restored seed")
+    );
+    assert!(
+        fs::read_to_string(root.join("argv"))
+            .unwrap()
+            .starts_with("--no-audio\n")
+    );
+    assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
+
+    // An ordinary new Apply is allowed only after the proven prior is back.
+    let apply = Action::Apply(
+        ShaderSource::Library(root.join("deliberate.glsl")),
+        DisplayTarget::Named("test-output".into()),
+        Default::default(),
+        AudioMode::Off,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        100,
+    );
+    assert!(fresh.work(Job(9, apply, 0)).unwrap().contains("revision 8"));
+    assert_eq!(
+        store::load(&fresh.dir)
+            .unwrap()
+            .unwrap()
+            .profile
+            .shader_source,
+        "explicit input"
+    );
+    assert!(!witness.exists());
+}
+
+#[test]
+fn failed_resume_retry_only_reinspects_the_repaired_audio_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let known = seed("'test-output'") + "audio = 'system-playback'\n";
+    fs::write(&disk, &known).unwrap();
+    let prior = store::load(&c.dir).unwrap().unwrap();
+    let candidate = ConfirmedProfile {
+        shader_source: "candidate".into(),
+        ..prior.profile.clone()
+    };
+    let gate = PlaybackGate::acquire(&c.dir).unwrap();
+    Intent::new(Some(&prior), &candidate)
+        .unwrap()
+        .publish(gate.directory())
+        .unwrap();
+    drop(gate);
+    let witness = c.dir.join(recovery::NAME.to_str().unwrap());
+    let intent_bytes = fs::read(&witness).unwrap();
+    fs::write(
+        &disk,
+        known.replace("shader_source = 'seed'", "shader_source = 'third'"),
+    )
+    .unwrap();
+
+    // No LoadDraft or earlier recovery flag: the first Resume discovers the conflict.
+    assert!(
+        c.work(Job(1, Action::Resume, 0))
+            .unwrap_err()
+            .contains("Inspect")
+    );
+    assert!(!root.join("pid").exists());
+    fs::write(&disk, &known).unwrap();
+    let result = c.work(Job(2, Action::Retry, 0));
+    assert!(
+        !root.join("pid").exists(),
+        "reinspection Retry spawned: {result:?}"
+    );
+    assert!(result.is_ok());
+    assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), known);
+
+    assert!(
+        c.work(Job(3, Action::Resume, 0))
+            .unwrap()
+            .starts_with("Restored seed")
+    );
+    assert!(
+        fs::read_to_string(root.join("argv"))
+            .unwrap()
+            .starts_with("--audio-reactive\n")
+    );
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    drop(c);
+    assert!(!Path::new("/proc").join(pid).exists());
+}
+
+#[test]
+fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
+    for source in ["resume", "library", "confirmed"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = quiet_fixture(root);
+        private_dir(&c.dir).unwrap();
+        let disk = c.dir.join(store::PROFILE_FILENAME);
+        let known = seed("'test-output'") + "audio = 'system-playback'\n";
+        fs::write(&disk, &known).unwrap();
+        c.work(Job(1, Action::Resume, 0)).unwrap();
+        let pid = fs::read_to_string(root.join("pid")).unwrap();
+        assert!(Path::new("/proc").join(&pid).exists());
+        assert!(
+            fs::read_to_string(root.join("argv"))
+                .unwrap()
+                .starts_with("--audio-reactive\n")
+        );
+        let prior = store::load(&c.dir).unwrap().unwrap();
+        let candidate = ConfirmedProfile {
+            shader_source: "candidate".into(),
+            ..prior.profile.clone()
+        };
+        let gate = PlaybackGate::acquire(&c.dir).unwrap();
+        Intent::new(Some(&prior), &candidate)
+            .unwrap()
+            .publish(gate.directory())
+            .unwrap();
+        drop(gate);
+        let witness = c.dir.join(recovery::NAME.to_str().unwrap());
+        let intent_bytes = fs::read(&witness).unwrap();
+        let third = known.replace("shader_source = 'seed'", "shader_source = 'third'");
+        fs::write(&disk, &third).unwrap();
+        let action = if source == "resume" {
+            Action::Resume
+        } else {
+            let lib = root.join("new.glsl");
+            fs::write(&lib, "new candidate").unwrap();
+            Action::Apply(
+                if source == "library" {
+                    ShaderSource::Library(lib)
+                } else {
+                    ShaderSource::Confirmed
+                },
+                DisplayTarget::Named("test-output".into()),
+                Default::default(),
+                AudioMode::SystemPlayback,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                100,
+            )
+        };
+        let result = c.work(Job(2, action, 0)).unwrap_err();
+        assert!(result.contains("neither the previous record"));
+        assert!(
+            !Path::new("/proc").join(&pid).exists(),
+            "witness conflict left own audio renderer alive ({source})"
+        );
+        assert!(c.renderer.is_none() && c.waiting.is_none());
+        assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+        assert_eq!(fs::read_to_string(&disk).unwrap(), third);
+        assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
+    }
+}
+
+#[test]
+fn witness_conflict_discards_a_parked_apply_before_reinspection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let known = seed("'test-output'");
+    fs::write(&disk, &known).unwrap();
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let shader = root.join("waiting.glsl");
+    fs::write(&shader, "pending").unwrap();
+    fs::write(root.join("absent"), "").unwrap();
+    let apply = Action::Apply(
+        ShaderSource::Library(shader),
+        DisplayTarget::Named("test-output".into()),
+        Default::default(),
+        AudioMode::SystemPlayback,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        100,
+    );
+    c.work(Job(2, apply, 0)).unwrap();
+    assert!(c.waiting.is_some());
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    assert!(!Path::new("/proc").join(&pid).exists());
+    fs::remove_file(root.join("absent")).unwrap();
+
+    let prior = c.saved.as_ref().unwrap();
+    let candidate = ConfirmedProfile {
+        shader_source: "other attempt".into(),
+        ..prior.profile.clone()
+    };
+    let gate = PlaybackGate::acquire(&c.dir).unwrap();
+    Intent::new(Some(prior), &candidate)
+        .unwrap()
+        .publish(gate.directory())
+        .unwrap();
+    drop(gate);
+    let witness = c.dir.join(recovery::NAME.to_str().unwrap());
+    let intent_bytes = fs::read(&witness).unwrap();
+    fs::write(
+        &disk,
+        known.replace("shader_source = 'seed'", "shader_source = 'third'"),
+    )
+    .unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap_err()
+            .contains("neither the previous record")
+    );
+    assert!(c.waiting.is_none());
+    fs::write(&disk, &known).unwrap();
+    c.work(Job(4, Action::Retry, 0)).unwrap();
+    assert!(c.renderer.is_none());
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(disk).unwrap(), known);
+    assert_eq!(fs::read(witness).unwrap(), intent_bytes);
+}
+
+#[test]
+fn ordinary_busy_read_without_a_witness_keeps_the_owned_renderer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let known = seed("'test-output'") + "audio = 'system-playback'\n";
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, &known).unwrap();
+    c.work(Job(1, Action::Resume, 0)).unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    let dir = File::open(&c.dir).unwrap();
+    dir.try_lock().unwrap();
+    assert!(
+        c.work(Job(2, Action::Resume, 0))
+            .unwrap_err()
+            .contains("busy")
+    );
+    assert!(Path::new("/proc").join(&pid).exists());
+    dir.unlock().unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap()
+            .contains("unchanged")
+    );
+    assert!(Path::new("/proc").join(&pid).exists());
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(disk).unwrap(), known);
+    assert!(!c.dir.join(recovery::NAME.to_str().unwrap()).exists());
+}
+
+#[test]
+fn unreadable_recovery_witness_fails_closed_before_restore_or_apply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let bytes = seed("'test-output'");
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, &bytes).unwrap();
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let witness = c.dir.join(recovery::NAME.to_str().unwrap());
+    let keep = root.join("keep");
+    fs::write(&keep, "untouched").unwrap();
+    symlink(&keep, &witness).unwrap();
+    let shader = root.join("explicit.glsl");
+    fs::write(&shader, "candidate").unwrap();
+    let apply = Action::Apply(
+        ShaderSource::Library(shader),
+        DisplayTarget::Named("test-output".into()),
+        Default::default(),
+        AudioMode::SystemPlayback,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        100,
+    );
+    assert!(
+        c.work(Job(2, apply, 0))
+            .unwrap_err()
+            .contains("record is invalid")
+    );
+    assert!(c.work(Job(3, Action::Retry, 0)).is_err());
+    assert_eq!(fs::read_to_string(&keep).unwrap(), "untouched");
+    assert_eq!(fs::read_link(&witness).unwrap(), keep);
+
+    fs::remove_file(&witness).unwrap();
+    fs::write(&witness, [0; 73]).unwrap();
+    fs::set_permissions(&witness, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut fresh = quiet_fixture(root);
+    assert!(
+        fresh
+            .work(Job(1, Action::Resume, 0))
+            .unwrap_err()
+            .contains("record is invalid")
+    );
+    assert!(!root.join("pid").exists());
+    assert_eq!(fs::read_to_string(disk).unwrap(), bytes);
+    assert_eq!(fs::read(witness).unwrap(), [0; 73]);
+}
+
+#[test]
+fn killed_writer_leaves_exact_lineage_before_and_after_profile_replace() {
+    const ENV: &str = "RUNEPAPER_RECOVERY_CRASH_CHILD";
+    const PHASE: &str = "RUNEPAPER_RECOVERY_CRASH_AFTER_RENAME";
+    const TEST: &str =
+        "controller::tests::killed_writer_leaves_exact_lineage_before_and_after_profile_replace";
+    if let Some(root) = std::env::var_os(ENV).map(PathBuf::from) {
+        let dir = root.join("config");
+        let expected = store::load(&dir).unwrap().unwrap();
+        let c = Candidate {
+            profile: ConfirmedProfile {
+                shader_source: "crash candidate\r\n".into(),
+                ..expected.profile.clone()
+            },
+            expected: Some(expected),
+            restore: false,
+            initialize_draft: false,
+            apply_id: None,
+        };
+        let gate = PlaybackGate::acquire(&dir).unwrap();
+        let intent = Intent::new(c.expected.as_ref(), &c.profile).unwrap();
+        let ready = root.join("writer-ready");
+        let after = std::env::var_os(PHASE).is_some();
+        let hold = |ready: PathBuf| -> ! {
+            fs::write(ready, "held").unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+            panic!("crash fixture never received SIGKILL");
+        };
+        let _hook = (!after).then(|| {
+            let ready = ready.clone();
+            store::test_hooks::before_next_replace(&dir, move || hold(ready))
+        });
+        assert_eq!(save_attempt(&dir, &gate, &c, intent).unwrap(), 8);
+        hold(ready);
+    }
+
+    struct KillChild(std::process::Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    for after in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut fresh = quiet_fixture(root);
+        let dir = fresh.dir.clone();
+        private_dir(&dir).unwrap();
+        let disk = dir.join(store::PROFILE_FILENAME);
+        let original = seed("'test-output'");
+        fs::write(&disk, &original).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST])
+            .env(ENV, root)
+            .env_remove(PHASE);
+        if after {
+            command.env(PHASE, "1");
+        }
+        let mut child = KillChild(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("writer-ready").exists() {
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "writer barrier not reached");
+            std::thread::sleep(SAVE_POLL);
+        }
+        assert!(
+            matches!(PlaybackGate::acquire(&dir), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        if after {
+            assert_eq!(store::load(&dir).unwrap().unwrap().revision, 8);
+        } else {
+            assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+            assert_eq!(fs::read_to_string(&disk).unwrap(), original);
+        }
+        let witness = dir.join(recovery::NAME.to_str().unwrap());
+        let before = fs::read(&witness).unwrap();
+        assert_eq!(before.len(), 73);
+        child.0.kill().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&child.0.wait().unwrap()),
+            Some(libc::SIGKILL)
+        );
+        assert_eq!(fs::read(&witness).unwrap(), before);
+
+        let bytes = fs::read(&disk).unwrap();
+        let foreign = original.replace(
+            "revision = 7",
+            if after {
+                "revision = 8"
+            } else {
+                "revision = 7"
+            },
+        ) + "audio = 'system-playback'\n";
+        fs::write(&disk, foreign).unwrap();
+        assert!(fresh.work(Job(1, Action::LoadDraft, 0)).is_err());
+        assert!(fresh.work(Job(2, Action::Resume, 0)).is_err());
+        assert!(!root.join("pid").exists());
+        assert_eq!(fs::read(&witness).unwrap(), before);
+        fs::write(&disk, &bytes).unwrap();
+        fresh.work(Job(3, Action::Retry, 0)).unwrap();
+        let restored = fresh.work(Job(4, Action::Resume, 0)).unwrap();
+        assert!(restored.starts_with("Restored seed"));
+        let source = if after { "crash candidate\r\n" } else { "seed" };
+        assert_eq!(fs::read_to_string(root.join("source")).unwrap(), source);
+        assert_eq!(fs::read(&witness).unwrap(), before);
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        eprintln!(
+            "SIGKILL {} rename: fresh controller admitted only the exact {} record; witness retained.",
+            if after { "after" } else { "before" },
+            if after { "candidate" } else { "prior" }
+        );
+    }
+}
+
+#[test]
+fn save_attempt_never_reaches_the_store_if_the_witness_cannot_be_published() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
+    let profile_file = dir.join(store::PROFILE_FILENAME);
+    let bytes = seed("'test-output'");
+    fs::write(&profile_file, &bytes).unwrap();
+    let prior = store::load(dir).unwrap().unwrap();
+    let c = Candidate {
+        profile: ConfirmedProfile {
+            shader_source: "candidate".into(),
+            ..prior.profile.clone()
+        },
+        expected: Some(prior),
+        restore: false,
+        initialize_draft: false,
+        apply_id: None,
+    };
+    let gate = PlaybackGate::acquire(dir).unwrap();
+    let intent = Intent::new(c.expected.as_ref(), &c.profile).unwrap();
+    let witness = dir.join(recovery::NAME.to_str().unwrap());
+    fs::create_dir(&witness).unwrap();
+    let _hook = store::test_hooks::before_next_replace(dir, || {
+        panic!("store called before recovery record was durable")
+    });
+    assert!(
+        save_attempt(dir, &gate, &c, intent)
+            .unwrap_err()
+            .to_string()
+            .contains("Could not persist playback recovery record")
+    );
+    assert_eq!(fs::read_to_string(profile_file).unwrap(), bytes);
+    assert!(witness.is_dir());
+}
+
+#[test]
+fn screensaver_is_explicit_and_does_not_change_wallpaper_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("custom-profile");
+    let snapshot = dir.join(SCREENSAVER_FILENAME);
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let source = root.join("Library.glsl");
+    let selected = b"// from the library \xc3\xa9\r\nvoid mainImage() {}";
+    fs::write(&source, selected).unwrap();
+    let mut c = Controller::new(bin, root.into(), dir.clone(), Default::default());
+
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    c.work(Job(2, Action::Retry, 0)).unwrap();
+    assert!(!dir.exists());
+    let save = || Action::UseAsScreensaver(source.clone());
+    assert!(c.work(Job(3, save(), 0)).unwrap().contains("Saved Library"));
+    assert_eq!(fs::read(&snapshot).unwrap(), selected);
+    assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(snapshot.metadata().unwrap().mode() & 0o777, 0o600);
+    assert!(!disk.exists() && !root.join("argv").exists());
+    assert!(c.defer_restore && c.saved.is_none() && c.renderer.is_none());
+
+    let saved = seed("'new-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    fs::write(&disk, &saved).unwrap();
+    c.work(Job(4, Action::Restore, 0)).unwrap();
+    let renderer_pid = fs::read(root.join("pid")).unwrap();
+    let argv = fs::read(root.join("argv")).unwrap();
+    assert_eq!(fs::read(&snapshot).unwrap(), selected);
+    let mut old = File::open(&snapshot).unwrap();
+    let replacement = b"// replacement\n";
+    fs::write(&source, replacement).unwrap();
+    c.work(Job(5, save(), 0)).unwrap();
+    let mut old_bytes = Vec::new();
+    old.read_to_end(&mut old_bytes).unwrap();
+    assert_eq!(
+        old_bytes, selected,
+        "reader on the old inode must see old bytes"
+    );
+    assert_eq!(fs::read(&snapshot).unwrap(), replacement);
+    assert_ne!(
+        old.metadata().unwrap().ino(),
+        snapshot.metadata().unwrap().ino()
+    );
+    assert_eq!(c.saved.as_ref().map(|s| s.revision), Some(7));
+    assert_eq!(fs::read(root.join("pid")).unwrap(), renderer_pid);
+    assert!(!root.join("apply-source").exists());
+    assert_eq!(
+        c.renderer.as_ref().unwrap().audio,
+        AudioMode::SystemPlayback
+    );
+    assert_eq!(c.renderer.as_ref().unwrap().recipe, AudioRecipe::SoftGlow);
+    assert_eq!(fs::read(&disk).unwrap(), saved.as_bytes());
+    assert_eq!(fs::read(root.join("argv")).unwrap(), argv);
+}
+
+#[test]
+fn screensaver_rejects_bad_sources_and_unsafe_destinations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("profile");
+    let source = root.join("Library.glsl");
+    let snapshot = dir.join(SCREENSAVER_FILENAME);
+    fs::write(&source, "old source").unwrap();
+    save_screensaver(&dir, &source).unwrap();
+    let old_inode = snapshot.metadata().unwrap().ino();
+
+    for bytes in [
+        vec![],
+        vec![0],
+        vec![255],
+        vec![b'x'; store::MAX_SHADER_SOURCE_BYTES + 1],
+    ] {
+        fs::write(&source, bytes).unwrap();
+        assert!(
+            save_screensaver(&dir, &source)
+                .unwrap_err()
+                .contains("Cannot read Library file")
+        );
+    }
+    fs::remove_file(&source).unwrap();
+    assert!(save_screensaver(&dir, &source).is_err());
+    symlink(&snapshot, &source).unwrap();
+    assert!(save_screensaver(&dir, &source).is_err());
+    fs::remove_file(&source).unwrap();
+    fs::write(&source, "new source").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        save_screensaver(&dir, &source)
+            .unwrap_err()
+            .contains("private user-owned directory")
+    );
+    assert_eq!(fs::read(&snapshot).unwrap(), b"old source");
+    assert_eq!(snapshot.metadata().unwrap().ino(), old_inode);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = root.join("profile-alias");
+    symlink(&dir, &alias).unwrap();
+    assert!(save_screensaver(&alias, &source).is_err());
+    let target = root.join("unrelated.glsl");
+    fs::rename(&snapshot, &target).unwrap();
+    symlink(&target, &snapshot).unwrap();
+    assert!(
+        save_screensaver(&dir, &source)
+            .unwrap_err()
+            .contains("not a regular file")
+    );
+    assert_eq!(fs::read_link(&snapshot).unwrap(), target);
+    assert_eq!(fs::read(&target).unwrap(), b"old source");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_file(&snapshot).unwrap();
+    save_screensaver(&dir, &source).unwrap();
+    assert_eq!(fs::read(&snapshot).unwrap(), b"new source");
+}
+
+#[test]
+fn screensaver_report_does_not_retag_later_renderer_loss() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    fs::write(dir.join(store::PROFILE_FILENAME), seed("'test-output'")).unwrap();
+    let shader = root.join("Screen.glsl");
+    fs::write(&shader, "// screensaver").unwrap();
+    let controller = Controller::new(bin, root.into(), dir, Default::default());
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        controller.run(incoming, |r| {
+            let _ = reports.send(r);
+        })
+    });
+    let report = || responses.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.send(Job(1, Action::Restore, 0)).unwrap();
+    assert!(report().playback == Playback::Running);
+    jobs.send(Job(2, Action::UseAsScreensaver(shader), 0))
+        .unwrap();
+    let saved = report();
+    assert!(saved.screensaver && saved.text.contains("Saved Screen"));
+
+    let pid = fs::read_to_string(root.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: the fixture wrote its own child PID and the worker still owns it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let loss = report();
+    assert!(!loss.screensaver && loss.retry && loss.id == 1);
+    assert!(loss.text.starts_with("Renderer stopped:"), "{}", loss.text);
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
+fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let mut c = Controller::new(bin, root.into(), dir.clone(), Default::default());
+
+    assert_eq!(
+        c.work(Job(1, Action::LoadDraft, 0)).unwrap(),
+        "Idle. Choose a shader and apply it."
+    );
+    assert!(!dir.exists());
+    assert!(c.saved.is_none() && c.renderer.is_none());
+
+    private_dir(&dir).unwrap();
+    let corrupt = b"version = [\n";
+    fs::write(&disk, corrupt).unwrap();
+    assert!(
+        c.work(Job(2, Action::Retry, 0))
+            .unwrap_err()
+            .contains("Recovery needed")
+    );
+    assert!(c.retry && c.renderer.is_none());
+    assert_eq!(fs::read(&disk).unwrap(), corrupt);
+
+    let repaired = seed("'new-output'") + "brightness = 27\n";
+    fs::write(&disk, &repaired).unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap()
+            .contains("Use Apply wallpaper")
+    );
+    assert!(!c.retry && c.renderer.is_none() && !root.join("argv").exists());
+    assert_eq!(c.saved.as_ref().map(|s| s.revision), Some(7));
+    assert_eq!(c.restored_brightness, Some(27));
+    assert_eq!(
+        c.restored.take().unwrap().0,
+        DisplayTarget::Named("new-output".into())
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), repaired);
+
+    let apply = Action::Apply(
+        ShaderSource::Confirmed,
+        DisplayTarget::Named("new-output".into()),
+        Default::default(),
+        AudioMode::Off,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        27,
+    );
+    assert!(c.work(Job(4, apply, 0)).unwrap().contains("revision 8"));
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
+    assert_eq!(
+        fs::read_to_string(root.join("argv")).unwrap(),
+        "--no-audio\n--output\nnew-output\n--brightness\n27"
+    );
+    assert!(c.renderer.is_some());
+}
+
+#[test]
+fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, seed("{policy = 'all'}")).unwrap();
+    let mut c = Controller::new(bin, root.into(), dir.clone(), Default::default());
+    assert!(
+        c.work(Job(1, Action::Restore, 0))
+            .unwrap()
+            .contains("Restored seed")
+    );
+    assert_eq!(
+        c.restored.take().unwrap().5,
+        Path::new("/missing/seed.glsl")
+    );
+    let apply = |brightness| {
+        Action::Apply(
+            ShaderSource::Confirmed,
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            brightness,
+        )
+    };
+    assert!(
+        c.work(Job(2, apply(50), 0))
+            .unwrap()
+            .contains("Confirmed seed")
+    );
+    let saved = store::load(&dir).unwrap().unwrap();
+    assert_eq!(saved.revision, 8);
+    assert_eq!(saved.profile.shader_path, "/missing/seed.glsl");
+    assert_eq!(saved.profile.shader_source, "seed");
+    assert_eq!(saved.profile.brightness, 50);
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
+    let changed = seed("'new-output'")
+        .replace("revision = 7", "revision = 8")
+        .replace(
+            "shader_source = 'seed'",
+            "shader_source = 'external winner'",
+        )
+        + "brightness = 35\n";
+    fs::write(&disk, &changed).unwrap();
+    let pid = fs::read(root.join("pid")).unwrap();
+    assert!(
+        c.work(Job(3, apply(25), 0))
+            .unwrap_err()
+            .contains("saved wallpaper changed")
+    );
+    assert!(c.retry);
+    assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), changed);
+
+    assert!(
+        c.work(Job(4, Action::Retry, 0))
+            .unwrap()
+            .contains("Restored seed on new-output")
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), changed);
+    assert_eq!(
+        fs::read_to_string(root.join("source")).unwrap(),
+        "external winner"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("argv")).unwrap(),
+        "--no-audio\n--output\nnew-output\n--brightness\n35"
+    );
+    assert!(c.work(Job(5, apply(25), 0)).unwrap().contains("revision 9"));
+    let saved = store::load(&dir).unwrap().unwrap();
+    assert_eq!(saved.profile.shader_source, "external winner");
+    assert_eq!(saved.profile.brightness, 25);
+}
+
+#[test]
+fn restore_waits_for_ready_before_reporting_saved_gain_without_rewriting() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let bytes = seed("{policy = 'all'}") + "brightness = 27\n";
+    fs::write(&disk, &bytes).unwrap();
+    fs::write(root.join("absent"), "").unwrap();
+    let mut c = Controller::new(bin, root.into(), dir, Default::default());
+    assert!(
+        c.work(Job(1, Action::Restore, 0))
+            .unwrap()
+            .contains("Waiting")
+    );
+    assert_eq!(c.restored.take().unwrap().0, DisplayTarget::All);
+    assert_eq!(c.restored_brightness, None);
+    fs::remove_file(root.join("absent")).unwrap();
+    assert!(
+        c.work(Job(2, Action::Retry, 0))
+            .unwrap()
+            .contains("Restored")
+    );
+    assert_eq!(c.restored_brightness, Some(27));
+    assert_eq!(
+        fs::read_to_string(root.join("argv")).unwrap(),
+        "--all-displays\n--no-audio\n--brightness\n27"
+    );
+    assert_eq!(fs::read_to_string(disk).unwrap(), bytes);
+    assert_eq!(c.saved.as_ref().map(|s| s.revision), Some(7));
+}
+
+#[test]
+fn parked_apply_retry_checks_the_whole_prior_record_before_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let original = seed("'test-output'");
+    fs::write(&disk, &original).unwrap();
+    let shader = root.join("next.glsl");
+    fs::write(&shader, "candidate").unwrap();
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let prior = c.saved.clone();
+
+    fs::write(root.join("absent"), "").unwrap();
+    let apply = Action::Apply(
+        ShaderSource::Library(shader),
+        DisplayTarget::Named("test-output".into()),
+        Default::default(),
+        AudioMode::Off,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        store::FULL_BRIGHTNESS,
+    );
+    assert!(c.work(Job(2, apply, 0)).unwrap().contains("Waiting"));
+    assert_eq!(c.waiting.as_ref().unwrap().expected, prior);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), original);
+    fs::remove_file(root.join("absent")).unwrap();
+    let pid = fs::read(root.join("pid")).unwrap();
+
+    let lock = File::open(&c.dir).unwrap();
+    let gate = PlaybackGate::acquire(&c.dir).unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap_err()
+            .starts_with("Another wallpaper transaction")
+    );
+    assert_eq!(c.waiting.as_ref().unwrap().expected, prior);
+    assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+    drop(gate);
+    lock.try_lock().unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap_err()
+            .contains("busy")
+    );
+    assert_eq!(c.waiting.as_ref().unwrap().expected, prior);
+    assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+    lock.unlock().unwrap();
+
+    let winner = original + "brightness = 42\n";
+    fs::write(&disk, &winner).unwrap();
+    assert!(
+        c.work(Job(4, Action::Retry, 0))
+            .unwrap_err()
+            .contains("Pending wallpaper was discarded")
+    );
+    assert!(c.waiting.is_none() && c.renderer.is_none() && c.retry);
+    assert_eq!(c.saved, prior);
+    assert_eq!(
+        fs::read(root.join("pid")).unwrap(),
+        pid,
+        "stale Retry launched a renderer"
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), winner);
+
+    assert!(
+        c.work(Job(5, Action::Retry, 0))
+            .unwrap()
+            .contains("Restored seed")
+    );
+    assert_eq!(c.saved.as_ref().unwrap().profile.brightness, 42);
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
+    assert_eq!(fs::read_to_string(&disk).unwrap(), winner);
+}
+
+#[test]
+fn same_revision_save_conflict_does_not_adopt_the_winner() {
+    for brightness in [store::FULL_BRIGHTNESS, 42] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut c = quiet_fixture(root);
+        private_dir(&c.dir).unwrap();
+        let disk = c.dir.join(store::PROFILE_FILENAME);
+        let original = seed("'test-output'");
+        fs::write(&disk, &original).unwrap();
+        c.work(Job(1, Action::Restore, 0)).unwrap();
+        let prior = c.saved.clone();
+        let pid = fs::read(root.join("pid")).unwrap();
+        let winner = original.replace("shader_source = 'seed'", "shader_source = 'winner'");
+        fs::write(&disk, &winner).unwrap();
+
+        let shader = root.join("next.glsl");
+        fs::write(&shader, "candidate").unwrap();
+        let apply = || {
+            Action::Apply(
+                ShaderSource::Library(shader.clone()),
+                DisplayTarget::Named("test-output".into()),
+                Default::default(),
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                brightness,
+            )
+        };
+        let err = c.work(Job(2, apply(), 0)).unwrap_err();
+        assert!(err.contains("profile record changed"));
+        if brightness == store::FULL_BRIGHTNESS {
+            assert!(err.contains("Previous wallpaper restored") && c.renderer.is_some());
+            assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+        } else {
+            assert!(err.contains("Renderer stopped") && c.renderer.is_none());
+            assert_eq!(
+                fs::read_to_string(root.join("source")).unwrap(),
+                "candidate"
+            );
+        }
+        assert!(c.retry && c.confirmed_apply.is_none());
+        assert_eq!(c.saved, prior);
+        assert!(
+            c.work(Job(3, apply(), 0))
+                .unwrap_err()
+                .contains("needs recovery")
+        );
+        assert_eq!(fs::read_to_string(&disk).unwrap(), winner);
+    }
+}
+
+#[test]
+fn single_child_routes_policy_change_then_applies_transactionally() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    // This is a real connector name, not the spelling of the policy.
+    let legacy = seed("'All Displays'");
+    fs::write(&disk, &legacy).unwrap();
+    let name = store::load(&dir).unwrap().unwrap().profile.selected_output;
+    let controller = Controller::new(bin, root.to_owned(), dir.clone(), Default::default());
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        controller.run(incoming, |r| {
+            let _ = reports.send(r);
+        })
+    });
+    let report = || responses.recv_timeout(Duration::from_secs(10)).unwrap();
+    let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+    jobs.send(Job(1, Action::Restore, 0)).unwrap();
+    assert!(report().text.starts_with("Restored seed"));
+    assert_eq!(read("argv"), "--no-audio\n--output\nAll Displays");
+    assert_eq!(read("source"), "seed");
+    let first = read("pid");
+    assert_eq!(fs::read_to_string(&disk).unwrap(), legacy);
+
+    // Obtain the public policy value without relying on a magic connector string.
+    let policy_file = root.join(store::PROFILE_FILENAME);
+    fs::write(policy_file, seed("{ policy = 'all' }")).unwrap();
+    let all = store::load(root)
+        .expect("All Displays is a supported policy")
+        .unwrap()
+        .profile
+        .selected_output;
+    let path = root.join("next.glsl");
+    let render = RenderPreferences {
+        resolution: Some([320, 240]),
+        fps_cap: Some(24),
+    };
+    let apply = |id, source: &str, target, prefs, audio| {
+        fs::write(&path, source).unwrap();
+        jobs.send(Job(
+            id,
+            Action::Apply(
+                ShaderSource::Library(path.clone()),
+                target,
+                prefs,
+                audio,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                store::FULL_BRIGHTNESS,
+            ),
+            0,
+        ))
+        .unwrap();
+    };
+    let wait_gate = |phase: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join(format!("at-{phase}")).exists() {
+            assert!(Instant::now() < deadline, "mock never reached {phase}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Only the target changes. No save until the replacement's aggregate READY.
+    fs::write(root.join("hold-ready"), "").unwrap();
+    apply(
+        2,
+        "all-one",
+        all.clone(),
+        Default::default(),
+        AudioMode::Off,
+    );
+    wait_gate("ready");
+    assert_ne!(first, read("pid"));
+    assert_eq!(read("argv"), "--all-displays\n--no-audio");
+    assert_eq!(fs::read_to_string(&disk).unwrap(), legacy);
+    fs::remove_file(root.join("hold-ready")).unwrap();
+    assert_eq!(
+        report().text,
+        "Confirmed next on All Displays (revision 8)."
+    );
+    let bytes = fs::read(&disk).unwrap();
+    let pid = read("pid");
+    fs::write(root.join("hold-swapped"), "").unwrap();
+    fs::write(root.join("hold-finalized"), "").unwrap();
+    apply(
+        3,
+        "all-two",
+        all.clone(),
+        Default::default(),
+        AudioMode::Off,
+    );
+    wait_gate("swapped");
+    assert_eq!(read("pid"), pid);
+    assert_eq!(read("apply-source"), "all-two");
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    fs::remove_file(root.join("hold-swapped")).unwrap();
+    wait_gate("finalized");
+    assert_eq!(store::load(&dir).unwrap().unwrap().revision, 9);
+    assert!(matches!(PlaybackGate::acquire(&dir), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    fs::remove_file(root.join("hold-finalized")).unwrap();
+    assert_eq!(
+        report().text,
+        "Confirmed next on All Displays (revision 9)."
+    );
+    assert!(PlaybackGate::acquire(&dir).is_ok());
+    let bytes = fs::read(&disk).unwrap();
+    apply(4, "reject", all.clone(), Default::default(), AudioMode::Off);
+    assert!(report().text.contains("compile error"));
+    assert_eq!(read("pid"), pid);
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+
+    // Running loss discards the trial. Retry restores the disk decision, not 'lose'.
+    apply(5, "lose", all.clone(), Default::default(), AudioMode::Off);
+    let waiting = report();
+    assert_eq!(
+        waiting.text,
+        "Waiting for display. Connect a display, then Retry."
+    );
+    assert!(waiting.retry);
+    jobs.send(Job(6, Action::Retry, 0)).unwrap();
+    assert!(report().text.contains("Restored next on All Displays"));
+    assert_eq!(read("source"), "all-two");
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+
+    // Missing at startup retains precisely the new requested source and settings.
+    fs::write(root.join("absent"), "").unwrap();
+    apply(7, "all-three", all, render, AudioMode::SystemPlayback);
+    let waiting = report();
+    assert_eq!(
+        waiting.text,
+        "Waiting for display. Connect a display, then Retry."
+    );
+    assert_eq!(waiting.waiting_apply, Some(7));
+    assert_eq!(waiting.confirmed_apply, None);
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    fs::remove_file(root.join("absent")).unwrap();
+    fs::remove_file(&path).unwrap();
+    jobs.send(Job(8, Action::Retry, 0)).unwrap();
+    let confirmed = report();
+    assert!(
+        confirmed
+            .text
+            .contains("Confirmed next on All Displays (revision 10)")
+    );
+    assert_eq!(confirmed.confirmed_apply, Some(7));
+    assert_eq!(confirmed.waiting_apply, None);
+    assert_eq!(
+        read("argv"),
+        "--all-displays\n--resolution\n320x240\n--frame-rate\n24\n--audio-reactive"
+    );
+    assert_eq!(read("source"), "all-three");
+    // Returning to a literal name preserves the old launch order.
+    apply(9, "named", name, render, AudioMode::SystemPlayback);
+    assert!(report().text.contains("revision 11"));
+    assert_eq!(
+        read("argv"),
+        "--audio-reactive\n--output\nAll Displays\n--resolution\n320x240\n--frame-rate\n24"
+    );
+    let last = read("pid");
+    let before = fs::read(&disk).unwrap();
+    jobs.send(Job(
+        10,
+        Action::Apply(
+            ShaderSource::Library(path),
+            DisplayTarget::All,
+            render,
+            AudioMode::Off,
+            AudioRecipe::SoftGlow,
+            Default::default(),
+            store::FULL_BRIGHTNESS,
+        ),
+        0,
+    ))
+    .unwrap();
+    assert!(report().text.contains("requires System playback"));
+    assert_eq!(read("pid"), last);
+    assert!(Path::new("/proc").join(&last).exists());
+    assert_eq!(fs::read(&disk).unwrap(), before);
+    drop(jobs);
+    worker.join().unwrap();
+    assert!(!Path::new("/proc").join(last).exists());
+}

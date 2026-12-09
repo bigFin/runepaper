@@ -15,3 +15,6 @@ still-image export; RunePaper would not handle authentication.
 This repository is a starting point, not a release. The existing PaperToy
 Desktop remains in the PaperToy fork. No renderer migration or plugin API has
 shipped.
+
+Start with the [project hub](PROJECT.md) for the next step, progress, and
+links to the specs. The [product spec](SPEC.md) is the short overview.

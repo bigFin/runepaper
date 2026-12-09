@@ -1,0 +1,37 @@
+# RunePaper package checks
+
+Build `.#desktop` with the checked-in lock. Use the exact `bin/papertoy`
+passed to `--renderer` by the returned package's `bin/papertoy-desktop`.
+The tests do not require changing the default Nix profile or signing in.
+
+```sh
+desktop=$(nix build --no-link --print-out-paths .#desktop)
+python3 tests/desktop-package.py --package "$desktop" \
+  --renderer "$renderer" --evidence "$new_evidence_dir"
+python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
+python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" "$new_trace_dir"
+python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
+```
+
+The desktop fixture uses a temporary Nix profile, private Sway and D-Bus,
+and a private PipeWire graph with synthetic devices. It needs Sway 1.12,
+grim, gtk-launch, tesseract with English data, PipeWire, and WirePlumber.
+You can supply the renderer's Mesa EGL JSON with `--egl-vendor` and a software
+Vulkan ICD for the companion with `--vulkan-icd`. The app starts with an empty
+`PATH`. The sign-in cases run the legacy entry's command and the managed tray
+command, not an actual user sign-in. `--with-tray` also checks the status
+notifier icon in a private tray.
+
+The preview CLI's default gate requires valid GLSL without a trailing newline
+to work. For the published bring-up pin only, `--baseline-final-newline`
+exercises the other preview and formatter checks and prints that parity is
+open. `--auto-backend {gpu,software}` checks the actual Mesa backend; a bound
+render node and a valid frame alone do not prove hardware rendering. Use
+`strace` for isolation independently of the frame checks.
+
+The Nix desktop build runs the companion's locked Rust tests. Run the separate
+profile-store lock with `cargo test --locked --manifest-path
+desktop/profile-store/Cargo.toml`. `tests/home-manager.nix` takes a
+Home Manager flake and the RunePaper flake as `homeManager` and `papertoy`
+respectively and evaluates the generated package, service and marker choices
+without activating a configuration.
