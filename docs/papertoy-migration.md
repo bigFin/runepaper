@@ -105,15 +105,25 @@ the old tray running; verify the active controller and its children, not
 just the installed symlinks. Do not use a push to a watched branch as a
 shortcut for rollout.
 
+Before an attended trial, build the exact target generation from the
+portable lock without input overrides. Record the package and the renderer
+binary actually available on the target, not just the Nix store path. If
+the target uses a trusted substitute with different bytes, test that
+artifact rather than carrying over the other build's result. Do not change
+cache trust or overwrite an existing store path to make the builds match.
+
 Before starting RunePaper on an existing profile, disable any old desktop
 autostart for that profile, quit the old PaperToy desktop or any RunePaper
 build that predates the playback gate, and verify the old controllers have
 exited and their managed renderers, recorders, and writers are gone. An old
 controller does not honor the new advisory lock, even though both versions
-use the same profile format. Do not run both versions against the profile
-during the switch. On rollback, likewise quiesce RunePaper and its writers
-before starting the old desktop. This step is for managed desktop playback,
-not standalone PaperToy renderer users.
+use the same profile format. In addition, an old controller left running
+across a `keep-old` switch does not hold the newer OFD session lock, so
+the updated `papertoy-screensaver` treats it as closed and skips idle
+launches until the old tray is quit and replaced. Do not run both versions
+against the profile during the switch. On rollback, likewise quiesce
+RunePaper and its writers before starting the old desktop. This step is
+for managed desktop playback, not standalone PaperToy renderer users.
 
 ## M4 — Retire the GUI from PaperToy master
 

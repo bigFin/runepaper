@@ -37,13 +37,16 @@ impl Drop for Primary {
     }
 }
 
-pub fn claim(runtime: &Path, display: &OsStr, activate: bool) -> io::Result<Option<Primary>> {
+fn runtime_stem(runtime: &Path, display: &OsStr) -> io::Result<(File, PathBuf, String)> {
     if !runtime.is_absolute() || display.is_empty() {
         return Err(io::Error::other(
             "need an absolute XDG_RUNTIME_DIR and nonempty WAYLAND_DISPLAY",
         ));
     }
-    let fd = File::open(runtime)?;
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(runtime)?;
     let meta = fd.metadata()?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
@@ -59,6 +62,56 @@ pub fn claim(runtime: &Path, display: &OsStr, activate: bool) -> io::Result<Opti
     let identity = fs::canonicalize(&socket).unwrap_or(socket);
     let id = blake3::hash(identity.as_os_str().as_bytes()).to_hex();
     let stem = format!("papertoy-{}", &id[..24]);
+    Ok((fd, dir, stem))
+}
+
+fn acquire_ofd_write_lock(file: &File) -> io::Result<()> {
+    // SAFETY: zeroed libc::flock is valid; F_OFD_SETLK requires l_pid == 0.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as _;
+    fl.l_whence = libc::SEEK_SET as _;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+    // SAFETY: file is an owned, writable descriptor and fl points to initialized memory.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &fl) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Lock-free check for whether a RunePaper controller currently owns this Wayland display.
+/// Never creates files, acquires a lock, or connects to the activation socket.
+pub fn is_active(runtime: &Path, display: &OsStr) -> io::Result<bool> {
+    let (_fd, dir, stem) = runtime_stem(runtime, display)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(dir.join(format!("{stem}.lock")))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("session lock must be a regular file"));
+    }
+    // SAFETY: zeroed libc::flock is valid; F_OFD_GETLK requires l_pid == 0.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_RDLCK as _;
+    fl.l_whence = libc::SEEK_SET as _;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+    // SAFETY: file is an owned readable descriptor and fl is mutable initialized memory.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut fl) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fl.l_type != libc::F_UNLCK as libc::c_short)
+}
+
+pub fn claim(runtime: &Path, display: &OsStr, activate: bool) -> io::Result<Option<Primary>> {
+    let (fd, dir, stem) = runtime_stem(runtime, display)?;
     let path = dir.join(format!("{stem}.sock"));
     let lock = OpenOptions::new()
         .read(true)
@@ -66,12 +119,16 @@ pub fn claim(runtime: &Path, display: &OsStr, activate: bool) -> io::Result<Opti
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(dir.join(format!("{stem}.lock")))?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other("session lock must be a regular file"));
+    }
     let start = Instant::now();
     loop {
         match lock.try_lock() {
             Ok(()) => {
+                acquire_ofd_write_lock(&lock)?;
                 if let Err(e) = fs::remove_file(&path)
                     && e.kind() != io::ErrorKind::NotFound
                 {

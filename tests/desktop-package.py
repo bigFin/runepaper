@@ -60,6 +60,7 @@ def test(d, stack, profile):
     entry = Path('share/applications') / (APP + '.desktop')
     cli = Path('bin/papertoy-desktop')
     validator = Path('libexec/validate-glsl')
+    recovery = Path('bin/papertoy-recover-wallpaper')
     icon = Path('share/icons/hicolor/scalable/apps') / (APP + '.svg')
     symbolic_name = APP + '-symbolic'
     symbolic = icon.with_name(symbolic_name + '.svg')
@@ -67,7 +68,7 @@ def test(d, stack, profile):
     notices = Path('share/licenses/papertoy-desktop')
     expected_notices = {notices / p.name: p for p in (root / 'desktop/companion/notices').iterdir()}
     expected_notices[notices / 'PaperToy-GPL-3.0.txt'] = root / 'LICENSE'
-    installed = (entry, cli, Path('bin/papertoy-screensaver'), validator, icon, symbolic, *expected_notices)
+    installed = (entry, cli, Path('bin/papertoy-screensaver'), recovery, validator, icon, symbolic, *expected_notices)
     nix = shutil.which('nix')
     def profile_cmd(*words):
         cmd = [nix, 'profile', words[0], '--offline', '--profile', str(profile), *map(str, words[1:])]

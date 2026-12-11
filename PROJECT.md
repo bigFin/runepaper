@@ -5,14 +5,16 @@ works with a pinned PaperToy renderer, and then leave the PaperToy fork's
 `master` focused on its CLI and rendering interfaces. Preserve the old GUI
 on a PaperToy branch for recovery and reference.
 
-**Current step: M1 is in progress.** The standalone package builds and
-the renderer fix for GLSL without a final newline passes in a local
-pairing. The isolated switch and rollback passed. PaperToy `master` now
-includes the renderer fix; RunePaper's committed public pin passed the
-installed replay without overrides. The remaining M1 gate is
-hardware-assisted Live preview. The live cutover and
-PaperToy retirement remain out of scope. See the
-[migration plan](docs/papertoy-migration.md#m1--extract-and-build).
+**Current step: coordinate the attended M3 consumer trial.** M1 and M2
+passed locally with the committed PaperToy renderer pin (`718bf7a`),
+including hardware-assisted Live preview on AMD Radeon hardware, desktop
+authoring and screensaver journeys, all eight lifecycle conformance rows,
+and separate package and data rollback. `papertoy-screensaver` now checks
+the per-display controller session lock before starting an overlay, and
+the Home Manager `papertoy-tray.service` uses `Restart=on-failure` so an
+explicit Quit stays closed while an unexpected crash recovers cleanly.
+No live cutover or PaperToy retirement has happened. See the
+[migration plan](docs/papertoy-migration.md#m3--switch-consumers).
 
 ## Read only what you need
 
@@ -32,9 +34,9 @@ acceptance criteria; the other specs own behavior.
 
 | Milestone | Status | What remains |
 | --- | --- | --- |
-| [M1 — Extract and build](docs/papertoy-migration.md#m1--extract-and-build) | **In progress** | Installed bring-up and the committed public renderer pin passed; hardware-assisted Live preview remains open. |
-| [M2 — Prove parity and rollback](docs/papertoy-migration.md#m2--prove-parity-and-rollback) | Waiting on M1; isolated rollback passed | Exercise the remaining installed desktop journeys and lifecycle fault cases. |
-| [M3 — Switch consumers](docs/papertoy-migration.md#m3--switch-consumers) | Waiting on M2 | Migrate explicit package and service consumers together; rehearse recovery before any live trial. |
+| [M1 — Extract and build](docs/papertoy-migration.md#m1--extract-and-build) | **Passed locally** | Committed renderer pin, installed preview and Apply, sandbox checks, and hardware Live/software fallback. |
+| [M2 — Prove parity and rollback](docs/papertoy-migration.md#m2--prove-parity-and-rollback) | **Passed locally** | Pinned installed package passed desktop journeys, lifecycle fault checks, separate package/data rollback, and tray-gated screensaver + `Restart=on-failure` checks. Fresh Idle exposes Apply rather than Resume (controller-tested only). |
+| [M3 — Switch consumers](docs/papertoy-migration.md#m3--switch-consumers) | **Ready for attended trial** | Migrate explicit package and service consumers together; build from the committed lock and test the target's actual renderer binary before attended sign-in and rollback. |
 | [M4 — Retire the GUI from PaperToy master](docs/papertoy-migration.md#m4--retire-the-gui-from-papertoy-master) | Waiting on M3 | Preserve the legacy desktop branch and verify renderer-only outputs and RunePaper's adapter before moving `master` forward. |
 
 Completed planning: the repository exists, the product boundary and initial
@@ -128,7 +130,23 @@ at `3cbd66b`. The installed build and replay passed without overrides.
 It produced the same desktop derivation and verified all 227 closure
 paths and NAR hashes against the prior exact installed artifact. The
 replay exercised missing-newline preview and Apply, failed Apply,
-output-loss Retry, Quiet, and tray Quit. Hardware Live remains open.
+output-loss Retry, Quiet, and tray Quit. Target hardware later passed
+packaged Radeon hardware Live and no-device software fallback with
+identical fixture pixels, and private Wayland verification passed the
+remaining M2 desktop journeys (Library authoring and previews, explicit
+still export and cancellation, integrated Quiet with a standalone
+sentinel, unexpected renderer exit and write-free Retry, and two-output
+screensaver handoff) plus all eight lifecycle conformance rows across 19
+installed-binary runs. A follow-up update added the lock-free
+`F_OFD_GETLK` controller check to `papertoy-screensaver` (hardened
+against malformed runtime/lock paths), switched `papertoy-tray.service`
+to `Restart=on-failure` (`RestartSec=2s`, `StartLimitBurst=5` per `60s`),
+and added `bin/papertoy-recover-wallpaper` to `tests/desktop-package.py`.
+The built `.#desktop` package passed all 139 locked companion tests
+(1 ignored), 20 profile-store tests, `tests/home-manager.nix`, unmodified
+`tests/desktop-package.py --with-tray`, and private Wayland plus
+`systemd-run --user` crash-recovery and tray-Quit checks. Live sign-in,
+physical presentation, and live rollback remain pending an attended trial.
 In a separate instrumented package based on `958e597`, peer tray Quiet
 stopped the real renderer and PipeWire recorder while the write was
 still held. Leaving Quiet and releasing the write did not restart either.
@@ -137,7 +155,7 @@ write unreleased; the harness collected the exited children, which does
 not prove the app collected them before exit. Dropping the test channel
 without release restored the previous wallpaper and capture. These are
 installed fixture results at `958e597`, not a re-test of the newer
-recovery code or a physical display. Hardware preview parity remains open.
+recovery code or a physical display.
 
 Audio knobs, retained-mesh Pipes, native shader import, and baked video are
 separate follow-up work. None blocks the PaperToy-only parity port.

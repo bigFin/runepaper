@@ -21,9 +21,15 @@ as a standalone renderer without RunePaper.
   file that changed on disk. Startup stays opt-in and tray-only. Sign-in
   does not open Settings, restore wallpaper, or start capture. Opening
   Settings manually does not restore wallpaper or start capture; Apply is
-  explicit.
+  explicit. The managed tray service restarts on unexpected failure, while
+  an explicit Quit from the tray exits cleanly and stays closed.
 - **Screensaver.** Keep a separate saved selection and defaults. The idle
-  manager decides when it can run. Suppress only managed wallpaper on
+  manager decides when it can run, and the managed screensaver launcher
+  starts an overlay only when a RunePaper controller is open on that
+  display (closing the app from the tray skips future idle launches;
+  reopening it re-enables them; this gates launch admission rather than
+  terminating an already-running overlay during a brief tray restart).
+  Suppress only managed wallpaper on
   covered displays once the overlay is ready there; resume the same
   wallpaper after dismissal or failure. Leave uncovered displays and
   standalone renderers alone.

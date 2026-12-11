@@ -50,10 +50,13 @@ in {
           ConditionEnvironment = "WAYLAND_DISPLAY";
           # Leave an existing tray and any applied wallpaper alone on switch.
           X-SwitchMethod = "keep-old";
+          StartLimitIntervalSec = "60s";
+          StartLimitBurst = 5;
         };
         Service = {
           ExecStart = "${cfg.package}/bin/papertoy-desktop --tray-only";
-          Restart = "no";
+          Restart = "on-failure";
+          RestartSec = "2s";
         };
         Install.WantedBy = ["graphical-session.target"];
       };

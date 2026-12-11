@@ -179,18 +179,28 @@ fn renderer_args(
     args
 }
 
-pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let Some(opts) = parse(args)? else {
-        println!(
-            "papertoy-screensaver --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
-             Runs a silent overlay without starting the tray. Your idle manager controls when it runs."
-        );
-        return Ok(());
-    };
+struct Prepared {
+    renderer: PathBuf,
+    quiet_profile: PathBuf,
+    file: File,
+    quiet_file: Option<File>,
+    args: Vec<OsString>,
+}
+
+fn prepare(
+    opts: Options,
+    runtime: Option<OsString>,
+    display: Option<OsString>,
+) -> io::Result<Option<Prepared>> {
+    let runtime = PathBuf::from(runtime.ok_or_else(|| io::Error::other("no XDG_RUNTIME_DIR"))?);
+    let display = display.ok_or_else(|| io::Error::other("no WAYLAND_DISPLAY"))?;
+    if !crate::session::is_active(&runtime, &display)? {
+        return Ok(None);
+    }
     let dir = open_profile(&opts.dir)?;
     let (quiet_snapshot, quiet_file) = quiet::snapshot_in(dir.as_ref())?;
     if quiet_snapshot.enabled {
-        return Ok(());
+        return Ok(None);
     }
     let (file, key) = selection(dir.as_ref(), &opts.fallback)?;
     let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
@@ -202,18 +212,44 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             },
         )
     });
-    let fd = file.as_raw_fd();
-    let quiet_fd = quiet_file.as_ref().map(AsRawFd::as_raw_fd);
-    let shader = format!("/proc/self/fd/{fd}");
-    let mut cmd = Command::new(opts.renderer);
+    let shader = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let args = renderer_args(opts.outputs, render, OsStr::new(&shader));
+    Ok(Some(Prepared {
+        renderer: opts.renderer,
+        quiet_profile: quiet::profile_path(&opts.dir),
+        file,
+        quiet_file,
+        args,
+    }))
+}
+
+pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let Some(opts) = parse(args)? else {
+        println!(
+            "papertoy-screensaver --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
+             Starts a silent overlay only when RunePaper is open on this display, without starting the tray. Your idle manager controls when it runs."
+        );
+        return Ok(());
+    };
+    let Some(prepared) = prepare(
+        opts,
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+    )?
+    else {
+        return Ok(());
+    };
+    let fd = prepared.file.as_raw_fd();
+    let quiet_fd = prepared.quiet_file.as_ref().map(AsRawFd::as_raw_fd);
+    let mut cmd = Command::new(prepared.renderer);
     cmd.env_remove("PAPERTOY_MANAGED")
         // Keep checking the configured path even if it didn't exist at
         // launch. The original OFF inode cannot be recycled while held open.
         .arg("--internal-quiet-profile")
-        .arg(quiet::profile_path(&opts.dir))
+        .arg(prepared.quiet_profile)
         .arg("--internal-quiet-baseline")
         .arg(quiet_fd.map_or_else(|| "absent".into(), |fd| fd.to_string()))
-        .args(renderer_args(opts.outputs, render, OsStr::new(&shader)));
+        .args(prepared.args);
     // SAFETY: fcntl is async-signal-safe and both read-only FDs remain
     // owned across exec. No filename lookup can race the selected shader.
     unsafe {
@@ -337,6 +373,96 @@ mod tests {
             .unwrap()
             .fps_cap,
             Some(12)
+        );
+    }
+
+    #[test]
+    fn prepare_skips_when_no_controller_is_open_and_fails_closed_without_session_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = root.path().join("profile");
+        let fallback = root.path().join("fallback.glsl");
+        fs::write(&fallback, "void mainImage() {}").unwrap();
+        let renderer = root.path().join("papertoy-renderer");
+        let make_opts = || {
+            parse(
+                [
+                    OsString::from("--renderer"),
+                    renderer.as_os_str().to_owned(),
+                    OsString::from("--profile-dir"),
+                    profile.as_os_str().to_owned(),
+                    OsString::from("--fallback"),
+                    fallback.as_os_str().to_owned(),
+                    OsString::from("--output"),
+                    OsString::from("DP-1"),
+                ]
+                .into_iter(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        // Missing session env fails closed.
+        assert!(prepare(make_opts(), None, Some(OsString::from("wayland-1"))).is_err());
+        assert!(prepare(make_opts(), Some(runtime.as_os_str().to_owned()), None).is_err());
+
+        // No active controller: skips cleanly without creating files or profile dirs.
+        assert!(
+            prepare(
+                make_opts(),
+                Some(runtime.as_os_str().to_owned()),
+                Some(OsString::from("wayland-1")),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
+        assert!(!profile.exists());
+
+        // Active controller on the display: prepares the overlay launch.
+        let primary = crate::session::claim(&runtime, OsStr::new("wayland-1"), true)
+            .unwrap()
+            .unwrap();
+        let prepared = prepare(
+            make_opts(),
+            Some(runtime.as_os_str().to_owned()),
+            Some(OsString::from("wayland-1")),
+        )
+        .unwrap()
+        .expect("screensaver should launch while controller is open");
+        assert_eq!(prepared.renderer, renderer);
+        assert!(prepared.args.iter().any(|a| a == "id=DP-1,layer=overlay"));
+
+        // Quiet ON still skips even while the controller is open.
+        crate::controller::private_dir(&profile).unwrap();
+        let quiet_marker = profile.join("quiet-mode");
+        fs::write(&quiet_marker, "on\n").unwrap();
+        fs::set_permissions(&quiet_marker, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            prepare(
+                make_opts(),
+                Some(runtime.as_os_str().to_owned()),
+                Some(OsString::from("wayland-1")),
+            )
+            .unwrap()
+            .is_none()
+        );
+        fs::write(&quiet_marker, "off\n").unwrap();
+
+        // Once the controller exits, screensaver skips cleanly again.
+        drop(primary);
+        assert!(
+            prepare(
+                make_opts(),
+                Some(runtime.as_os_str().to_owned()),
+                Some(OsString::from("wayland-1")),
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

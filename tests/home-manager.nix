@@ -68,7 +68,10 @@ in
   assert tray.Install.WantedBy == ["graphical-session.target"];
   assert tray.Unit.ConditionEnvironment == "WAYLAND_DISPLAY";
   assert tray.Unit.X-SwitchMethod == "keep-old";
-  assert tray.Service.Restart == "no";
+  assert tray.Unit.StartLimitIntervalSec == "60s";
+  assert tray.Unit.StartLimitBurst == 5;
+  assert tray.Service.Restart == "on-failure";
+  assert tray.Service.RestartSec == "2s";
   assert (lib.toList tray.Service.ExecStart) == ["${desktop}/bin/papertoy-desktop --tray-only"];
   assert installed desktop noTray;
   assert !(services noTray ? papertoy-tray);
