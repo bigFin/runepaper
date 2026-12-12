@@ -1,21 +1,117 @@
-//! Headless launcher for an idle manager. No controller or desktop state writes.
+//! Screensaver launch admission and the per-profile playback switch.
 use crate::quiet::{self, open_profile};
 use papertoy_profile_store::{MAX_IDENTIFIER_BYTES, MAX_SHADER_SOURCE_BYTES, RenderPreferences};
 use std::{
     collections::BTreeSet,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::{File, OpenOptions},
-    io,
+    io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStringExt, fs::OpenOptionsExt, process::CommandExt},
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStringExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::Command,
 };
 
 pub const SNAPSHOT: &str = "screensaver.glsl";
+pub(crate) const ENABLED_FILENAME: &str = "screensaver-enabled";
 const SOURCE_KEY: &std::ffi::CStr = c"user.papertoy.library-path-v1";
+const ON: &[u8] = b"on\n";
+const OFF: &[u8] = b"off\n";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScreensaverState {
+    #[default]
+    Enabled,
+    Disabled,
+    Unavailable,
+}
+
+impl ScreensaverState {
+    pub fn is_enabled(self) -> bool {
+        self == Self::Enabled
+    }
+
+    pub fn toggle_label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Enable screensaver",
+            Self::Enabled | Self::Unavailable => "Disable screensaver",
+        }
+    }
+}
+
+pub(crate) fn enabled_in(dir: Option<&File>) -> io::Result<bool> {
+    let Some(dir) = dir else { return Ok(true) };
+    let name = CString::new(ENABLED_FILENAME).unwrap();
+    // SAFETY: the owned directory FD and name live through this call.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::NotFound {
+            Ok(true)
+        } else {
+            Err(e)
+        };
+    }
+    // SAFETY: openat succeeded and transferred ownership of the new FD.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let stat = file.metadata()?;
+    // An atomic replacement can unlink this inode after openat.
+    if !stat.is_file()
+        || stat.uid() != unsafe { libc::geteuid() }
+        || stat.mode() & 0o077 != 0
+        || stat.nlink() > 1
+        || !(3..=4).contains(&stat.len())
+    {
+        return Err(io::Error::other(
+            "screensaver state is not a private state file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(5);
+    file.take(5).read_to_end(&mut bytes)?;
+    match bytes.as_slice() {
+        ON => Ok(true),
+        OFF => Ok(false),
+        _ => Err(io::Error::other("invalid screensaver state")),
+    }
+}
+
+pub(crate) fn enabled(path: &Path) -> io::Result<bool> {
+    enabled_in(open_profile(path)?.as_ref())
+}
+
+pub(crate) fn set_enabled(path: &Path, enabled: bool) -> io::Result<()> {
+    let dir = if let Some(dir) = open_profile(path)? {
+        dir
+    } else if enabled {
+        return Ok(());
+    } else {
+        let path = quiet::profile_path(path);
+        crate::controller::private_dir(&path)?;
+        open_profile(&path)?.ok_or_else(|| io::Error::other("profile directory disappeared"))?
+    };
+    if enabled_in(Some(&dir))? == enabled {
+        return Ok(());
+    }
+    // Stage and publish in the validated directory inode, not a reopened path.
+    let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mut staged = tempfile::NamedTempFile::with_prefix_in(".screensaver-enabled-", &parent)?;
+    staged.write_all(if enabled { ON } else { OFF })?;
+    staged.as_file().sync_all()?;
+    staged.persist(parent.join(ENABLED_FILENAME))?;
+    dir.sync_all()
+}
 
 /// Stamp the path used by the Library onto the same staged inode as the GLSL.
 /// If the filesystem does not support user attributes, the bytes can still be
@@ -202,6 +298,9 @@ fn prepare(
     if quiet_snapshot.enabled {
         return Ok(None);
     }
+    if !enabled_in(dir.as_ref())? {
+        return Ok(None);
+    }
     let (file, key) = selection(dir.as_ref(), &opts.fallback)?;
     let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
     let render = dir.as_ref().map_or(defaults, |dir| {
@@ -268,7 +367,99 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Read, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{PermissionsExt, symlink},
+        },
+    };
+
+    #[test]
+    fn enabled_defaults_without_writes_and_persists_private_transitions() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("nested/profile");
+        assert!(enabled(&profile).unwrap());
+        set_enabled(&profile, true).unwrap();
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+
+        crate::controller::private_dir(&profile).unwrap();
+        assert!(enabled(&profile).unwrap());
+        set_enabled(&profile, true).unwrap();
+        assert_eq!(profile.read_dir().unwrap().count(), 0);
+        fs::remove_dir(&profile).unwrap();
+
+        let marker = profile.join(ENABLED_FILENAME);
+        for (value, bytes) in [(false, OFF), (true, ON)] {
+            set_enabled(&profile, value).unwrap();
+            assert_eq!(profile.metadata().unwrap().mode() & 0o777, 0o700);
+            let stat = marker.metadata().unwrap();
+            assert_eq!(stat.mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert_eq!(enabled(&profile).unwrap(), value);
+            set_enabled(&profile, value).unwrap();
+            assert_eq!(marker.metadata().unwrap().ino(), stat.ino());
+            assert_eq!(profile.read_dir().unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn unsafe_state_cannot_be_read_or_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        crate::controller::private_dir(&profile).unwrap();
+        let rejects = |path: &Path| {
+            assert!(enabled(path).is_err());
+            assert!(set_enabled(path, true).is_err());
+            assert!(set_enabled(path, false).is_err());
+        };
+        let alias = root.path().join("alias");
+        symlink(&profile, &alias).unwrap();
+        rejects(&alias);
+        rejects(&alias.join("."));
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o755)).unwrap();
+        rejects(&profile);
+        assert_eq!(profile.read_dir().unwrap().count(), 0);
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let marker = profile.join(ENABLED_FILENAME);
+        let target = root.path().join("target");
+        symlink(&target, &marker).unwrap();
+        rejects(&profile);
+        assert!(!target.exists());
+        fs::write(&target, ON).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        rejects(&profile);
+        assert_eq!(fs::read_link(&marker).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), ON);
+        fs::remove_file(&marker).unwrap();
+
+        fs::hard_link(&target, &marker).unwrap();
+        rejects(&profile);
+        assert_eq!(
+            marker.metadata().unwrap().ino(),
+            target.metadata().unwrap().ino()
+        );
+        fs::remove_file(&marker).unwrap();
+        let name = CString::new(marker.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is NUL terminated and lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        rejects(&profile);
+        fs::remove_file(&marker).unwrap();
+
+        fs::write(&marker, ON).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        rejects(&profile);
+        assert_eq!(marker.metadata().unwrap().mode() & 0o777, 0o644);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        for bytes in [b"yes".as_slice(), b"on\nignored", b"on", b"OFF\n"] {
+            fs::write(&marker, bytes).unwrap();
+            rejects(&profile);
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+        }
+        fs::remove_file(&marker).unwrap();
+        assert!(enabled(&profile).unwrap());
+    }
 
     #[test]
     fn selection_pins_bytes_and_key_even_when_replaced_with_identical_bytes() {
@@ -427,42 +618,49 @@ mod tests {
         let primary = crate::session::claim(&runtime, OsStr::new("wayland-1"), true)
             .unwrap()
             .unwrap();
-        let prepared = prepare(
-            make_opts(),
-            Some(runtime.as_os_str().to_owned()),
-            Some(OsString::from("wayland-1")),
-        )
-        .unwrap()
-        .expect("screensaver should launch while controller is open");
+        let attempt = || {
+            prepare(
+                make_opts(),
+                Some(runtime.as_os_str().to_owned()),
+                Some(OsString::from("wayland-1")),
+            )
+        };
+        let prepared = attempt()
+            .unwrap()
+            .expect("screensaver should launch while controller is open");
         assert_eq!(prepared.renderer, renderer);
         assert!(prepared.args.iter().any(|a| a == "id=DP-1,layer=overlay"));
 
-        // Quiet ON still skips even while the controller is open.
-        crate::controller::private_dir(&profile).unwrap();
-        let quiet_marker = profile.join("quiet-mode");
-        fs::write(&quiet_marker, "on\n").unwrap();
-        fs::set_permissions(&quiet_marker, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!profile.exists());
+        quiet::set_enabled(&profile, true).unwrap();
+        assert!(attempt().unwrap().is_none(), "Quiet overrides Enabled");
+        set_enabled(&profile, false).unwrap();
+        quiet::set_enabled(&profile, false).unwrap();
         assert!(
-            prepare(
-                make_opts(),
-                Some(runtime.as_os_str().to_owned()),
-                Some(OsString::from("wayland-1")),
-            )
-            .unwrap()
-            .is_none()
+            attempt().unwrap().is_none(),
+            "Quiet Off does not override Disabled"
         );
-        fs::write(&quiet_marker, "off\n").unwrap();
+        set_enabled(&profile, true).unwrap();
+        assert!(attempt().unwrap().is_some());
+
+        let marker = profile.join(ENABLED_FILENAME);
+        fs::write(&marker, b"bad\n").unwrap();
+        assert!(attempt().is_err());
+        fs::remove_file(&marker).unwrap();
+        let target = root.path().join("target");
+        fs::write(&target, ON).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &marker).unwrap();
+        assert!(attempt().is_err());
+        assert_eq!(fs::read(&target).unwrap(), ON);
+        fs::remove_file(&marker).unwrap();
+        assert!(
+            attempt().unwrap().is_some(),
+            "removing invalid state recovers default"
+        );
 
         // Once the controller exits, screensaver skips cleanly again.
         drop(primary);
-        assert!(
-            prepare(
-                make_opts(),
-                Some(runtime.as_os_str().to_owned()),
-                Some(OsString::from("wayland-1")),
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(attempt().unwrap().is_none());
     }
 }

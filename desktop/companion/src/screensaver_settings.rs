@@ -1,6 +1,8 @@
 //! The screensaver's own defaults, independent of wallpaper Apply.
 use crate::{
+    controller::Quiet,
     render_preferences::{Mode, Policy, parse},
+    screensaver::ScreensaverState,
     settings::Settings,
 };
 use rune::{El, LiveRegion, TextEdit, col, row, text};
@@ -66,19 +68,60 @@ fn save(s: &mut Settings) {
 pub fn view(s: &Settings, k: &Kit) -> El {
     let d = &s.screensaver_settings;
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let section = col().w_full().gap(6.).child(
-        Button::new("Screensaver")
-            .variant(ButtonVariant::Neutral)
-            .on_press(|s: &mut Settings| s.screensaver_settings.open = !s.screensaver_settings.open)
-            .build(k)
-            .key("screensaver-settings-section")
-            .press_on_return()
-            .expanded(d.open),
-    );
+    let status = match (s.screensaver_enabled, s.quiet) {
+        (ScreensaverState::Disabled, _) => "Screensaver is off.",
+        (ScreensaverState::Unavailable, _) => {
+            "Screensaver state is unreadable. Idle launches are blocked."
+        }
+        (ScreensaverState::Enabled, Quiet::On) => {
+            "Screensaver is on, but Quiet mode blocks idle launches."
+        }
+        (ScreensaverState::Enabled, Quiet::Unavailable) => {
+            "Screensaver is on, but idle launches are blocked because Quiet mode is unavailable."
+        }
+        (ScreensaverState::Enabled, Quiet::Off) => {
+            "Screensaver is on. Your idle manager starts it."
+        }
+    };
+    let section = col()
+        .w_full()
+        .gap(6.)
+        .child(
+            Button::new("Screensaver")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut Settings| {
+                    s.screensaver_settings.open = !s.screensaver_settings.open
+                })
+                .build(k)
+                .key("screensaver-settings-section")
+                .press_on_return()
+                .expanded(d.open),
+        )
+        .child(
+            caption(status)
+                .key("screensaver-enable-status")
+                .live_region(LiveRegion::Polite),
+        )
+        .children((!s.screensaver_toggle_notice.is_empty()).then(|| {
+            caption(&s.screensaver_toggle_notice)
+                .key("screensaver-toggle-notice")
+                .live_region(LiveRegion::Polite)
+        }));
     if !d.open {
         return section;
     }
     section
+        .child(
+            row().child(
+                Button::new(s.screensaver_enabled.toggle_label())
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(s.playback_switch_disabled())
+                    .on_press(Settings::toggle_screensaver_enabled)
+                    .build(k)
+                    .key("screensaver-toggle")
+                    .press_on_return(),
+            ),
+        )
         .child(caption(
             "Used the next time the screensaver starts. Blank defaults mean native size or display rate.",
         ))

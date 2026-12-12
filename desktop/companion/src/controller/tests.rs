@@ -1531,10 +1531,14 @@ fn screensaver_report_does_not_retag_later_renderer_loss() {
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     let dir = root.join("config");
     private_dir(&dir).unwrap();
-    fs::write(dir.join(store::PROFILE_FILENAME), seed("'test-output'")).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let launcher = seed("'test-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    fs::write(&disk, &launcher).unwrap();
+    let preferences = dir.join("render-preferences.toml");
+    fs::write(&preferences, "# keep these preferences\n").unwrap();
     let shader = root.join("Screen.glsl");
     fs::write(&shader, "// screensaver").unwrap();
-    let controller = Controller::new(bin, root.into(), dir, Default::default());
+    let controller = Controller::new(bin, root.into(), dir.clone(), Default::default());
     let (jobs, incoming) = mpsc::channel();
     let (reports, responses) = mpsc::channel();
     let worker = std::thread::spawn(move || {
@@ -1550,10 +1554,33 @@ fn screensaver_report_does_not_retag_later_renderer_loss() {
     let saved = report();
     assert!(saved.screensaver && saved.text.contains("Saved Screen"));
 
-    let pid = fs::read_to_string(root.join("pid"))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pid_text = fs::read_to_string(root.join("pid")).unwrap();
+    let args = fs::read_to_string(root.join("argv")).unwrap();
+    assert!(args.lines().any(|arg| arg == "--audio-reactive"));
+    let snapshot = dir.join(SCREENSAVER_FILENAME);
+    let inode = snapshot.metadata().unwrap().ino();
+    for (id, enabled, state) in [
+        (3, false, ScreensaverState::Disabled),
+        (4, true, ScreensaverState::Enabled),
+    ] {
+        jobs.send(Job(id, Action::SetScreensaverEnabled(enabled), 0))
+            .unwrap();
+        let result = report();
+        assert!(result.screensaver && result.text.is_empty());
+        assert_eq!(result.screensaver_enabled, Some(state));
+        assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid_text);
+        assert!(Path::new("/proc").join(&pid_text).exists());
+        assert_eq!(fs::read_to_string(root.join("argv")).unwrap(), args);
+        assert_eq!(fs::read_to_string(&disk).unwrap(), launcher);
+        assert_eq!(
+            fs::read_to_string(&preferences).unwrap(),
+            "# keep these preferences\n"
+        );
+        assert_eq!(fs::read(&snapshot).unwrap(), b"// screensaver");
+        assert_eq!(snapshot.metadata().unwrap().ino(), inode);
+    }
+
+    let pid = pid_text.parse().unwrap();
     // SAFETY: the fixture wrote its own child PID and the worker still owns it.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     let loss = report();
@@ -1561,6 +1588,60 @@ fn screensaver_report_does_not_retag_later_renderer_loss() {
     assert!(loss.text.starts_with("Renderer stopped:"), "{}", loss.text);
     drop(jobs);
     worker.join().unwrap();
+}
+
+#[test]
+fn screensaver_state_restarts_and_external_changes_publish_only_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let c = quiet_fixture(root);
+    let dir = c.dir.clone();
+    assert_eq!(c.screensaver_enabled(), ScreensaverState::Enabled);
+    assert!(!dir.exists());
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || c.run(incoming, |r| reports.send(r).unwrap()));
+    let report = || responses.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.send(Job(1, Action::SetScreensaverEnabled(false), 0))
+        .unwrap();
+    assert_eq!(
+        report().screensaver_enabled,
+        Some(ScreensaverState::Disabled)
+    );
+    drop(jobs);
+    worker.join().unwrap();
+
+    let c = quiet_fixture(root);
+    assert_eq!(c.screensaver_enabled(), ScreensaverState::Disabled);
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || c.run(incoming, |r| reports.send(r).unwrap()));
+    let external = |state| {
+        let r = responses.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(r.screensaver_enabled, Some(state));
+        assert!(!r.screensaver && !r.quiet_event && r.text.is_empty());
+    };
+    let marker = dir.join(screensaver::ENABLED_FILENAME);
+    fs::write(&marker, b"bad\n").unwrap();
+    external(ScreensaverState::Unavailable);
+    jobs.send(Job(2, Action::SetScreensaverEnabled(false), 0))
+        .unwrap();
+    let failed = responses.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(failed.screensaver && failed.text.contains("invalid screensaver state"));
+    assert_eq!(
+        failed.screensaver_enabled,
+        Some(ScreensaverState::Unavailable)
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"bad\n");
+    fs::remove_file(&marker).unwrap();
+    external(ScreensaverState::Enabled);
+    assert!(matches!(
+        responses.recv_timeout(QUIET_POLL * 2),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    drop(jobs);
+    worker.join().unwrap();
+    assert!(!dir.join(store::PROFILE_FILENAME).exists() && !root.join("pid").exists());
 }
 
 #[test]

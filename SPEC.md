@@ -27,7 +27,7 @@ as a standalone renderer without RunePaper.
   manager decides when it can run, and the managed screensaver launcher
   starts an overlay only when a RunePaper controller is open on that
   display (closing the app from the tray skips future idle launches;
-  reopening it re-enables them; this gates launch admission rather than
+  reopening it permits them if enabled; this gates launch admission rather than
   terminating an already-running overlay during a brief tray restart).
   Suppress only managed wallpaper on
   covered displays once the overlay is ready there; resume the same
@@ -36,14 +36,14 @@ as a standalone renderer without RunePaper.
 - **Quiet mode.** Stop owned animation, capture, and automatic previews.
   Turning Quiet off does not restart wallpaper or capture. It leaves other
   applications, standalone rendering, and the screen locker alone.
-- **Separate playback switches (follow-up).** Give Wallpaper and
-  Screensaver independently labeled on/off controls. Turning one off
-  keeps its saved selection and settings and leaves the other enabled if
-  it was already enabled. Turning Screensaver on permits future idle
-  activation; it does not launch an overlay now. Keep the existing
-  explicit-start and audio rules for Wallpaper. Quiet remains the global
-  override. Decide whether enabled states persist across sign-in when
-  designing the controls; no choice should imply automatic restore.
+- **Separate playback switches.** Screensaver has an independent on/off
+  control in the tray and Settings. Its per-profile `screensaver-enabled`
+  marker defaults to enabled when absent and persists across sign-in
+  without implying automatic restore. Turning Screensaver off keeps its
+  saved selection and settings and leaves wallpaper and capture alone.
+  Turning it on permits future idle activation; it does not launch an
+  overlay now. Keep the existing explicit-start and audio rules for
+  Wallpaper. Quiet remains the global override.
 - **Lock-screen artwork.** Export a still explicitly at its own resolution,
   with no FPS setting. Failed or cancelled export preserves the previous
   still. The locker owns authentication and background selection; nothing

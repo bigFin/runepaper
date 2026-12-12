@@ -183,6 +183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let export_dir = dir.clone();
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let quiet = owned.quiet();
+    let screensaver_enabled = owned.screensaver_enabled();
     let (tx, rx) = sync_channel(1);
     let app = App::new(AppSpec {
         min_size: Some((540., 350.)),
@@ -205,6 +206,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             validator: Some(validate_tx),
             preview_enabled,
             quiet,
+            screensaver_enabled,
             preview_needs_choice: quiet.blocks_playback(),
             stop: quitting,
             output: output.map(papertoy_profile_store::DisplayTarget::Named),
@@ -284,7 +286,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             s.ready();
         });
     });
-    let icon = tray::create(app.handle(), quiet);
+    let icon = tray::create(app.handle(), quiet, screensaver_enabled);
     app.handle().update(move |s, _| {
         s.tray = icon;
         s.refresh_tray();

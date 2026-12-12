@@ -2,6 +2,7 @@ use crate::catalog::{Command, Listing};
 use crate::controller::{Action, Job, Playback, Quiet, Report, ShaderSource, name};
 use crate::live_preview::{Document, Generation};
 use crate::render_preferences::{Policy, Store, Wallpaper};
+use crate::screensaver::ScreensaverState;
 use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget};
 use rune::tok::{space, type_};
@@ -110,6 +111,7 @@ pub struct Settings {
     pub(super) preview_notice: String,
     pub(super) screensaver_notice: String,
     pub(super) screensaver_pending: bool,
+    pub(super) screensaver_toggle_notice: String,
     pub(super) screensaver_settings: crate::screensaver_settings::Draft,
     pub(super) lock_export: crate::lock_export::Export,
     pub(super) saved_shader_notice: String,
@@ -150,6 +152,7 @@ pub struct Settings {
     pub retry: bool,
     pub playback: Playback,
     pub quiet: Quiet,
+    pub screensaver_enabled: ScreensaverState,
     pub(super) quiet_epoch: u64,
     pub(super) quiet_starting: bool,
     pub login: crate::login::Login,
@@ -488,24 +491,35 @@ impl Settings {
                 format!("Papertoy: {quiet} {}", self.status)
             };
             tray.set_tooltip(tooltip);
-            tray.set_menu(crate::tray::menu(
-                self.playback,
-                self.quiet,
-                self.quiet_toggle_disabled(),
-            ));
+            tray.set_menu(self.tray_menu());
         }
+    }
+    fn tray_menu(&self) -> Vec<rune::TrayItem> {
+        crate::tray::menu(
+            self.playback,
+            self.quiet,
+            self.screensaver_enabled,
+            self.playback_switch_disabled(),
+        )
     }
     fn pending(&self) -> bool {
         self.status_kind.pending() || self.screensaver_pending
     }
-    fn quiet_toggle_disabled(&self) -> bool {
+    pub(super) fn playback_switch_disabled(&self) -> bool {
         // A tray event can arrive before the initial draft request.
         // Don't let it displace the transaction that loads the saved revision.
         self.generation == 0 || self.pending()
     }
     pub fn toggle_quiet(&mut self) {
-        if !self.quiet_toggle_disabled() {
+        if !self.playback_switch_disabled() {
             self.send(Action::SetQuiet(self.quiet != Quiet::On));
+        }
+    }
+    pub fn toggle_screensaver_enabled(&mut self) {
+        if !self.playback_switch_disabled() {
+            self.send(Action::SetScreensaverEnabled(
+                self.screensaver_enabled == ScreensaverState::Disabled,
+            ));
         }
     }
     pub fn send(&mut self, action: Action) {
@@ -525,7 +539,8 @@ impl Settings {
             _ => StatusKind::Pending,
         };
         let is_apply = matches!(action, Action::Apply(..));
-        let is_screensaver = matches!(action, Action::UseAsScreensaver(_));
+        let screensaver_toggle = matches!(action, Action::SetScreensaverEnabled(_));
+        let is_screensaver = screensaver_toggle || matches!(action, Action::UseAsScreensaver(_));
         let starting_quiet = matches!(action, Action::SetQuiet(true));
         let message = match action {
             Action::LoadDraft => "Reading saved wallpaper…",
@@ -536,7 +551,9 @@ impl Settings {
         };
         if worker.try_send(Job(id, action, self.quiet_epoch)).is_err() {
             let message = "Worker unavailable. Restart Settings.".into();
-            if is_screensaver {
+            if screensaver_toggle {
+                self.screensaver_toggle_status(message);
+            } else if is_screensaver {
                 self.screensaver_status(message);
             } else {
                 self.status(message);
@@ -550,7 +567,11 @@ impl Settings {
         }
         if is_screensaver {
             self.screensaver_pending = true;
-            self.screensaver_status("Saving screensaver…".into());
+            if screensaver_toggle {
+                self.screensaver_toggle_status("Saving screensaver state…".into());
+            } else {
+                self.screensaver_status("Saving screensaver…".into());
+            }
             self.refresh_tray();
         } else {
             if starting_quiet {
@@ -562,6 +583,17 @@ impl Settings {
         }
     }
     pub fn report(&mut self, r: Report) {
+        if let Some(state) = r.screensaver_enabled {
+            self.screensaver_enabled = state;
+            if r.screensaver {
+                self.screensaver_pending = false;
+                self.screensaver_toggle_status(r.text);
+            } else if !self.screensaver_pending {
+                self.screensaver_toggle_notice.clear();
+            }
+            self.refresh_tray();
+            return;
+        }
         if r.screensaver {
             if std::mem::take(&mut self.screensaver_pending) {
                 self.screensaver_status(r.text);
@@ -649,6 +681,12 @@ impl Settings {
     fn screensaver_status(&mut self, message: String) {
         eprintln!("Papertoy: {message}");
         self.screensaver_notice = message;
+    }
+    fn screensaver_toggle_status(&mut self, message: String) {
+        if !message.is_empty() {
+            eprintln!("Papertoy: {message}");
+        }
+        self.screensaver_toggle_notice = message;
     }
     pub(super) fn use_as_screensaver(&mut self) {
         if self.screensaver_pending {
@@ -1352,7 +1390,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             Button::new(s.quiet.toggle_label())
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
-                .disabled(s.quiet_toggle_disabled())
+                .disabled(s.playback_switch_disabled())
                 .on_press(Settings::toggle_quiet)
                 .build(k)
                 .key("quiet-mode")
@@ -1616,9 +1654,98 @@ mod tests {
             ..Default::default()
         };
         s.toggle_quiet();
+        s.toggle_screensaver_enabled();
         assert!(jobs.try_recv().is_err() && s.generation == 0);
         s.send(Action::LoadDraft);
         assert!(matches!(jobs.try_recv(), Ok(Job(1, Action::LoadDraft, 0))));
+    }
+
+    #[test]
+    fn screensaver_reports_sync_tray_without_touching_wallpaper_status_or_preview() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let (live, _wake) = crate::live_preview::Control::channel();
+        let mut s = Settings {
+            worker: Some(worker),
+            generation: 1,
+            playback: Playback::Running,
+            status: "Wallpaper running".into(),
+            live_preview: Some(live),
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        let preview = s.live_generation.clone().unwrap();
+        for (enabled, state, old_label, new_label) in [
+            (
+                false,
+                ScreensaverState::Disabled,
+                "Disable screensaver",
+                "Enable screensaver",
+            ),
+            (
+                true,
+                ScreensaverState::Enabled,
+                "Enable screensaver",
+                "Disable screensaver",
+            ),
+        ] {
+            s.toggle_screensaver_enabled();
+            assert!(
+                matches!(jobs.try_recv(), Ok(Job(2, Action::SetScreensaverEnabled(value), 0)) if value == enabled)
+            );
+            assert!(
+                s.tray_menu()
+                    .contains(&rune::TrayItem::action("screensaver", old_label).enabled(false))
+            );
+            s.toggle_screensaver_enabled();
+            assert!(jobs.try_recv().is_err());
+            s.report(Report {
+                screensaver: true,
+                screensaver_enabled: Some(state),
+                ..Default::default()
+            });
+            assert!(!s.pending());
+            assert!(
+                s.tray_menu()
+                    .contains(&rune::TrayItem::action("screensaver", new_label))
+            );
+            assert_eq!(s.generation, 1);
+            assert_eq!(s.status, "Wallpaper running");
+            assert!(s.playback == Playback::Running);
+            assert!(Arc::ptr_eq(&preview, s.live_generation.as_ref().unwrap()));
+        }
+
+        s.quiet = Quiet::On;
+        s.quiet_epoch = 1;
+        s.playback = Playback::Paused;
+        s.toggle_screensaver_enabled();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job(2, Action::SetScreensaverEnabled(false), 1))
+        ));
+        s.report(Report {
+            screensaver: true,
+            screensaver_enabled: Some(ScreensaverState::Unavailable),
+            text: "Could not save screensaver state".into(),
+            ..Default::default()
+        });
+        assert!(s.screensaver_toggle_notice.starts_with("Could not save"));
+        s.send(Action::SetQuiet(false));
+        let status = s.status.clone();
+        s.report(Report {
+            screensaver_enabled: Some(ScreensaverState::Disabled),
+            ..Default::default()
+        });
+        assert!(s.pending() && s.status == status && s.quiet == Quiet::On);
+        assert!(
+            s.tray_menu().contains(
+                &rune::TrayItem::action("screensaver", "Enable screensaver").enabled(false)
+            )
+        );
+        assert!(s.screensaver_toggle_notice.is_empty());
     }
 
     #[test]

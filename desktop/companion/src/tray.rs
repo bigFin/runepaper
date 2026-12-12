@@ -1,5 +1,6 @@
 //! Linux SNI: send portable symbolic-style pixels directly to the panel.
 use crate::controller::{Action, Playback, Quiet};
+use crate::screensaver::ScreensaverState;
 use crate::settings::Settings;
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
@@ -10,7 +11,12 @@ pub fn raise(app: &AppHandle<Settings>, token: Option<String>) {
         app.open();
     }
 }
-pub fn menu(playback: Playback, quiet: Quiet, pending: bool) -> Vec<TrayItem> {
+pub fn menu(
+    playback: Playback,
+    quiet: Quiet,
+    screensaver_enabled: ScreensaverState,
+    pending: bool,
+) -> Vec<TrayItem> {
     let mut items = vec![TrayItem::action("open", "Open settings")];
     match playback {
         Playback::Running => {
@@ -23,13 +29,18 @@ pub fn menu(playback: Playback, quiet: Quiet, pending: bool) -> Vec<TrayItem> {
         Playback::Idle => (),
     }
     items.extend([
+        TrayItem::action("screensaver", screensaver_enabled.toggle_label()).enabled(!pending),
         TrayItem::action("quiet", quiet.toggle_label()).enabled(!pending),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Papertoy Desktop"),
     ]);
     items
 }
-pub fn create(app: AppHandle<Settings>, quiet: Quiet) -> Option<Tray> {
+pub fn create(
+    app: AppHandle<Settings>,
+    quiet: Quiet,
+    screensaver_enabled: ScreensaverState,
+) -> Option<Tray> {
     let pixmap = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png"))
         .inspect_err(|e| eprintln!("Papertoy tray icon unavailable: {e}"))
         .ok()?;
@@ -42,7 +53,7 @@ pub fn create(app: AppHandle<Settings>, quiet: Quiet) -> Option<Tray> {
     // when the application-specific name is missing from their icon theme.
     // The transparent pixels also let panels such as Sitka recolor the dots.
     .tooltip(format!("Papertoy: {}", quiet.status()))
-    .menu(menu(Playback::Idle, quiet, true));
+    .menu(menu(Playback::Idle, quiet, screensaver_enabled, true));
     Tray::new(spec, move |evt| match evt {
         TrayEvent::Activate { token } => raise(&app, token),
         TrayEvent::Menu(id) if id == "open" => raise(&app, None),
@@ -56,6 +67,9 @@ pub fn create(app: AppHandle<Settings>, quiet: Quiet) -> Option<Tray> {
                 s.send(Action::Resume)
             }
         }),
+        TrayEvent::Menu(id) if id == "screensaver" => {
+            app.update(|s, _| s.toggle_screensaver_enabled())
+        }
         TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
         TrayEvent::Menu(id) if id == "quit" => {
             let window = app.clone();
@@ -82,8 +96,11 @@ mod tests {
             (Playback::Running, "pause", "Pause wallpaper"),
             (Playback::Paused, "resume", "Resume wallpaper"),
         ] {
-            assert!(menu(playback, Quiet::Off, false).contains(&TrayItem::action(id, label)));
-            let pending = menu(playback, Quiet::Off, true);
+            assert!(
+                menu(playback, Quiet::Off, ScreensaverState::Enabled, false)
+                    .contains(&TrayItem::action(id, label))
+            );
+            let pending = menu(playback, Quiet::Off, ScreensaverState::Enabled, true);
             assert!(pending.contains(&TrayItem::action(id, label).enabled(false)));
             assert!(pending.contains(&TrayItem::action("quit", "Quit Papertoy Desktop")));
         }
@@ -91,11 +108,49 @@ mod tests {
 
     #[test]
     fn quiet_toggle_does_not_offer_resume_until_quiet_is_off() {
-        let menu_on = menu(Playback::Paused, Quiet::On, false);
+        let menu_on = menu(
+            Playback::Paused,
+            Quiet::On,
+            ScreensaverState::Enabled,
+            false,
+        );
         assert!(menu_on.contains(&TrayItem::action("quiet", "Turn off Quiet mode")));
         assert!(menu_on.contains(&TrayItem::action("resume", "Resume wallpaper").enabled(false)));
-        let pending = menu(Playback::Idle, Quiet::Off, true);
+        let pending = menu(Playback::Idle, Quiet::Off, ScreensaverState::Enabled, true);
         assert!(pending.contains(&TrayItem::action("quiet", "Turn on Quiet mode").enabled(false)));
+    }
+
+    #[test]
+    fn screensaver_switch_precedes_quiet_and_is_independent_of_both_playback_and_quiet() {
+        for (state, label) in [
+            (ScreensaverState::Enabled, "Disable screensaver"),
+            (ScreensaverState::Disabled, "Enable screensaver"),
+            (ScreensaverState::Unavailable, "Disable screensaver"),
+        ] {
+            for pending in [false, true] {
+                let switch = TrayItem::action("screensaver", label).enabled(!pending);
+                let running = menu(Playback::Running, Quiet::Off, state, pending);
+                assert_eq!(
+                    running[1],
+                    TrayItem::action("pause", "Pause wallpaper").enabled(!pending)
+                );
+                assert_eq!(running[2], switch);
+                assert_eq!(
+                    running[3],
+                    TrayItem::action("quiet", "Turn on Quiet mode").enabled(!pending)
+                );
+                let paused = menu(Playback::Paused, Quiet::On, state, pending);
+                assert_eq!(
+                    paused[1],
+                    TrayItem::action("resume", "Resume wallpaper").enabled(false)
+                );
+                assert_eq!(paused[2], switch);
+                assert_eq!(
+                    paused[3],
+                    TrayItem::action("quiet", "Turn off Quiet mode").enabled(!pending)
+                );
+            }
+        }
     }
 
     #[test]

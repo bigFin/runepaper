@@ -4,6 +4,7 @@ mod tests;
 use crate::{
     playback_gate::PlaybackGate,
     recovery::{self, Intent},
+    screensaver::{self, ScreensaverState},
     wire::{self, Renderer},
 };
 use papertoy_profile_store::{
@@ -48,6 +49,7 @@ pub enum Action {
         u8,
     ),
     UseAsScreensaver(PathBuf),
+    SetScreensaverEnabled(bool),
     Retry,
 }
 pub struct Job(pub u64, pub Action, pub u64);
@@ -164,6 +166,7 @@ pub struct Report {
     pub id: u64,
     pub text: String,
     pub screensaver: bool,
+    pub screensaver_enabled: Option<ScreensaverState>,
     pub restored: Option<RestoredDraft>,
     pub restored_brightness: Option<u8>,
     pub confirmed_apply: Option<u64>,
@@ -214,6 +217,7 @@ pub struct Controller {
     defer_restore: bool,
     quiet: QuietWatch,
     quiet_applied_epoch: u64,
+    screensaver_enabled: ScreensaverState,
 }
 pub fn name(path: &Path) -> &str {
     path.file_stem()
@@ -306,7 +310,7 @@ fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
 impl Controller {
     pub fn new(bin: PathBuf, runtime: PathBuf, dir: PathBuf, stop: Arc<AtomicBool>) -> Self {
         let quiet = QuietWatch::new(&dir);
-        Self {
+        let mut controller = Self {
             bin,
             runtime,
             dir,
@@ -323,10 +327,44 @@ impl Controller {
             defer_restore: false,
             quiet,
             quiet_applied_epoch: 0,
-        }
+            screensaver_enabled: ScreensaverState::default(),
+        };
+        controller.refresh_screensaver_enabled();
+        controller
     }
     pub fn quiet(&self) -> Quiet {
         self.quiet.state
+    }
+    pub fn screensaver_enabled(&self) -> ScreensaverState {
+        self.screensaver_enabled
+    }
+    fn refresh_screensaver_enabled(&mut self) -> bool {
+        let state = match screensaver::enabled(&self.dir) {
+            Ok(true) => ScreensaverState::Enabled,
+            Ok(false) => ScreensaverState::Disabled,
+            Err(e) => {
+                if self.screensaver_enabled != ScreensaverState::Unavailable {
+                    eprintln!(
+                        "Papertoy: Cannot read screensaver state in {}: {e}",
+                        self.dir.display()
+                    );
+                }
+                ScreensaverState::Unavailable
+            }
+        };
+        std::mem::replace(&mut self.screensaver_enabled, state) != state
+    }
+    fn set_screensaver_enabled(&mut self, enabled: bool) -> Result<String, String> {
+        let result = screensaver::set_enabled(&self.dir, enabled);
+        self.refresh_screensaver_enabled();
+        result.map_err(|e| format!("Could not save screensaver state: {e}."))?;
+        if self.screensaver_enabled == ScreensaverState::Unavailable
+            || self.screensaver_enabled.is_enabled() != enabled
+        {
+            return Err("Screensaver state changed. Check the status and try again.".into());
+        }
+        // The toggle's status caption already describes the new state.
+        Ok(String::new())
     }
     fn read_profile(&self) -> Result<Option<SavedProfile>, StoreError> {
         match prepare_private_dir(&self.dir, !self.defer_restore) {
@@ -614,6 +652,7 @@ impl Controller {
                 }
             }
             Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
+            Action::SetScreensaverEnabled(enabled) => self.set_screensaver_enabled(enabled),
             Action::Apply(shader, output, render, audio, recipe, overrides, brightness) => {
                 let gate = self.playback_gate()?;
                 if self.recovery {
@@ -1071,6 +1110,7 @@ impl Controller {
             quiet_epoch: self.quiet.epoch,
             quiet_event,
             screensaver: false,
+            screensaver_enabled: None,
         }
     }
     pub fn run(mut self, inbox: Receiver<Job>, mut emit: impl FnMut(Report)) {
@@ -1091,11 +1131,28 @@ impl Controller {
                     });
                     continue;
                 }
+                Ok(Job(_, Action::SetScreensaverEnabled(enabled), _)) => {
+                    // Like saving the selection, this must not retag wallpaper reports.
+                    let text = self.set_screensaver_enabled(enabled).unwrap_or_else(|e| e);
+                    emit(Report {
+                        text,
+                        screensaver: true,
+                        screensaver_enabled: Some(self.screensaver_enabled()),
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 Ok(job) => {
                     id = job.0;
                     self.work_reporting(job, &mut emit).unwrap_or_else(|e| e)
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    if self.refresh_screensaver_enabled() {
+                        emit(Report {
+                            screensaver_enabled: Some(self.screensaver_enabled()),
+                            ..Default::default()
+                        });
+                    }
                     if let Some(text) = self.refresh_quiet() {
                         emit(self.report(id, text, true));
                         continue;
