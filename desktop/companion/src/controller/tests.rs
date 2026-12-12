@@ -5,6 +5,19 @@ use std::os::unix::fs::symlink;
 use std::sync::mpsc;
 use std::time::Instant;
 
+fn with_source(profile: &ConfirmedProfile, source: &str) -> ConfirmedProfile {
+    let mut p = profile.clone();
+    let store::Engine::PaperToy {
+        content: store::PaperToyContent::Glsl { shader_source, .. },
+        ..
+    } = &mut p.engine
+    else {
+        panic!()
+    };
+    *shader_source = source.into();
+    p
+}
+
 fn seed(target: &str) -> String {
     format!(
         "# do not rewrite on restore\nversion = 1\nrevision = 7\n[last_confirmed]\nshader_path = '/missing/seed.glsl'\nshader_source = 'seed'\nselected_output = {target}\n"
@@ -48,7 +61,13 @@ fn imported_bytes_are_checked_once_then_restore_and_retry_are_offline() {
     fs::write(&file, source).unwrap();
     c.work(Job(3, apply(), 0)).unwrap();
     assert_eq!(
-        store::load(&c.dir).unwrap().unwrap().profile.shader_source,
+        store::load(&c.dir)
+            .unwrap()
+            .unwrap()
+            .profile
+            .legacy_glsl()
+            .unwrap()
+            .shader_source,
         source
     );
     drop(c);
@@ -115,10 +134,16 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
         assert_ne!(pid, next, "strength-only change must restart");
         pid = next;
         let saved = store::load(&c.dir).unwrap().unwrap();
-        assert_eq!(saved.profile.audio_controls, controls);
+        assert_eq!(
+            saved.profile.legacy_glsl().unwrap().audio_controls,
+            controls
+        );
         let witness = crate::recovery::Intent::new(Some(&saved), &saved.profile).unwrap();
         let mut other = saved.clone();
-        other.profile.audio_controls.recipe_strength_percent += 1;
+        let store::Engine::PaperToy { audio, .. } = &mut other.profile.engine else {
+            panic!()
+        };
+        audio.controls.recipe_strength_percent += 1;
         assert!(witness.check(Some(&other)).is_err());
     }
     let expected = "--all-displays --audio-reactive --audio-time-reactive --audio-time-strength 1.35 --audio-visual-reactive --audio-visual-strength 2.05 --audio-recipe soft-glow --audio-recipe-strength 0.45";
@@ -573,7 +598,10 @@ fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() 
         assert!(settled.playback != Playback::Running && settled.confirmed_apply.is_none());
         let winner = store::load(&dir).unwrap().unwrap();
         assert_eq!(winner.revision, 8);
-        assert_eq!(winner.profile.shader_source, "A candidate");
+        assert_eq!(
+            winner.profile.legacy_glsl().unwrap().shader_source,
+            "A candidate"
+        );
         assert_eq!(fs::read_to_string(a_root.join("pid")).unwrap(), a_pid);
         drop(jobs);
         a_worker.join().unwrap();
@@ -689,9 +717,21 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
     let candidate = store::SavedProfile {
         revision: old.revision + 1,
         profile: ConfirmedProfile {
-            shader_path: shader.to_str().unwrap().into(),
-            shader_source: "next source".into(),
-            brightness: if replace { 43 } else { old.profile.brightness },
+            engine: store::Engine::PaperToy {
+                content: store::PaperToyContent::Glsl {
+                    shader_path: shader.to_str().unwrap().into(),
+                    shader_source: "next source".into(),
+                },
+                brightness: if replace {
+                    43
+                } else {
+                    old.profile.legacy_glsl().unwrap().brightness
+                },
+                audio: match old.profile.engine {
+                    store::Engine::PaperToy { audio, .. } => audio,
+                    _ => panic!(),
+                },
+            },
             ..old.profile.clone()
         },
     };
@@ -747,11 +787,11 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 ShaderSource::Library(shader.clone()),
                 old.profile.selected_output.clone(),
                 old.profile.render,
-                old.profile.audio,
-                old.profile.recipe,
-                old.profile.audio_controls,
+                old.profile.legacy_glsl().unwrap().audio,
+                old.profile.legacy_glsl().unwrap().recipe,
+                old.profile.legacy_glsl().unwrap().audio_controls,
                 old.profile.overrides.clone(),
-                candidate.profile.brightness,
+                candidate.profile.legacy_glsl().unwrap().brightness,
             ),
             restored.quiet_epoch,
         ))
@@ -857,11 +897,11 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                     ShaderSource::Library(shader.clone()),
                     old.profile.selected_output.clone(),
                     old.profile.render,
-                    old.profile.audio,
-                    old.profile.recipe,
-                    old.profile.audio_controls,
+                    old.profile.legacy_glsl().unwrap().audio,
+                    old.profile.legacy_glsl().unwrap().recipe,
+                    old.profile.legacy_glsl().unwrap().audio_controls,
                     old.profile.overrides.clone(),
-                    candidate.profile.brightness,
+                    candidate.profile.legacy_glsl().unwrap().brightness,
                 ),
                 restored.quiet_epoch,
             ))
@@ -935,7 +975,12 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
         assert_ne!(resumed_pid, pid);
         assert_eq!(
             fs::read(root.join("source")).unwrap(),
-            visible.profile.shader_source.as_bytes()
+            visible
+                .profile
+                .legacy_glsl()
+                .unwrap()
+                .shader_source
+                .as_bytes()
         );
         assert_eq!(fs::read(&disk).unwrap(), after);
         drop(jobs);
@@ -979,7 +1024,10 @@ fn missing_finalize_reply_leaves_one_save_and_requires_explicit_retry() {
     assert!(!Path::new("/proc").join(pid).exists());
     let saved = store::load(&c.dir).unwrap().unwrap();
     assert_eq!(saved.revision, 8);
-    assert_eq!(saved.profile.shader_source, "next source");
+    assert_eq!(
+        saved.profile.legacy_glsl().unwrap().shader_source,
+        "next source"
+    );
     let bytes = fs::read(&disk).unwrap();
     fs::remove_file(shader).unwrap();
     assert!(
@@ -1005,10 +1053,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
     fs::write(&disk, &original).unwrap();
     c.work(Job(1, Action::Restore, 0)).unwrap();
     let expected = c.saved.clone();
-    let profile = ConfirmedProfile {
-        shader_source: "candidate".into(),
-        ..expected.as_ref().unwrap().profile.clone()
-    };
+    let profile = with_source(&expected.as_ref().unwrap().profile, "candidate");
     let gate = PlaybackGate::acquire(&c.dir).unwrap();
     let intent = Intent::new(expected.as_ref(), &profile).unwrap();
     intent.publish(gate.directory()).unwrap();
@@ -1126,6 +1171,8 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
             .unwrap()
             .unwrap()
             .profile
+            .legacy_glsl()
+            .unwrap()
             .shader_source,
         "explicit input"
     );
@@ -1142,10 +1189,7 @@ fn failed_resume_retry_only_reinspects_the_repaired_audio_profile() {
     let known = seed("'test-output'") + "audio = 'system-playback'\n";
     fs::write(&disk, &known).unwrap();
     let prior = store::load(&c.dir).unwrap().unwrap();
-    let candidate = ConfirmedProfile {
-        shader_source: "candidate".into(),
-        ..prior.profile.clone()
-    };
+    let candidate = with_source(&prior.profile, "candidate");
     let gate = PlaybackGate::acquire(&c.dir).unwrap();
     Intent::new(Some(&prior), &candidate)
         .unwrap()
@@ -1211,10 +1255,7 @@ fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
                 .starts_with("--audio-reactive\n")
         );
         let prior = store::load(&c.dir).unwrap().unwrap();
-        let candidate = ConfirmedProfile {
-            shader_source: "candidate".into(),
-            ..prior.profile.clone()
-        };
+        let candidate = with_source(&prior.profile, "candidate");
         let gate = PlaybackGate::acquire(&c.dir).unwrap();
         Intent::new(Some(&prior), &candidate)
             .unwrap()
@@ -1288,10 +1329,7 @@ fn witness_conflict_discards_a_parked_apply_before_reinspection() {
     fs::remove_file(root.join("absent")).unwrap();
 
     let prior = c.saved.as_ref().unwrap();
-    let candidate = ConfirmedProfile {
-        shader_source: "other attempt".into(),
-        ..prior.profile.clone()
-    };
+    let candidate = with_source(&prior.profile, "other attempt");
     let gate = PlaybackGate::acquire(&c.dir).unwrap();
     Intent::new(Some(prior), &candidate)
         .unwrap()
@@ -1410,10 +1448,7 @@ fn killed_writer_leaves_exact_lineage_before_and_after_profile_replace() {
         let dir = root.join("config");
         let expected = store::load(&dir).unwrap().unwrap();
         let c = Candidate {
-            profile: ConfirmedProfile {
-                shader_source: "crash candidate\r\n".into(),
-                ..expected.profile.clone()
-            },
+            profile: with_source(&expected.profile, "crash candidate\r\n"),
             expected: Some(expected),
             restore: false,
             initialize_draft: false,
@@ -1528,10 +1563,7 @@ fn save_attempt_never_reaches_the_store_if_the_witness_cannot_be_published() {
     fs::write(&profile_file, &bytes).unwrap();
     let prior = store::load(dir).unwrap().unwrap();
     let c = Candidate {
-        profile: ConfirmedProfile {
-            shader_source: "candidate".into(),
-            ..prior.profile.clone()
-        },
+        profile: with_source(&prior.profile, "candidate"),
         expected: Some(prior),
         restore: false,
         initialize_draft: false,
@@ -1899,9 +1931,12 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
     );
     let saved = store::load(&dir).unwrap().unwrap();
     assert_eq!(saved.revision, 8);
-    assert_eq!(saved.profile.shader_path, "/missing/seed.glsl");
-    assert_eq!(saved.profile.shader_source, "seed");
-    assert_eq!(saved.profile.brightness, 50);
+    assert_eq!(
+        saved.profile.legacy_glsl().unwrap().shader_path,
+        "/missing/seed.glsl"
+    );
+    assert_eq!(saved.profile.legacy_glsl().unwrap().shader_source, "seed");
+    assert_eq!(saved.profile.legacy_glsl().unwrap().brightness, 50);
     assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
     let changed = seed("'new-output'")
         .replace("revision = 7", "revision = 8")
@@ -1937,8 +1972,11 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
     );
     assert!(c.work(Job(5, apply(25), 0)).unwrap().contains("revision 9"));
     let saved = store::load(&dir).unwrap().unwrap();
-    assert_eq!(saved.profile.shader_source, "external winner");
-    assert_eq!(saved.profile.brightness, 25);
+    assert_eq!(
+        saved.profile.legacy_glsl().unwrap().shader_source,
+        "external winner"
+    );
+    assert_eq!(saved.profile.legacy_glsl().unwrap().brightness, 25);
 }
 
 #[test]
@@ -2050,7 +2088,16 @@ fn parked_apply_retry_checks_the_whole_prior_record_before_launch() {
             .unwrap()
             .contains("Restored seed")
     );
-    assert_eq!(c.saved.as_ref().unwrap().profile.brightness, 42);
+    assert_eq!(
+        c.saved
+            .as_ref()
+            .unwrap()
+            .profile
+            .legacy_glsl()
+            .unwrap()
+            .brightness,
+        42
+    );
     assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
     assert_eq!(fs::read_to_string(&disk).unwrap(), winner);
 }
@@ -2297,11 +2344,40 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
         0,
     ))
     .unwrap();
-    assert!(report().text.contains("requires System playback"));
+    assert!(report().text.contains("Soft Glow requires enabled audio."));
     assert_eq!(read("pid"), last);
     assert!(Path::new("/proc").join(&last).exists());
     assert_eq!(fs::read(&disk).unwrap(), before);
     drop(jobs);
     worker.join().unwrap();
     assert!(!Path::new("/proc").join(last).exists());
+}
+
+#[test]
+fn unsupported_saved_profile_blocks_inspection_and_restore_without_rewriting() {
+    let root = tempfile::tempdir().unwrap();
+    let c = quiet_fixture(root.path());
+    private_dir(&c.dir).unwrap();
+    let profile = ConfirmedProfile {
+        selected_output: DisplayTarget::All,
+        render: Default::default(),
+        overrides: Default::default(),
+        engine: store::Engine::Pipes {
+            theme: store::PipesTheme::Classic,
+            joints: store::PipesJoints::Classic,
+            seed: None,
+        },
+    };
+    store::save_confirmed(&c.dir, None, &profile).unwrap();
+    let path = c.dir.join(store::PROFILE_FILENAME);
+    let original = fs::read(&path).unwrap();
+    for action in [Action::LoadDraft, Action::Restore, Action::Retry] {
+        let mut c = quiet_fixture(root.path());
+        let error = c.work(Job(1, action, 0)).unwrap_err();
+        assert!(error.contains(wire::UNSUPPORTED), "{error}");
+        assert!(c.renderer.is_none());
+        assert!(c.recovery);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    assert!(!root.path().join("pid").exists());
 }

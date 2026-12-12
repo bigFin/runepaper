@@ -4,6 +4,49 @@ use std::process::{Command, ExitStatus};
 use tempfile::tempdir;
 
 #[test]
+fn nondefault_glsl_serializes_exactly_like_the_original_v1_writer() {
+    // Frozen output from the pre-Engine save_confirmed, including the final LF.
+    const ORIGINAL: &str = r#"version = 1
+revision = 1
+
+[last_confirmed]
+shader_path = "/shaders/demo.glsl"
+shader_source = """
+void main() {}
+"""
+brightness = 42
+audio = "system-playback"
+recipe = "soft-glow"
+
+[last_confirmed.selected_output]
+policy = "all"
+
+[last_confirmed.audio_controls]
+time_reactive = true
+time_strength_percent = 135
+visual_reactive = false
+visual_strength_percent = 100
+recipe_strength_percent = 31
+
+[last_confirmed.render]
+render_scale_percent = 75
+fps_cap = 30
+
+[last_confirmed.overrides.DP-1]
+fps_cap = 24
+"#;
+    let old = tempdir().unwrap();
+    let new = tempdir().unwrap();
+    fs::write(old.path().join(PROFILE_FILENAME), ORIGINAL).unwrap();
+    let saved = load(old.path()).unwrap().unwrap();
+    assert_eq!(save_confirmed(new.path(), None, &saved.profile).unwrap(), 1);
+    assert_eq!(
+        fs::read(new.path().join(PROFILE_FILENAME)).unwrap(),
+        ORIGINAL.as_bytes()
+    );
+}
+
+#[test]
 fn explicit_all_policy_and_literal_names_roundtrip_without_migration_writes() {
     let dir = tempdir().unwrap();
     let path = dir.path().join(PROFILE_FILENAME);
@@ -104,7 +147,16 @@ fn playback_roundtrips_but_is_never_inferred_from_an_old_profile() {
     let path = dir.join(PROFILE_FILENAME);
     let legacy = "version = 1\nrevision = 1\n[last_confirmed]\nshader_path = '/shader'\nshader_source = 'exact'\nselected_output = 'DP-1'\n";
     fs::write(&path, legacy).unwrap();
-    assert_eq!(load(dir).unwrap().unwrap().profile.audio, AudioMode::Off);
+    assert_eq!(
+        load(dir)
+            .unwrap()
+            .unwrap()
+            .profile
+            .legacy_glsl()
+            .unwrap()
+            .audio,
+        AudioMode::Off
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
     fs::write(&path, format!("{legacy}audio = 'system-playback'\n")).unwrap();
     let saved = load(dir).expect("restore playback").unwrap();
@@ -171,7 +223,7 @@ fn sparse_exact_overrides_roundtrip_without_rewriting_on_load() {
 }
 
 fn profile(name: &str) -> ConfirmedProfile {
-    ConfirmedProfile {
+    ProfileV1 {
         brightness: FULL_BRIGHTNESS,
         shader_path: format!("/shaders/{name}.frag"),
         shader_source: format!("// {name}\nvoid main() {{}}\n"),
@@ -182,6 +234,24 @@ fn profile(name: &str) -> ConfirmedProfile {
         render: Default::default(),
         overrides: Default::default(),
     }
+    .into()
+}
+
+fn audio(p: &mut ConfirmedProfile) -> &mut AudioSettings {
+    let Engine::PaperToy { audio, .. } = &mut p.engine else {
+        panic!()
+    };
+    audio
+}
+fn source(p: &mut ConfirmedProfile) -> &mut String {
+    let Engine::PaperToy {
+        content: PaperToyContent::Glsl { shader_source, .. },
+        ..
+    } = &mut p.engine
+    else {
+        panic!()
+    };
+    shader_source
 }
 
 #[test]
@@ -196,20 +266,23 @@ fn resolved_audio_round_trip_and_invalid_combinations() {
             .contains("audio_controls")
     );
     let old = load(tmp.path()).unwrap().unwrap();
-    assert_eq!(old.profile.audio_controls, AudioControls::default());
-    p.audio_controls.time_strength_percent = 0;
+    assert_eq!(
+        old.profile.legacy_glsl().unwrap().audio_controls,
+        AudioControls::default()
+    );
+    audio(&mut p).controls.time_strength_percent = 0;
     assert!(p.validate().is_err());
-    p.audio_controls.time_reactive = true;
-    p.audio_controls.visual_reactive = true;
+    audio(&mut p).controls.time_reactive = true;
+    audio(&mut p).controls.visual_reactive = true;
     assert!(p.validate().is_err());
-    p.audio = AudioMode::SystemPlayback;
-    p.audio_controls.recipe_strength_percent = 100;
+    audio(&mut p).mode = AudioMode::SystemPlayback;
+    audio(&mut p).controls.recipe_strength_percent = 100;
     assert!(p.validate().is_err());
-    p.recipe = AudioRecipe::SoftGlow;
-    p.audio_controls.visual_strength_percent = 1000;
+    audio(&mut p).recipe = AudioRecipe::SoftGlow;
+    audio(&mut p).controls.visual_strength_percent = 1000;
     save_confirmed(tmp.path(), Some(&old), &p).unwrap();
     assert_eq!(load(tmp.path()).unwrap().unwrap().profile, p);
-    let c = p.audio_controls;
+    let c = audio(&mut p).controls;
     for bad in [
         AudioControls {
             time_strength_percent: 1001,
@@ -224,7 +297,7 @@ fn resolved_audio_round_trip_and_invalid_combinations() {
             ..c
         },
     ] {
-        p.audio_controls = bad;
+        audio(&mut p).controls = bad;
         assert!(p.validate().is_err());
     }
     let text = fs::read_to_string(&path)
@@ -244,8 +317,11 @@ fn brightness_is_optional_validated_and_never_an_override() {
     let legacy = fs::read_to_string(&p).unwrap();
     assert!(!legacy.contains("brightness"));
     let saved = load(dir).unwrap().unwrap();
-    assert_eq!(saved.profile.brightness, 100);
-    candidate.brightness = 101;
+    assert_eq!(saved.profile.legacy_glsl().unwrap().brightness, 100);
+    let Engine::PaperToy { brightness, .. } = &mut candidate.engine else {
+        panic!()
+    };
+    *brightness = 101;
     assert!(matches!(
         save_confirmed(dir, Some(&saved), &candidate),
         Err(StoreError::InvalidCandidate(_))
@@ -273,14 +349,27 @@ fn restore_recovers_exact_source_after_origin_is_deleted() {
     let source = "\n\u{feff}// café 🦀\r\nvoid main() { /* \"\"\" and ''' */ }\r\n";
     fs::write(&origin, source).unwrap();
     let mut candidate = profile("exact");
-    candidate.shader_path = origin.to_str().unwrap().to_owned();
-    candidate.shader_source = fs::read_to_string(&origin).unwrap();
+    let Engine::PaperToy {
+        content: PaperToyContent::Glsl { shader_path, .. },
+        ..
+    } = &mut candidate.engine
+    else {
+        panic!()
+    };
+    *shader_path = origin.to_str().unwrap().to_owned();
+    *self::source(&mut candidate) = fs::read_to_string(&origin).unwrap();
     fs::write(&origin, "// changed since confirmation").unwrap();
     save_confirmed(dir, None, &candidate).unwrap();
     fs::remove_file(&origin).unwrap();
     let restored = load(dir).unwrap().unwrap().profile;
-    assert_eq!(restored.shader_source.as_bytes(), source.as_bytes());
-    assert_eq!(restored.shader_path, candidate.shader_path);
+    assert_eq!(
+        restored.legacy_glsl().unwrap().shader_source.as_bytes(),
+        source.as_bytes()
+    );
+    assert_eq!(
+        restored.legacy_glsl().unwrap().shader_path,
+        candidate.legacy_glsl().unwrap().shader_path
+    );
 }
 
 #[test]
@@ -297,10 +386,18 @@ fn source_roundtrips_at_byte_limit_and_across_toml_string_styles() {
         at_limit.as_str(),
     ] {
         let mut candidate = profile("exact");
-        candidate.shader_source = source.to_owned();
+        *self::source(&mut candidate) = source.to_owned();
         save_confirmed(root.path(), expected.as_ref(), &candidate).unwrap();
         let saved = load(root.path()).unwrap().unwrap();
-        assert_eq!(saved.profile.shader_source.as_bytes(), source.as_bytes());
+        assert_eq!(
+            saved
+                .profile
+                .legacy_glsl()
+                .unwrap()
+                .shader_source
+                .as_bytes(),
+            source.as_bytes()
+        );
         expected = Some(saved);
     }
 }
@@ -310,10 +407,10 @@ fn revision_exhaustion_preserves_readable_profile() {
     let root = tempdir().unwrap();
     let dir = root.path();
     let path = dir.join(PROFILE_FILENAME);
-    let bytes = toml::to_string(&Document {
-        version: VERSION,
+    let bytes = toml::to_string(&DocumentV1 {
+        version: 1,
         revision: i64::MAX,
-        last_confirmed: profile("old"),
+        last_confirmed: profile("old").to_v1().unwrap(),
     })
     .unwrap();
     fs::write(&path, &bytes).unwrap();
@@ -367,14 +464,14 @@ fn same_revision_conflicts_on_source_bytes_or_settings() {
     let prior = load(dir).unwrap().unwrap();
     let original = fs::read_to_string(&path).unwrap();
     let mut changed_source = prior.profile.clone();
-    changed_source.shader_source.push('\n');
+    source(&mut changed_source).push('\n');
     let mut changed_settings = prior.profile.clone();
     changed_settings.render.fps_cap = Some(24);
     for changed in [changed_source, changed_settings] {
-        let winner = toml::to_string(&Document {
-            version: VERSION,
+        let winner = toml::to_string(&DocumentV1 {
+            version: 1,
             revision: prior.revision,
-            last_confirmed: changed,
+            last_confirmed: changed.to_v1().unwrap(),
         })
         .unwrap();
         fs::write(&path, &winner).unwrap();
@@ -476,15 +573,15 @@ fn corrupt_documents_are_preserved_byte_for_byte() {
 fn unsupported_version_wins_over_unknown_payload_and_is_preserved() {
     let root = tempdir().unwrap();
     let path = root.path().join(PROFILE_FILENAME);
-    let bytes = b"# do not rewrite\nversion = 77\n[entirely_new]\nalpha = true\n";
+    let bytes = b"# do not rewrite\nversion = 3\n[entirely_new]\nalpha = true\n";
     fs::write(&path, bytes).unwrap();
     assert!(matches!(
         load(root.path()),
-        Err(StoreError::UnsupportedVersion(77))
+        Err(StoreError::UnsupportedVersion(3))
     ));
     assert!(matches!(
         save_confirmed(root.path(), None, &profile("next")),
-        Err(StoreError::UnsupportedVersion(77))
+        Err(StoreError::UnsupportedVersion(3))
     ));
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
@@ -508,8 +605,8 @@ fn invalid_or_oversized_candidate_cannot_replace_confirmed() {
     save_confirmed(root.path(), None, &old).unwrap();
     let prior = load(root.path()).unwrap().unwrap();
     let mut too_long = profile("large");
-    too_long.shader_source = "é".repeat(MAX_SHADER_SOURCE_BYTES / 2);
-    too_long.shader_source.push('x');
+    *source(&mut too_long) = "é".repeat(MAX_SHADER_SOURCE_BYTES / 2);
+    source(&mut too_long).push('x');
     for invalid in [
         profile("invalid\0name"),
         profile(&"x".repeat(MAX_IDENTIFIER_BYTES)),
@@ -658,4 +755,274 @@ fn contender_is_busy_in_other_process_until_directory_sync_finishes() {
     )
     .unwrap();
     assert_eq!(load(dir).unwrap().unwrap().profile, profile("winner"));
+}
+
+fn pipes(seed: Option<u64>) -> ConfirmedProfile {
+    ConfirmedProfile {
+        engine: Engine::Pipes {
+            theme: PipesTheme::Jade,
+            joints: PipesJoints::Mixed,
+            seed,
+        },
+        selected_output: DisplayTarget::All,
+        render: RenderPreferences {
+            fps_cap: Some(60),
+            ..Default::default()
+        },
+        overrides: Default::default(),
+    }
+}
+fn bundle(origin: &str, snapshot: BundleRef) -> ConfirmedProfile {
+    ConfirmedProfile {
+        engine: Engine::PaperToy {
+            content: PaperToyContent::Bundle {
+                origin: origin.into(),
+                snapshot,
+            },
+            brightness: 99,
+            audio: Default::default(),
+        },
+        ..profile("unused")
+    }
+}
+#[test]
+fn confirmations_choose_the_lowest_version_and_preserve_cas() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join(PROFILE_FILENAME);
+    let mut playback = profile("old");
+    audio(&mut playback).mode = AudioMode::SystemPlayback;
+    let mut mic = playback.clone();
+    audio(&mut mic).mode = AudioMode::Microphone;
+    audio(&mut mic).recipe = AudioRecipe::SoftGlow;
+    let mut both = mic.clone();
+    audio(&mut both).mode = AudioMode::SystemAndMicrophone;
+    let mut packed = bundle(
+        "https://www.shadertoy.com/view/abc123",
+        install_bundle(dir, b"bundle").unwrap(),
+    );
+    packed.overrides.insert(
+        "DP-1".into(),
+        RenderPreferences {
+            fps_cap: Some(20),
+            ..Default::default()
+        },
+    );
+    let mut prior = None;
+    for (i, (p, version)) in [
+        (profile("old"), 1),
+        (mic, 2),
+        (both, 2),
+        (packed, 2),
+        (pipes(None), 2),
+        (pipes(Some(u64::MAX)), 2),
+        (playback, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            save_confirmed(dir, prior.as_ref(), &p).unwrap(),
+            i as i64 + 1
+        );
+        let bytes = fs::read_to_string(&path).unwrap();
+        let doc: toml::Value = toml::from_str(&bytes).unwrap();
+        assert_eq!(doc["version"].as_integer(), Some(version));
+        if version == 1 {
+            assert!(doc["last_confirmed"].get("engine").is_none());
+        }
+        if matches!(p.engine, Engine::Pipes { seed: Some(_), .. }) {
+            assert_eq!(
+                doc["last_confirmed"]["engine"]["seed"].as_str(),
+                Some("18446744073709551615")
+            );
+        }
+        let saved = load(dir).unwrap().unwrap();
+        assert_eq!(saved.profile, p);
+        assert!(matches!(
+            save_confirmed(dir, prior.as_ref(), &p),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        prior = Some(saved);
+    }
+}
+#[test]
+fn pipes_rejects_unsupported_render_settings() {
+    let mut p = pipes(None);
+    p.selected_output = DisplayTarget::Named("DP-1".into());
+    p.validate().unwrap();
+    let error = Err("3D Pipes supports display selection and an FPS cap only.");
+    p.render.resolution = Some([320, 200]);
+    assert_eq!(p.validate(), error);
+    p.render.resolution = None;
+    p.render.render_scale_percent = Some(100);
+    assert_eq!(p.validate(), error);
+    p.render.render_scale_percent = None;
+    p.overrides.insert("DP-1".into(), p.render);
+    assert_eq!(p.validate(), error);
+    p.overrides.clear();
+    p.render.fps_cap = Some(0);
+    assert!(p.validate().is_err());
+}
+#[test]
+fn malformed_v2_preserved_instead_of_falling_back() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join(PROFILE_FILENAME);
+    save_confirmed(dir, None, &pipes(Some(42))).unwrap();
+    let good = fs::read_to_string(&path).unwrap();
+    for seed in [
+        "42",
+        "'-1'",
+        "'+2'",
+        "'18446744073709551616'",
+        "'42'\nbrightness = 99",
+        "'42'\nextra = true",
+    ] {
+        let bad = good.replace("seed = \"42\"", &format!("seed = {seed}"));
+        assert_ne!(bad, good);
+        fs::write(&path, &bad).unwrap();
+        assert!(matches!(load(dir), Err(StoreError::Corrupt(_))));
+        assert!(matches!(
+            save_confirmed(dir, None, &profile("replacement")),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+#[test]
+fn bundle_reference_and_origin_are_bounded() {
+    let r = BundleRef {
+        blake3: "a".repeat(64),
+        bytes: MAX_BUNDLE_BYTES,
+    };
+    bundle("/test", r.clone()).validate().unwrap();
+    for origin in [
+        "relative",
+        "/bad\0",
+        "https://www.shadertoy.com/view/abc123?bad",
+        "https://example.com/view/abc123",
+        &"/".repeat(MAX_IDENTIFIER_BYTES + 1),
+    ] {
+        assert!(bundle(origin, r.clone()).validate().is_err());
+    }
+    for bytes in [0, MAX_BUNDLE_BYTES + 1] {
+        assert!(
+            bundle("/test", BundleRef { bytes, ..r.clone() })
+                .validate()
+                .is_err()
+        );
+    }
+    for blake3 in ["A".repeat(64), "0".repeat(63), "/".repeat(64)] {
+        assert!(
+            bundle(
+                "/test",
+                BundleRef {
+                    blake3,
+                    ..r.clone()
+                }
+            )
+            .validate()
+            .is_err()
+        );
+    }
+}
+#[test]
+fn oversized_install_is_rejected_before_creating_the_store() {
+    let root = tempdir().unwrap();
+    let oversized = vec![0; MAX_BUNDLE_BYTES as usize + 1];
+    assert!(matches!(
+        install_bundle(root.path(), &oversized),
+        Err(SnapshotError::Invalid(_))
+    ));
+    assert!(!root.path().join("bundles").exists());
+}
+
+#[test]
+fn hard_linked_snapshots_fail_until_the_extra_link_is_removed() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let data = b"test";
+    let r = install_bundle(dir, data).unwrap();
+    let path = dir.join("bundles").join(format!("{}.ptbundle", r.blake3));
+    let extra = dir.join("extra");
+    fs::hard_link(&path, &extra).unwrap();
+    assert_eq!(path.metadata().unwrap().nlink(), 2);
+    assert!(matches!(
+        load_bundle(dir, &r),
+        Err(SnapshotError::Invalid(_))
+    ));
+    assert!(matches!(
+        verify_bundle(dir, &r),
+        Err(SnapshotError::Invalid(_))
+    ));
+    assert!(matches!(
+        install_bundle(dir, data),
+        Err(SnapshotError::Invalid(_))
+    ));
+    assert_eq!(path.metadata().unwrap().nlink(), 2);
+    fs::remove_file(extra).unwrap();
+    assert_eq!(install_bundle(dir, data).unwrap(), r);
+    assert_eq!(load_bundle(dir, &r).unwrap(), data);
+}
+
+#[test]
+fn snapshots_are_private_idempotent_and_never_repair_corruption() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let data = b"blob";
+    assert!(install_bundle(dir, b"").is_err());
+    assert!(!dir.join("bundles").exists());
+    let r = install_bundle(dir, data).unwrap();
+    let parent = dir.join("bundles");
+    let path = parent.join(format!("{}.ptbundle", blake3::hash(data)));
+    assert_eq!(parent.metadata().unwrap().mode() & 0o7777, 0o700);
+    let meta = path.metadata().unwrap();
+    assert_eq!(meta.mode() & 0o7777, 0o600);
+    assert_eq!(install_bundle(dir, data).unwrap(), r);
+    assert_eq!(path.metadata().unwrap().ino(), meta.ino());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert_eq!(load_bundle(dir, &r).unwrap(), data);
+    verify_bundle(dir, &r).unwrap();
+    for bad in [b"blub".as_slice(), b"short", b""] {
+        fs::write(&path, bad).unwrap();
+        assert!(verify_bundle(dir, &r).is_err());
+        assert!(install_bundle(dir, data).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bad);
+    }
+    fs::remove_file(&path).unwrap();
+    assert!(load_bundle(dir, &r).is_err());
+    assert_eq!(install_bundle(dir, data).unwrap(), r);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(verify_bundle(dir, &r).is_err());
+}
+#[test]
+fn snapshot_links_and_public_directories_are_rejected() {
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let data = b"test";
+    let r = install_bundle(dir, data).unwrap();
+    let parent = dir.join("bundles");
+    let name = format!("{}.ptbundle", r.blake3);
+    let path = parent.join(&name);
+    let real = dir.join("real");
+    fs::rename(&path, &real).unwrap();
+    symlink(&real, &path).unwrap();
+    assert!(load_bundle(dir, &r).is_err());
+    assert!(install_bundle(dir, data).is_err());
+    assert!(path.is_symlink());
+    fs::remove_file(&path).unwrap();
+    fs::rename(&real, &path).unwrap();
+    fs::rename(&parent, &real).unwrap();
+    symlink(&real, &parent).unwrap();
+    assert!(verify_bundle(dir, &r).is_err());
+    assert!(install_bundle(dir, data).is_err());
+    fs::remove_file(&parent).unwrap();
+    fs::rename(&real, &parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(load_bundle(dir, &r).is_err());
+    assert!(install_bundle(dir, data).is_err());
 }

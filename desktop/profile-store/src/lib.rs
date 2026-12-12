@@ -7,8 +7,11 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+pub mod snapshots;
+pub use snapshots::{SnapshotError, install_bundle, load_bundle, verify_bundle};
+
 pub const PROFILE_FILENAME: &str = "launcher.toml";
-const VERSION: i64 = 1;
+pub const MAX_BUNDLE_BYTES: u64 = 80 * 1024 * 1024;
 pub const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_IDENTIFIER_BYTES: usize = 4096;
 // Includes headroom for TOML escaping. Bound reads before allocating for unknown files.
@@ -101,6 +104,8 @@ pub enum AudioMode {
     #[default]
     Off,
     SystemPlayback,
+    Microphone,
+    SystemAndMicrophone,
 }
 impl AudioMode {
     fn is_off(&self) -> bool {
@@ -122,7 +127,7 @@ impl AudioRecipe {
     }
     pub fn validate(self, mode: AudioMode) -> Result<(), &'static str> {
         if self != Self::ShaderOnly && mode == AudioMode::Off {
-            return Err("Soft Glow requires System playback.");
+            return Err("Soft Glow requires enabled audio.");
         }
         Ok(())
     }
@@ -169,7 +174,7 @@ impl AudioControls {
         recipe.validate(audio)?;
         self.validate_strengths()?;
         if audio == AudioMode::Off && !self.is_default() {
-            return Err("Audio controls require System playback.");
+            return Err("Audio controls require enabled audio.");
         }
         if recipe != AudioRecipe::SoftGlow
             && self.recipe_strength_percent != Self::default().recipe_strength_percent
@@ -218,7 +223,7 @@ impl DisplayTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ConfirmedProfile {
+struct ProfileV1 {
     pub shader_path: String,
     /// Exact UTF-8 submitted to the renderer; `shader_path` is provenance only.
     pub shader_source: String,
@@ -228,7 +233,11 @@ pub struct ConfirmedProfile {
         skip_serializing_if = "is_full_brightness"
     )]
     pub brightness: u8,
-    #[serde(default, skip_serializing_if = "AudioMode::is_off")]
+    #[serde(
+        default,
+        deserialize_with = "legacy_audio",
+        skip_serializing_if = "AudioMode::is_off"
+    )]
     pub audio: AudioMode,
     #[serde(default, skip_serializing_if = "AudioRecipe::is_shader_only")]
     pub recipe: AudioRecipe,
@@ -246,28 +255,253 @@ pub struct SavedProfile {
     pub profile: ConfirmedProfile,
 }
 
+fn legacy_audio<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AudioMode, D::Error> {
+    match AudioMode::deserialize(d)? {
+        mode @ (AudioMode::Off | AudioMode::SystemPlayback) => Ok(mode),
+        _ => Err(serde::de::Error::custom("unsupported v1 audio mode")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedProfile {
+    pub selected_output: DisplayTarget,
+    #[serde(default, skip_serializing_if = "RenderPreferences::is_default")]
+    pub render: RenderPreferences,
+    #[serde(default, skip_serializing_if = "OutputOverrides::is_empty")]
+    pub overrides: OutputOverrides,
+    pub engine: Engine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Engine {
+    PaperToy {
+        content: PaperToyContent,
+        brightness: u8,
+        audio: AudioSettings,
+    },
+    Pipes {
+        theme: PipesTheme,
+        joints: PipesJoints,
+        #[serde(
+            default,
+            with = "decimal_seed",
+            skip_serializing_if = "Option::is_none"
+        )]
+        seed: Option<u64>,
+    },
+}
+
+mod decimal_seed {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(seed: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match seed {
+            Some(value) => s.collect_str(value),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        let text = String::deserialize(d)?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(D::Error::custom("expected unsigned decimal seed"));
+        }
+        text.parse().map(Some).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PaperToyContent {
+    Glsl {
+        shader_path: String,
+        shader_source: String,
+    },
+    Bundle {
+        origin: String,
+        snapshot: BundleRef,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleRef {
+    pub blake3: String,
+    pub bytes: u64,
+}
+impl BundleRef {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.blake3.len() != 64
+            || !self
+                .blake3
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("expected a 64-character lowercase BLAKE3 digest");
+        }
+        if !(1..=MAX_BUNDLE_BYTES).contains(&self.bytes) {
+            return Err("bundle size must be between 1 byte and 80 MiB");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSettings {
+    pub mode: AudioMode,
+    pub recipe: AudioRecipe,
+    pub controls: AudioControls,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipesTheme {
+    Classic,
+    Jade,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipesJoints {
+    Classic,
+    Mixed,
+}
+
+impl From<ProfileV1> for ConfirmedProfile {
+    fn from(p: ProfileV1) -> Self {
+        Self {
+            selected_output: p.selected_output,
+            render: p.render,
+            overrides: p.overrides,
+            engine: Engine::PaperToy {
+                content: PaperToyContent::Glsl {
+                    shader_path: p.shader_path,
+                    shader_source: p.shader_source,
+                },
+                brightness: p.brightness,
+                audio: AudioSettings {
+                    mode: p.audio,
+                    recipe: p.recipe,
+                    controls: p.audio_controls,
+                },
+            },
+        }
+    }
+}
+
+/// Borrow the engine fields supported by a v1 launcher without copying GLSL.
+pub struct LegacyGlsl<'a> {
+    pub shader_path: &'a str,
+    pub shader_source: &'a str,
+    pub brightness: u8,
+    pub audio: AudioMode,
+    pub recipe: AudioRecipe,
+    pub audio_controls: AudioControls,
+}
 impl ConfirmedProfile {
-    fn validate(&self) -> Result<(), &'static str> {
-        if self.shader_path.len() > MAX_IDENTIFIER_BYTES
-            || matches!(&self.selected_output, DisplayTarget::Named(name) if name.len() > MAX_IDENTIFIER_BYTES)
+    pub fn legacy_glsl(&self) -> Option<LegacyGlsl<'_>> {
+        let Engine::PaperToy {
+            content:
+                PaperToyContent::Glsl {
+                    shader_path,
+                    shader_source,
+                },
+            brightness,
+            audio,
+        } = &self.engine
+        else {
+            return None;
+        };
+        if !matches!(audio.mode, AudioMode::Off | AudioMode::SystemPlayback) {
+            return None;
+        }
+        Some(LegacyGlsl {
+            shader_path,
+            shader_source,
+            brightness: *brightness,
+            audio: audio.mode,
+            recipe: audio.recipe,
+            audio_controls: audio.controls,
+        })
+    }
+    fn to_v1(&self) -> Option<ProfileV1> {
+        let g = self.legacy_glsl()?;
+        Some(ProfileV1 {
+            shader_path: g.shader_path.into(),
+            shader_source: g.shader_source.into(),
+            selected_output: self.selected_output.clone(),
+            render: self.render,
+            overrides: self.overrides.clone(),
+            brightness: g.brightness,
+            audio: g.audio,
+            recipe: g.recipe,
+            audio_controls: g.audio_controls,
+        })
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let DisplayTarget::Named(name) = &self.selected_output
+            && (name.len() > MAX_IDENTIFIER_BYTES || name.trim().is_empty() || name.contains('\0'))
         {
-            return Err("shader_path and selected_output must each fit in 4096 UTF-8 bytes");
+            return Err(
+                "selected_output must name one output without NUL in at most 4096 UTF-8 bytes",
+            );
         }
-        if self.shader_source.is_empty()
-            || self.shader_source.len() > MAX_SHADER_SOURCE_BYTES
-            || self.shader_source.contains('\0')
-        {
-            return Err("shader_source must contain 1 to 1048576 UTF-8 bytes without NUL");
+        match &self.engine {
+            Engine::Pipes { .. } => {
+                if self.render.resolution.is_some()
+                    || self.render.render_scale_percent.is_some()
+                    || !self.overrides.is_empty()
+                {
+                    return Err("3D Pipes supports display selection and an FPS cap only.");
+                }
+            }
+            Engine::PaperToy {
+                content,
+                brightness,
+                audio,
+            } => {
+                validate_brightness(*brightness)?;
+                audio.controls.validate(audio.mode, audio.recipe)?;
+                match content {
+                    PaperToyContent::Glsl {
+                        shader_path,
+                        shader_source,
+                    } => {
+                        if shader_source.is_empty()
+                            || shader_source.len() > MAX_SHADER_SOURCE_BYTES
+                            || shader_source.contains('\0')
+                        {
+                            return Err(
+                                "shader_source must contain 1 to 1048576 UTF-8 bytes without NUL",
+                            );
+                        }
+                        if shader_path.len() > MAX_IDENTIFIER_BYTES
+                            || !Path::new(shader_path).is_absolute()
+                            || shader_path.contains('\0')
+                        {
+                            return Err(
+                                "shader_path must be an absolute path without NUL in at most 4096 UTF-8 bytes",
+                            );
+                        }
+                    }
+                    PaperToyContent::Bundle { origin, snapshot } => {
+                        snapshot.validate()?;
+                        let view = origin
+                            .strip_prefix("https://www.shadertoy.com/view/")
+                            .is_some_and(|id| {
+                                id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                            });
+                        if origin.len() > MAX_IDENTIFIER_BYTES
+                            || origin.contains('\0')
+                            || !(Path::new(origin).is_absolute() || view)
+                        {
+                            return Err(
+                                "bundle origin must be an absolute path or a Shadertoy view URL without NUL in at most 4096 UTF-8 bytes",
+                            );
+                        }
+                    }
+                }
+            }
         }
-        if !Path::new(&self.shader_path).is_absolute() || self.shader_path.contains('\0') {
-            return Err("shader_path must be an absolute path without NUL");
-        }
-        if matches!(&self.selected_output, DisplayTarget::Named(name) if name.trim().is_empty() || name.contains('\0'))
-        {
-            return Err("selected_output must name one output without NUL");
-        }
-        validate_brightness(self.brightness)?;
-        self.audio_controls.validate(self.audio, self.recipe)?;
         self.render.validate()?;
         validate_overrides(&self.overrides)
     }
@@ -280,7 +514,15 @@ struct Header {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Document<T> {
+struct DocumentV1 {
+    version: i64,
+    revision: i64,
+    last_confirmed: ProfileV1,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentV2<T> {
     version: i64,
     revision: i64,
     last_confirmed: T,
@@ -364,19 +606,23 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
     let version = toml::from_str::<Header>(text)
         .map_err(|e| corrupt(&e.to_string()))?
         .version;
-    if version != VERSION {
-        return Err(StoreError::UnsupportedVersion(version));
-    }
-    let doc: Document<ConfirmedProfile> =
-        toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
-    if doc.revision <= 0 {
+    let (revision, profile) = match version {
+        1 => {
+            let doc: DocumentV1 = toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
+            (doc.revision, doc.last_confirmed.into())
+        }
+        2 => {
+            let doc: DocumentV2<ConfirmedProfile> =
+                toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
+            (doc.revision, doc.last_confirmed)
+        }
+        _ => return Err(StoreError::UnsupportedVersion(version)),
+    };
+    if revision <= 0 {
         return Err(corrupt("revision must be positive"));
     }
-    doc.last_confirmed.validate().map_err(corrupt)?;
-    Ok(Some(SavedProfile {
-        revision: doc.revision,
-        profile: doc.last_confirmed,
-    }))
+    profile.validate().map_err(corrupt)?;
+    Ok(Some(SavedProfile { revision, profile }))
 }
 
 /// Replace `launcher.toml` only after checking its current contents under the writer lock.
@@ -458,11 +704,18 @@ fn save_impl(
     profile
         .validate()
         .map_err(|e| StoreError::InvalidCandidate(e.into()))?;
-    let text = toml::to_string(&Document {
-        version: VERSION,
-        revision,
-        last_confirmed: profile,
-    })
+    let text = match profile.to_v1() {
+        Some(last_confirmed) => toml::to_string(&DocumentV1 {
+            version: 1,
+            revision,
+            last_confirmed,
+        }),
+        None => toml::to_string(&DocumentV2 {
+            version: 2,
+            revision,
+            last_confirmed: profile,
+        }),
+    }
     .map_err(|e| StoreError::InvalidCandidate(e.to_string()))?;
     if text.len() > MAX_DOCUMENT_BYTES {
         return Err(StoreError::InvalidCandidate(

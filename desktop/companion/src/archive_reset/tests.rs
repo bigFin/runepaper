@@ -150,7 +150,14 @@ fn interrupted_reset_keeps_an_unchanged_conflict_or_empty_slot_with_exact_archiv
         fs::write(&disk, KNOWN).unwrap();
         let prior = papertoy_profile_store::load(dir).unwrap().unwrap();
         let mut attempted = prior.profile.clone();
-        attempted.shader_source = "attempted".into();
+        let papertoy_profile_store::Engine::PaperToy {
+            content: papertoy_profile_store::PaperToyContent::Glsl { shader_source, .. },
+            ..
+        } = &mut attempted.engine
+        else {
+            panic!()
+        };
+        *shader_source = "attempted".into();
         let gate = PlaybackGate::acquire(dir).unwrap();
         let witness = recovery::Intent::new(Some(&prior), &attempted).unwrap();
         witness.publish(gate.directory()).unwrap();

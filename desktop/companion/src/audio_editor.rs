@@ -477,15 +477,21 @@ mod tests {
             ShaderSource::Imported(..) => panic!("unexpected import"),
         }
         let args = crate::wire::launch_args(&ConfirmedProfile {
-            shader_path: path.into(),
-            shader_source: "saved".into(),
             selected_output,
             render,
-            audio,
-            recipe,
-            audio_controls,
             overrides,
-            brightness,
+            engine: papertoy_profile_store::Engine::PaperToy {
+                content: papertoy_profile_store::PaperToyContent::Glsl {
+                    shader_path: path.into(),
+                    shader_source: "saved".into(),
+                },
+                brightness,
+                audio: papertoy_profile_store::AudioSettings {
+                    mode: audio,
+                    recipe,
+                    controls: audio_controls,
+                },
+            },
         })
         .unwrap();
         s.report(Report {

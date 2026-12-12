@@ -91,6 +91,15 @@ impl Preferences for Document {
         if self.version != 1 {
             return Err(io::Error::other("Unsupported audio preferences version."));
         }
+        if self
+            .global
+            .map(|g| g.audio)
+            .into_iter()
+            .chain(self.shaders.values().filter_map(|item| item.audio))
+            .any(|mode| !matches!(mode, AudioMode::Off | AudioMode::SystemPlayback))
+        {
+            return Err(io::Error::other(crate::wire::UNSUPPORTED));
+        }
         if let Some(global) = self.global {
             global
                 .controls

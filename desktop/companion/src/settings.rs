@@ -1542,6 +1542,9 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         match s.draft_audio_mode() {
             AudioMode::Off => " · Audio: Off",
             AudioMode::SystemPlayback => " · Audio: System playback",
+            AudioMode::Microphone | AudioMode::SystemAndMicrophone => {
+                " · Unsupported microphone mode"
+            }
         }
     } else {
         ""

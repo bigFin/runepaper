@@ -406,6 +406,9 @@ impl Controller {
                 if let Some(intent) = witness {
                     intent.check(saved.as_ref())?;
                 }
+                if let Some(record) = &saved {
+                    wire::glsl(&record.profile).map_err(io::Error::other)?;
+                }
                 Ok(saved)
             })
             .map_err(|e| {
@@ -427,23 +430,24 @@ impl Controller {
         self.recovery = false;
         Ok(saved)
     }
-    fn set_draft(&mut self, profile: &ConfirmedProfile) {
+    fn set_draft(&mut self, profile: &ConfirmedProfile) -> Result<u8, String> {
+        let shader = wire::glsl(profile)?;
         self.restored = Some((
             profile.selected_output.clone(),
             profile.render,
-            profile.audio,
-            profile.recipe,
-            profile.audio_controls,
+            shader.audio,
+            shader.recipe,
+            shader.audio_controls,
             profile.overrides.clone(),
-            PathBuf::from(&profile.shader_path),
+            PathBuf::from(shader.shader_path),
         ));
+        Ok(shader.brightness)
     }
     fn load_draft(&mut self) -> Result<String, String> {
         let saved = self.load()?;
         self.retry = false;
         if let Some(saved) = &saved {
-            self.set_draft(&saved.profile);
-            self.restored_brightness = Some(saved.profile.brightness);
+            self.restored_brightness = Some(self.set_draft(&saved.profile)?);
         }
         if self.quiet().blocks_playback() {
             Ok(self.quiet().status().into())
@@ -530,7 +534,7 @@ impl Controller {
         // Preserve the saved connector/overrides in the editor even when a
         // disconnected output cannot start. Brightness is reported on READY.
         if initialize_draft {
-            self.set_draft(&saved.profile);
+            self.set_draft(&saved.profile)?;
         }
         self.submit(
             gate,
@@ -717,19 +721,29 @@ impl Controller {
                             self.retry = true;
                             return Err("The saved wallpaper changed. Retry to reload it before applying settings.".into());
                         };
-                        (saved.profile.shader_path, saved.profile.shader_source)
+                        let shader = wire::glsl(&saved.profile)?;
+                        (
+                            shader.shader_path.to_owned(),
+                            shader.shader_source.to_owned(),
+                        )
                     }
                 };
                 let profile = ConfirmedProfile {
-                    shader_path,
-                    shader_source,
                     selected_output: output,
-                    brightness,
-                    audio,
-                    recipe,
-                    audio_controls,
                     render,
                     overrides,
+                    engine: store::Engine::PaperToy {
+                        content: store::PaperToyContent::Glsl {
+                            shader_path,
+                            shader_source,
+                        },
+                        brightness,
+                        audio: store::AudioSettings {
+                            mode: audio,
+                            recipe,
+                            controls: audio_controls,
+                        },
+                    },
                 };
                 // The gate prepared the directory. Keep Retry draft-only until
                 // an Apply has passed validation.
@@ -804,10 +818,11 @@ impl Controller {
         // by relaunching the saved snapshot, never the failed draft or origin.
         let epoch = self.quiet.epoch;
         let was_running = self.renderer.is_some();
+        let brightness = wire::glsl(&c.profile)?.brightness;
         let changed_gain = self
             .renderer
             .as_ref()
-            .is_some_and(|r| r.brightness != c.profile.brightness);
+            .is_some_and(|r| r.brightness != brightness);
         let mut may_restore = true;
         match self.submit_once(gate, id, c, emit, &mut may_restore) {
             Err(why)
@@ -974,25 +989,26 @@ impl Controller {
         } else {
             Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
         };
-        let title = name(Path::new(&c.profile.shader_path));
+        let shader = wire::glsl(&c.profile)?;
+        let title = name(Path::new(shader.shader_path));
         // Display and audio preferences are startup-only. Stop and reap our
         // previous child before launching its replacement, not two surfaces.
         let restart = self.renderer.as_ref().is_some_and(|r| {
             r.output != c.profile.selected_output
-                || r.brightness != c.profile.brightness
+                || r.brightness != shader.brightness
                 || r.render != c.profile.render
                 || (c.profile.selected_output == DisplayTarget::All
                     && r.overrides != c.profile.overrides)
-                || r.audio != c.profile.audio
-                || r.recipe != c.profile.recipe
-                || r.audio_controls != c.profile.audio_controls
+                || r.audio != shader.audio
+                || r.recipe != shader.recipe
+                || r.audio_controls != shader.audio_controls
         });
         if restart {
             self.renderer.take();
         }
         let trial = self.renderer.is_some();
         if trial {
-            match self.control(1, id, c.profile.shader_source.as_bytes())? {
+            match self.control(1, id, shader.shader_source.as_bytes())? {
                 wire::SWAPPED => (),
                 op @ (0x90 | 0x91 | 0x94) => {
                     let kind = match op {
@@ -1031,14 +1047,14 @@ impl Controller {
         }
         self.check_quiet_transaction()?;
         self.retry = false;
-        let gain = if c.profile.brightness == store::FULL_BRIGHTNESS {
+        let gain = if shader.brightness == store::FULL_BRIGHTNESS {
             String::new()
         } else {
-            format!(" Brightness: {}%.", c.profile.brightness)
+            format!(" Brightness: {}%.", shader.brightness)
         };
         if c.restore {
             if c.initialize_draft {
-                self.restored_brightness = Some(c.profile.brightness);
+                self.restored_brightness = Some(shader.brightness);
             }
             return Ok(format!(
                 "Restored {title} on {} from the saved source.{gain}",

@@ -137,22 +137,67 @@ fn directory_path(file: &File) -> PathBuf {
 fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
     // Pin this version's identity independently of TOML formatting.
     // Exhaustive destructuring makes additions to the saved model explicit.
+    use papertoy_profile_store::{
+        AudioSettings, BundleRef, Engine, PaperToyContent, PipesJoints, PipesTheme,
+    };
     let ConfirmedProfile {
-        shader_path,
-        shader_source,
         selected_output,
-        brightness,
-        audio,
-        recipe,
-        audio_controls,
         render,
         overrides,
+        engine,
     } = profile;
     let mut h = blake3::Hasher::new();
-    h.update(b"RunePaper playback intent v1\0");
+    let legacy = profile.legacy_glsl().is_some();
+    h.update(if legacy {
+        b"RunePaper playback intent v1\0"
+    } else {
+        b"RunePaper playback intent v2\0"
+    });
     h.update(&revision.to_le_bytes());
-    text(&mut h, shader_path);
-    text(&mut h, shader_source);
+    match engine {
+        Engine::PaperToy { content, .. } => match content {
+            PaperToyContent::Glsl {
+                shader_path,
+                shader_source,
+            } => {
+                if !legacy {
+                    h.update(&[0, 0]);
+                }
+                text(&mut h, shader_path);
+                text(&mut h, shader_source);
+            }
+            PaperToyContent::Bundle {
+                origin,
+                snapshot: BundleRef { blake3, bytes },
+            } => {
+                h.update(&[0, 1]);
+                text(&mut h, origin);
+                text(&mut h, blake3);
+                h.update(&bytes.to_le_bytes());
+            }
+        },
+        Engine::Pipes {
+            theme,
+            joints,
+            seed,
+        } => {
+            h.update(&[
+                1,
+                match theme {
+                    PipesTheme::Classic => 0,
+                    PipesTheme::Jade => 1,
+                },
+                match joints {
+                    PipesJoints::Classic => 0,
+                    PipesJoints::Mixed => 1,
+                },
+                seed.is_some() as u8,
+            ]);
+            if let Some(seed) = seed {
+                h.update(&seed.to_le_bytes());
+            }
+        }
+    }
     match selected_output {
         DisplayTarget::All => {
             h.update(&[0]);
@@ -162,17 +207,34 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             text(&mut h, name);
         }
     }
-    h.update(&[
-        *brightness,
-        match audio {
-            AudioMode::Off => 0,
-            AudioMode::SystemPlayback => 1,
-        },
-        match recipe {
-            AudioRecipe::ShaderOnly => 0,
-            AudioRecipe::SoftGlow => 1,
-        },
-    ]);
+    let controls = if let Engine::PaperToy {
+        brightness,
+        audio:
+            AudioSettings {
+                mode: audio,
+                recipe,
+                controls,
+            },
+        content: _,
+    } = engine
+    {
+        h.update(&[
+            *brightness,
+            match audio {
+                AudioMode::Off => 0,
+                AudioMode::SystemPlayback => 1,
+                AudioMode::Microphone => 2,
+                AudioMode::SystemAndMicrophone => 3,
+            },
+            match recipe {
+                AudioRecipe::ShaderOnly => 0,
+                AudioRecipe::SoftGlow => 1,
+            },
+        ]);
+        Some(controls)
+    } else {
+        None
+    };
     preferences(&mut h, *render);
     h.update(&(overrides.len() as u64).to_le_bytes());
     for (name, prefs) in overrides {
@@ -180,7 +242,9 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
         preferences(&mut h, *prefs);
     }
     // Keep existing v1 recovery witnesses valid for default controls.
-    if *audio_controls != Default::default() {
+    if let Some(audio_controls) = controls
+        && (!legacy || *audio_controls != Default::default())
+    {
         h.update(&[
             audio_controls.time_reactive as u8,
             audio_controls.visual_reactive as u8,
@@ -219,5 +283,129 @@ fn preferences(
         h.update(&fps.to_le_bytes());
     } else {
         h.update(&[0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use papertoy_profile_store::{
+        self as store, AudioSettings, BundleRef, Engine, PaperToyContent, PipesJoints, PipesTheme,
+    };
+
+    fn glsl(mode: AudioMode) -> ConfirmedProfile {
+        ConfirmedProfile {
+            selected_output: DisplayTarget::Named("DP-1".into()),
+            render: RenderPreferences {
+                fps_cap: Some(30),
+                ..Default::default()
+            },
+            overrides: Default::default(),
+            engine: Engine::PaperToy {
+                content: PaperToyContent::Glsl {
+                    shader_path: "/test".into(),
+                    shader_source: "exact\r\n".into(),
+                },
+                brightness: 42,
+                audio: AudioSettings {
+                    mode,
+                    recipe: AudioRecipe::SoftGlow,
+                    controls: Default::default(),
+                },
+            },
+        }
+    }
+    fn modern() -> [ConfirmedProfile; 4] {
+        let mut bundle = glsl(AudioMode::SystemPlayback);
+        let Engine::PaperToy { content, .. } = &mut bundle.engine else {
+            panic!()
+        };
+        *content = PaperToyContent::Bundle {
+            origin: "/test.ptbundle".into(),
+            snapshot: BundleRef {
+                blake3: blake3::hash(b"test").to_string(),
+                bytes: 4,
+            },
+        };
+        let pipes = ConfirmedProfile {
+            engine: Engine::Pipes {
+                theme: PipesTheme::Jade,
+                joints: PipesJoints::Mixed,
+                seed: Some(u64::MAX),
+            },
+            ..bundle.clone()
+        };
+        [
+            bundle,
+            glsl(AudioMode::Microphone),
+            glsl(AudioMode::SystemAndMicrophone),
+            pipes,
+        ]
+    }
+    #[test]
+    fn legacy_hashes_with_and_without_controls() {
+        // Captured from the original v1 identity before introducing Engine.
+        let mut p = glsl(AudioMode::SystemPlayback);
+        assert_eq!(
+            identity(7, &p).to_string(),
+            "36e033127ccca9daca59a5efa8016a17b72efbb61a7142f0d65bcdcba4415220"
+        );
+        let Engine::PaperToy { audio, .. } = &mut p.engine else {
+            panic!()
+        };
+        audio.controls.time_reactive = true;
+        assert_eq!(
+            identity(7, &p).to_string(),
+            "7505025779a4e43f0844dcb53581fab7c259814ee344c0d828dd6f21b8e6da78"
+        );
+    }
+    #[test]
+    fn modern_hashes() {
+        let expected = [
+            "582ccb03ac625b75bb3d1e0acf3e59bc826277600c069cf05608160c78ba61ba",
+            "89033aec49017fb611a09ecd63d95ff2f6afe67750d9d1784aa0b281341c64d4",
+            "18a21875092cc157494ec311b25f4711a8ffefd341ce2b5b471f4554a9819282",
+            "a17e2e7694b2f807bea7476e7a4b0cdeb282eabad20bad2224b5968c76774d41",
+        ];
+        for (p, golden) in modern().into_iter().zip(expected) {
+            assert_eq!(identity(7, &p).to_string(), golden);
+            assert_ne!(identity(8, &p), identity(7, &p));
+        }
+    }
+    #[test]
+    fn interrupted_saves_across_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = File::open(root).unwrap();
+        let legacy = glsl(AudioMode::SystemPlayback);
+        store::save_confirmed(root, None, &legacy).unwrap();
+        for p in modern().into_iter().flat_map(|p| [p, legacy.clone()]) {
+            let prior = store::load(root).unwrap();
+            Intent::new(prior.as_ref(), &p)
+                .unwrap()
+                .publish(&dir)
+                .unwrap();
+            let bytes = fs::read(root.join(".playback-recovery")).unwrap();
+            assert_eq!(bytes.len(), 73);
+            assert_eq!(&bytes[..9], b"RPINT1\0\0\x01");
+            read(&dir).unwrap().unwrap().check(prior.as_ref()).unwrap();
+            store::save_confirmed(root, prior.as_ref(), &p).unwrap();
+            let mut visible = store::load(root).unwrap().unwrap();
+            let intent = read(&dir).unwrap().unwrap();
+            intent.check(Some(&visible)).unwrap();
+            visible.profile.render.fps_cap = Some(31);
+            assert!(intent.check(Some(&visible)).is_err());
+            intent.retire(&dir).unwrap();
+            assert!(read(&dir).unwrap().is_none());
+        }
+    }
+    #[test]
+    fn unsupported_engines_and_capture_never_reach_renderer() {
+        for p in modern() {
+            assert_eq!(
+                crate::wire::launch_args(&p).unwrap_err().to_string(),
+                crate::wire::UNSUPPORTED
+            );
+        }
     }
 }
