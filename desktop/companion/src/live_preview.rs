@@ -23,6 +23,7 @@ pub(crate) const EDIT_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Document {
+    Pipes(PathBuf, papertoy_profile_store::Engine),
     Library(PathBuf),
     Snapshot(PathBuf, papertoy_profile_store::BundleRef),
     Shadertoy { id: String, digest: blake3::Hash },

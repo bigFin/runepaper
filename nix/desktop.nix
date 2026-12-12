@@ -10,6 +10,7 @@
   glib,
   glsl_analyzer,
   renderer,
+  pipes,
 }: let
   # Rune uses if-let guards, unavailable in the renderer's Rust 1.91 pin.
   # Keep the newer compiler and its system libraries private to the companion.
@@ -104,13 +105,15 @@ in
       --replace-fail '@mesaVendor@' '${mesa}/share/glvnd/egl_vendor.d/50_mesa.json' \
       --replace-fail '@renderer@' '${renderer}/bin/papertoy'
     chmod +x "$out/libexec/validate-glsl"
+    # Preserve the installed desktop argv contract; --pipes-engine overrides this default.
     makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-desktop" \
       --set PAPERTOY_PREVIEW_HELPER "$out/libexec/validate-glsl" \
       --set PAPERTOY_FILE_BROWSER '${lib.getBin glib}/bin/gio' \
+      --set RUNEPAPER_PIPES_ENGINE ${pipes}/bin/runepaper-pipes \
       --add-flags "--validator $out/libexec/validate-glsl" \
       --add-flags '--renderer ${renderer}/bin/papertoy'
     makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-screensaver" \
-      --add-flags '--launch-screensaver --renderer ${renderer}/bin/papertoy'
+      --add-flags '--launch-screensaver --renderer ${renderer}/bin/papertoy --pipes-engine ${pipes}/bin/runepaper-pipes'
     makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-recover-wallpaper" \
       --add-flags '--archive-and-reset'
     substitute ${entry}/share/applications/io.github.bigFin.PapertoyDesktop.desktop \

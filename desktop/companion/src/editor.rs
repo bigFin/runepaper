@@ -21,6 +21,7 @@ enum Leave {
     Library,
     Quit,
     Select(PathBuf),
+    Pipes,
 }
 
 pub struct Editor {
@@ -179,6 +180,13 @@ pub fn open_copy(
     }
 }
 
+pub(super) fn select_pipes(s: &mut Settings, tx: &mut Tx) {
+    if s.editor.open && s.editor.dirty() {
+        request_leave(s, tx, Leave::Pipes)
+    } else {
+        s.choose_pipes()
+    }
+}
 pub(super) fn select(s: &mut Settings, tx: &mut Tx, path: PathBuf) {
     if !s.editor.open || !s.editor.dirty() {
         s.choose_shader(path);
@@ -242,6 +250,7 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
         Leave::Library if copied && s.available().is_some() => tx.focus("Edit Shader", true),
         Leave::Library => tx.focus("New Shader", true),
         Leave::Quit => tx.quit(),
+        Leave::Pipes => s.choose_pipes(),
         Leave::Select(path) => {
             let key = path.to_string_lossy().into_owned();
             s.choose_shader(path);
@@ -467,7 +476,7 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                         match target {
                             Leave::Library => "Discard and return",
                             Leave::Quit => "Discard and quit",
-                            Leave::Select(_) => "Discard and switch",
+                            Leave::Pipes | Leave::Select(_) => "Discard and switch",
                         },
                         "discard",
                         false,

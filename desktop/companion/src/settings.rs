@@ -94,7 +94,84 @@ pub(super) struct PreferenceDraftState {
 }
 
 #[derive(Default)]
+pub(super) struct PipesDraft {
+    jade: bool,
+    mixed: bool,
+    seed: rune::TextEdit,
+}
+impl PipesDraft {
+    pub fn engine(&self) -> Result<papertoy_profile_store::Engine, &'static str> {
+        use papertoy_profile_store::{Engine, PipesJoints, PipesTheme};
+        let raw = &self.seed.text;
+        let error = "Seed must be blank or a decimal integer from 0 to 18446744073709551615.";
+        let seed = if raw.is_empty() {
+            None
+        } else if raw.bytes().all(|b| b.is_ascii_digit()) {
+            Some(raw.parse().map_err(|_| error)?)
+        } else {
+            return Err(error);
+        };
+        Ok(Engine::Pipes {
+            theme: if self.jade {
+                PipesTheme::Jade
+            } else {
+                PipesTheme::Classic
+            },
+            joints: if self.mixed {
+                PipesJoints::Mixed
+            } else {
+                PipesJoints::Classic
+            },
+            seed,
+        })
+    }
+}
+fn pipes_controls(s: &Settings, k: &Kit) -> El {
+    let label = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
+    col()
+        .gap(space::S1)
+        .child(label("Low GPU · Native OpenGL 3.3 · Silent"))
+        .child(label("Theme"))
+        .child(
+            SegmentedControl::new(&["Classic", "Jade"], Some(usize::from(s.pipes.jade)))
+                .label("Theme")
+                .fit()
+                .on_pick(|s: &mut Settings, i, _| {
+                    s.pipes.jade = i == 1;
+                    s.pipes_style_edited()
+                })
+                .build(k)
+                .key("pipes-theme"),
+        )
+        .child(label("Joints"))
+        .child(
+            SegmentedControl::new(&["Classic", "Mixed"], Some(usize::from(s.pipes.mixed)))
+                .label("Joints")
+                .fit()
+                .on_pick(|s: &mut Settings, i, _| {
+                    s.pipes.mixed = i == 1;
+                    s.pipes_style_edited()
+                })
+                .build(k)
+                .key("pipes-joints"),
+        )
+        .child(label("Seed · leave blank for a random start"))
+        .child(
+            rune_kit::TextInput::new(&s.pipes.seed)
+                .label("Seed")
+                .placeholder("Random")
+                .on_edit(|s: &mut Settings| &mut s.pipes.seed)
+                .on_change(|s: &mut Settings, _| s.pipes_style_edited())
+                .build(k)
+                .key("pipes-seed"),
+        )
+        .children(s.pipes.engine().err().map(label))
+}
+#[derive(Default)]
 pub struct Settings {
+    pub pipes_engine: Option<PathBuf>,
+    pub(super) pipes_selected: bool,
+    pub(super) pipes: PipesDraft,
     pub profile_dir: PathBuf,
     pub shadertoy: crate::shadertoy::Browser,
     pub(super) page: Page,
@@ -203,7 +280,11 @@ impl Settings {
         if listing.epoch != self.folders.epoch || self.listing == listing {
             return false;
         }
-        if self.draft.is_none() && self.confirmed_shader.is_none() && !self.preserve_empty_draft {
+        if !self.pipes_selected
+            && self.draft.is_none()
+            && self.confirmed_shader.is_none()
+            && !self.preserve_empty_draft
+        {
             self.draft = listing.picker_files().next().cloned();
         }
         self.listing = listing;
@@ -278,7 +359,28 @@ impl Settings {
             self.catalog_command(Command::EditCopy(path));
         }
     }
+    fn pipes_style_edited(&mut self) {
+        // Retry may restore playback from disk, but not replace an edited draft.
+        self.draft_explicit = true;
+        self.request_preview();
+    }
+    pub(super) fn choose_pipes(&mut self) {
+        self.invalidate_microphone_prompt();
+        self.copy_request = None;
+        self.copy_notice.clear();
+        self.reset_preview();
+        self.pipes_selected = true;
+        self.draft_explicit = true;
+        self.draft = None;
+        self.confirmed_shader = None;
+        self.confirmed_bundle = None;
+        self.editor = Default::default();
+        self.editing_overrides = false;
+        self.editing_name = None;
+        self.request_preview();
+    }
     pub(super) fn choose_shader(&mut self, path: PathBuf) {
+        self.pipes_selected = false;
         self.invalidate_microphone_prompt();
         self.copy_request = None;
         self.copy_notice.clear();
@@ -332,6 +434,12 @@ impl Settings {
         if self.shadertoy.active {
             return self.shadertoy.preview();
         }
+        if self.pipes_selected {
+            return Some((
+                Document::Pipes(self.pipes_engine.clone()?, self.pipes.engine().ok()?),
+                None,
+            ));
+        }
         if let Some(snapshot) = &self.confirmed_bundle
             && !self.editor.open
         {
@@ -349,7 +457,10 @@ impl Settings {
             })
     }
     pub fn sync_live_preview(&mut self) {
-        let target = if !self.still_only && self.preview_visible() {
+        let target = if (!self.pipes_selected || self.shadertoy.active)
+            && !self.still_only
+            && self.preview_visible()
+        {
             self.preview_target()
         } else {
             None
@@ -427,8 +538,10 @@ impl Settings {
     }
     pub(super) fn sync_still_preview(&mut self) {
         self.shadertoy.submit_validation(self.validator.as_ref());
-        let target = if (self.still_only || self.live_preview.is_none())
-            && self.preview_enabled
+        let target = if ((self.pipes_selected && !self.shadertoy.active)
+            || self.still_only
+            || self.live_preview.is_none())
+            && (self.preview_enabled || (self.pipes_selected && !self.shadertoy.active))
             && self.preview_visible()
         {
             self.preview_target()
@@ -650,6 +763,7 @@ impl Settings {
                 && matches!(
                     action,
                     Action::Apply(..)
+                        | Action::ApplyPipes(_)
                         | Action::Resume
                         | Action::Retry
                         | Action::ConfirmMicrophone(_)
@@ -666,9 +780,13 @@ impl Settings {
             Action::Pause | Action::Resume => StatusKind::PlaybackPending,
             _ => StatusKind::Pending,
         };
-        let is_apply = matches!(action, Action::Apply(..));
+        let is_apply = matches!(action, Action::Apply(..) | Action::ApplyPipes(_));
         let screensaver_toggle = matches!(action, Action::SetScreensaverEnabled(_));
-        let is_screensaver = screensaver_toggle || matches!(action, Action::UseAsScreensaver(_));
+        let is_screensaver = screensaver_toggle
+            || matches!(
+                action,
+                Action::UseAsScreensaver(_) | Action::PipesScreensaver(_)
+            );
         let starting_quiet = matches!(action, Action::SetQuiet(true));
         let message = match action {
             Action::LoadDraft => "Reading saved wallpaper…",
@@ -782,7 +900,31 @@ impl Settings {
         self.preference_draft
             .submitted
             .retain(|id, _| Some(*id) == r.waiting_apply);
+        if let Some(profile) = r.restored_pipes
+            && !self.draft_explicit
+            && !self.editor.dirty()
+            && let papertoy_profile_store::Engine::Pipes {
+                theme,
+                joints,
+                seed,
+            } = profile.engine
+        {
+            self.pipes = PipesDraft {
+                jade: theme == papertoy_profile_store::PipesTheme::Jade,
+                mixed: joints == papertoy_profile_store::PipesJoints::Mixed,
+                seed: rune::TextEdit::new(seed.map(|n| n.to_string()).unwrap_or_default()),
+            };
+            if !self.preference_edited(Preference::Target) {
+                self.output = Some(profile.selected_output);
+            }
+            if !self.preference_edited(Preference::Render) {
+                self.display_draft.load_rate(profile.render);
+            }
+            self.choose_pipes();
+            self.draft_explicit = false;
+        }
         if let Some(brightness) = r.restored_brightness
+            && !self.pipes_selected
             && !self.preference_edited(Preference::Brightness)
         {
             self.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
@@ -813,6 +955,7 @@ impl Settings {
             if !self.draft_explicit {
                 self.reset_preview();
                 self.draft = None;
+                self.pipes_selected = false;
                 self.confirmed_shader = Some(shader);
                 self.confirmed_bundle = r.restored_bundle;
             }
@@ -851,7 +994,12 @@ impl Settings {
             );
             return;
         }
-        if let Some(path) = self.available().cloned() {
+        if self.pipes_selected {
+            match self.pipes.engine() {
+                Ok(engine) => self.send(Action::PipesScreensaver(engine)),
+                Err(e) => self.screensaver_status(e.into()),
+            }
+        } else if let Some(path) = self.available().cloned() {
             self.send(Action::UseAsScreensaver(path));
         }
     }
@@ -869,6 +1017,24 @@ impl Settings {
         }
         if self.editor.open && self.editor.dirty() {
             self.status("Save your edits (and select the file if you saved a copy), or discard your edits before applying.".into());
+            return;
+        }
+        if self.pipes_selected && imported.is_none() {
+            let Some(selected_output) = self.output.clone() else {
+                self.status("Choose All Displays or a named display.".into());
+                return;
+            };
+            match self.pipes.engine().and_then(|engine| {
+                Ok(papertoy_profile_store::ConfirmedProfile {
+                    engine,
+                    selected_output,
+                    render: self.display_draft.rate_only()?,
+                    overrides: Default::default(),
+                })
+            }) {
+                Ok(profile) => self.send(Action::ApplyPipes(profile)),
+                Err(e) => self.status(e.into()),
+            }
             return;
         }
         let shader = if let Some((path, digest)) = imported {
@@ -1157,7 +1323,9 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
                 .control_size(ControlSize::Large)
                 .disabled(
                     s.quiet.blocks_playback()
-                        || (s.available().is_none() && s.confirmed_shader.is_none()),
+                        || (!s.pipes_selected
+                            && s.available().is_none()
+                            && s.confirmed_shader.is_none()),
                 )
                 .on_press_tx(Settings::apply)
                 .build(k)
@@ -1264,22 +1432,24 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .font(type_::TITLE)
                 .color(k.c.text_base),
         )
-        .children(s.live_preview.is_some().then(|| {
-            Button::new("Live preview")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .disabled(s.quiet.blocks_playback() || s.quiet_starting)
-                .pressed(!s.still_only && !s.previews_suppressed())
-                .on_press(|s: &mut Settings| {
-                    if !s.quiet.blocks_playback() && !s.quiet_starting {
-                        s.still_only = !s.still_only && !s.preview_needs_choice;
-                        s.request_preview();
-                    }
-                })
-                .build(k)
-                .key("Live preview")
-                .press_on_return()
-        }));
+        .children(
+            (s.live_preview.is_some() && (!s.pipes_selected || s.shadertoy.active)).then(|| {
+                Button::new("Live preview")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Large)
+                    .disabled(s.quiet.blocks_playback() || s.quiet_starting)
+                    .pressed(!s.still_only && !s.previews_suppressed())
+                    .on_press(|s: &mut Settings| {
+                        if !s.quiet.blocks_playback() && !s.quiet_starting {
+                            s.still_only = !s.still_only && !s.preview_needs_choice;
+                            s.request_preview();
+                        }
+                    })
+                    .build(k)
+                    .key("Live preview")
+                    .press_on_return()
+            }),
+        );
     let library = col().gap(space::S2).child(library_header).child(
         SegmentedControl::new(
             &["Local", "Shadertoy"],
@@ -1309,7 +1479,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         );
     }
     let mut library = library.child(caption(
-        "Choose a shader. Your wallpaper stays as it is until you apply.",
+        "Choose a shader or native engine. Your wallpaper stays as it is until you apply.",
     ));
     if !s.listing.unavailable.is_empty() {
         library = library.child(caption("Some folders are unavailable. Check Manage folders; the library will retry automatically."));
@@ -1334,7 +1504,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         Button::new("Use as screensaver")
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Large)
-            .disabled(s.available().is_none())
+            .disabled(!s.pipes_selected && s.available().is_none())
             .on_press(Settings::use_as_screensaver)
             .build(k)
             .key("Use as screensaver")
@@ -1353,7 +1523,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .justify_between()
             .gap(space::S1)
             .flex_wrap()
-            .child(heading("Shader preview"))
+            .child(heading(if s.pipes_selected {
+                "3D Pipes preview"
+            } else {
+                "Shader preview"
+            }))
             .children((!compact).then(|| use_as_screensaver())),
     );
     if !compact {
@@ -1418,6 +1592,24 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .color(k.c.text_base),
         );
     }
+    if s.pipes_engine.is_some() {
+        shader_list = shader_list.child(
+            Button::new("3D Pipes (Native Engine)")
+                .variant(if s.pipes_selected {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Large)
+                .pressed(s.pipes_selected)
+                .on_press_tx(crate::editor::select_pipes)
+                .build(k)
+                .w_full()
+                .justify_start()
+                .key("pipes-native")
+                .press_on_return(),
+        );
+    }
     for path in s.listing.picker_files() {
         let selected = s.draft.as_ref().or(s.confirmed_shader.as_ref()) == Some(path);
         let chosen = path.clone();
@@ -1457,6 +1649,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .min_w(0.)
         .gap(space::S1)
         .child(shader_list)
+        .children(s.pipes_selected.then(|| pipes_controls(s, k)))
         .children(crate::shader_preferences::view(s, k))
         .children(crate::audio_editor::item_view(s, k));
     library = library.child(if wide_library {
@@ -1474,7 +1667,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .child(viewport.w_full())
     });
     let mut library_actions = row().gap(space::S2).flex_wrap();
-    if !s.editor.open || (s.editor.is_copy() && !s.editor.dirty()) {
+    if !s.pipes_selected && (!s.editor.open || (s.editor.is_copy() && !s.editor.dirty())) {
         library_actions =
             library_actions.child(button(k, "New Shader", ButtonVariant::Neutral, |s, tx| {
                 s.copy_request = None;
@@ -1593,7 +1786,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .unwrap_or_else(|| name(p))
         })
         .or_else(|| s.confirmed_shader.as_deref().map(name))
-        .unwrap_or("None");
+        .unwrap_or(if s.pipes_selected {
+            "3D Pipes (Native Engine)"
+        } else {
+            "None"
+        });
     let mut actions = row().gap(space::S2).flex_wrap();
     if s.retry && !s.quiet.blocks_playback() {
         actions = actions.child(button(k, "Retry", ButtonVariant::Neutral, |s, _| {
@@ -1655,8 +1852,8 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .child(crate::displays::view(s, k))
         .child(crate::screensaver_settings::view(s, k))
         .child(crate::lock_export::settings(s, k))
-        .child(brightness)
-        .children(s.supports_wallpaper_audio.then(|| section().child(heading("Audio")).child(audio_controls(s, k))
+        .children((!s.pipes_selected).then_some(brightness))
+        .children((!s.pipes_selected && s.supports_wallpaper_audio).then(|| section().child(heading("Audio")).child(audio_controls(s, k))
             .child(caption("System playback monitors output audio. Microphone and System + Microphone require explicit confirmation on each start or restore."))))
         .child(startup);
     let content = if s.page == Page::Library {
@@ -1673,7 +1870,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .child(content)
     };
     let target = s.output.as_ref().map_or("None", DisplayTarget::label);
-    let audio_summary = if s.supports_wallpaper_audio {
+    let audio_summary = if !s.pipes_selected && s.supports_wallpaper_audio {
         format!(
             " · Draft audio: {}",
             crate::audio_preferences::label(s.draft_audio_mode())
@@ -1689,10 +1886,14 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .font(type_::TITLE)
                 .color(k.c.text_base),
         )
-        .child(caption(&format!(
-            "Display: {target} · Brightness: {}%{audio_summary}",
-            s.brightness.0.text
-        )));
+        .child(caption(&if s.pipes_selected {
+            format!("Display: {target} · Silent")
+        } else {
+            format!(
+                "Display: {target} · Brightness: {}%{audio_summary}",
+                s.brightness.0.text
+            )
+        }));
     if let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none()) {
         draft = draft.child(caption(&format!(
             "Cannot read {} from the library. Restore the file, add its folder again, or choose another shader to apply.",
@@ -1752,7 +1953,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     let footer = col().w_full().px(gutter).py(space::S3).gap(space::S2)
         .fill(k.c.bg_base).border_sides([1.,0.,0.,0.],k.c.border_muted)
         .child(summary)
-        .child(caption("Display, audio or brightness changes restart the renderer and may briefly interrupt the wallpaper."));
+        .children((!s.pipes_selected).then(||caption("Display, audio or brightness changes restart the renderer and may briefly interrupt the wallpaper.")));
     let controls = row()
         .w_full()
         .justify_between()
@@ -2451,7 +2652,10 @@ mod tests {
         s.choose_shader("/A.glsl".into());
         let old = s.live_generation.clone().unwrap();
         s.apply(&mut Tx::default());
-        assert!(matches!(jobs.try_recv(), Ok(Job(2, Action::Apply(..), 0))));
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job(2, Action::Apply(..) | Action::ApplyPipes(_), 0))
+        ));
         let pending_text = s.status.clone();
         s.report(Report {
             id: 1,
@@ -2474,7 +2678,10 @@ mod tests {
         });
         assert!(!s.pending() && s.live_generation.is_none());
         s.apply(&mut Tx::default());
-        assert!(matches!(jobs.try_recv(), Ok(Job(3, Action::Apply(..), 1))));
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job(3, Action::Apply(..) | Action::ApplyPipes(_), 1))
+        ));
     }
 
     #[test]
@@ -2627,7 +2834,10 @@ mod tests {
             Default::default(),
             40,
         ));
-        assert!(matches!(rx.try_recv(), Ok(Job(1, Action::Apply(..), 0))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job(1, Action::Apply(..) | Action::ApplyPipes(_), 0))
+        ));
         s.report(Report {
             id: 1,
             waiting_apply: Some(1),
@@ -2745,7 +2955,10 @@ mod tests {
         assert!(rx.try_recv().is_err());
         s.playback = Playback::Running;
         s.apply(&mut Tx::default());
-        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(..), 0))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job(2, Action::Apply(..) | Action::ApplyPipes(_), 0))
+        ));
     }
 
     #[test]
@@ -2877,4 +3090,150 @@ mod tests {
         s.preview_window_closed();
         assert!(!s.emblem_active());
     }
+}
+
+#[test]
+fn native_library_controls_seed_and_silent_preview() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut s = Settings {
+        pipes_engine: Some("/pipes".into()),
+        supports_wallpaper_audio: true,
+        validator: Some(tx),
+        preview_enabled: true,
+        window_open: true,
+        output: Some(DisplayTarget::All),
+        ..Default::default()
+    };
+    s.choose_pipes();
+    let Request::Preview(first) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(matches!(first.document, Document::Pipes(..)));
+    for bad in ["-1", "+1", " 1", "18446744073709551616"] {
+        s.pipes.seed = rune::TextEdit::new(bad);
+        assert!(s.pipes.engine().is_err());
+    }
+    s.pipes.seed = rune::TextEdit::new(u64::MAX.to_string());
+    s.pipes.jade = true;
+    s.pipes.mixed = true;
+    s.request_preview();
+    assert!(first.cancelled());
+    s.preview_finished(first, Err("stale".into()));
+    let Request::Preview(next) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        next.document,
+        Document::Pipes("/pipes".into(), crate::pipes::fixture().engine)
+    );
+    let mut rt = rune::Runtime::new(s, view, (1200., 1200.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    for key in [
+        "pipes-native",
+        "pipes-theme",
+        "pipes-joints",
+        "pipes-seed",
+        "Use as screensaver",
+        "lock-still-export",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    for key in ["Edit Shader", "New Shader", "shader-source", "Live preview"] {
+        assert!(rt.find(key).is_none(), "{key}");
+    }
+    rt.state.page = Page::Settings;
+    rt.state.brightness_open = true;
+    let mut rt = rune::Runtime::new(
+        std::mem::take(&mut rt.state),
+        view,
+        (1200., 1200.),
+        rune::Env::new(true, 1.),
+    );
+    rt.frame(1.);
+    assert!(rt.find("display-policy:all").is_some());
+    assert!(rt.find("display-choice:Engine default (30 FPS)").is_some());
+    assert!(rt.find("display-choice:Display rate").is_none());
+    for key in [
+        "display-quality",
+        "display-overrides",
+        "brightness-percent",
+        "Wallpaper brightness",
+        "audio-choice:Off",
+    ] {
+        assert!(rt.find(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn pipes_retry_restarts_confirmed_style_without_discarding_edits() {
+    use crate::controller::Controller;
+    use std::{fs, sync::mpsc, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("profile");
+    crate::controller::private_dir(&dir).unwrap();
+    let profile = crate::pipes::fixture();
+    papertoy_profile_store::save_confirmed(&dir, None, &profile).unwrap();
+    let bin = crate::pipes::mock_binary(root);
+    let mut controller = Controller::new(
+        root.join("unused"),
+        root.into(),
+        dir.clone(),
+        Default::default(),
+    );
+    controller.pipes_bin = Some(bin.clone());
+    let (jobs, rx) = mpsc::sync_channel(1);
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || controller.run(rx, |r| reports.send(r).unwrap()));
+    let mut s = Settings {
+        worker: Some(jobs),
+        pipes_engine: Some(bin),
+        ..Default::default()
+    };
+    let receive = || responses.recv_timeout(Duration::from_secs(5)).unwrap();
+    s.send(Action::LoadDraft);
+    s.report(receive());
+    assert!(s.pipes_selected && !s.draft_explicit);
+    assert_eq!(s.pipes.engine().unwrap(), profile.engine);
+    s.send(Action::Resume);
+    s.report(receive());
+    assert!(s.playback == Playback::Running);
+    let args = root.join("native-args");
+    let original = fs::read_to_string(&args).unwrap();
+    assert!(original.starts_with("--theme jade --joints mixed --seed 18446744073709551615 "));
+    s.pipes.jade = false;
+    s.pipes.mixed = false;
+    s.pipes.seed = rune::TextEdit::new("42");
+    s.pipes_style_edited();
+    let edited = s.pipes.engine().unwrap();
+    assert_ne!(edited, profile.engine);
+    let pid = fs::read_to_string(root.join("native"))
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    // The controller still owns the mock and has not reaped it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    s.report(receive());
+    assert!(s.retry && s.playback == Playback::Idle);
+    fs::remove_file(&args).unwrap();
+    s.send(Action::Retry);
+    let retry = receive();
+    assert_eq!(retry.restored_pipes.as_ref(), Some(&profile));
+    s.report(retry);
+    assert!(s.playback == Playback::Running && !s.retry);
+    assert!(
+        fs::read_to_string(args)
+            .unwrap()
+            .starts_with("--theme jade --joints mixed --seed 18446744073709551615 ")
+    );
+    assert_eq!(s.pipes.engine().unwrap(), edited);
+    assert_eq!(
+        papertoy_profile_store::load(&dir)
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    drop(s);
+    worker.join().unwrap();
 }

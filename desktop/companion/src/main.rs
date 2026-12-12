@@ -14,6 +14,7 @@ mod live_preview;
 mod lock_export;
 mod lock_still;
 mod login;
+mod pipes;
 mod playback_gate;
 mod preference_store;
 mod quiet;
@@ -42,7 +43,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-engine PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -65,6 +66,7 @@ enum Launch {
 #[derive(Debug)]
 struct Options {
     renderer: PathBuf,
+    pipes_engine: Option<PathBuf>,
     validator: Option<PathBuf>,
     output: Option<String>,
     dir: Option<PathBuf>,
@@ -75,6 +77,9 @@ struct Options {
 fn parse_options(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<Option<Options>, Box<dyn std::error::Error>> {
+    let mut pipes_engine = env::var_os("RUNEPAPER_PIPES_ENGINE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
     let mut renderer = PathBuf::from("papertoy");
     let mut validator = None;
     let mut output = None;
@@ -103,6 +108,7 @@ fn parse_options(
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("Missing value for {key:?}"))?;
         match key.to_str() {
+            Some("--pipes-engine") => pipes_engine = Some(std::path::absolute(value)?),
             Some("--renderer") => renderer = value.into(),
             Some("--validator") if validator.is_some() => {
                 return Err("--validator may only be specified once".into());
@@ -124,6 +130,7 @@ fn parse_options(
     }
     Ok(Some(Options {
         renderer,
+        pipes_engine,
         validator,
         output,
         dir,
@@ -144,6 +151,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let Some(Options {
         renderer,
+        pipes_engine,
         validator,
         output,
         dir,
@@ -189,7 +197,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (export_tx, export_rx) = sync_channel::<lock_export::Request>(1);
     let export_dir = dir.clone();
     let profile_dir = dir.clone();
-    let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    owned.pipes_bin = pipes_engine.clone();
     let quiet = owned.quiet();
     let screensaver_enabled = owned.screensaver_enabled();
     let (tx, rx) = sync_channel(1);
@@ -214,6 +223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             worker: Some(tx),
             validator: Some(validate_tx),
             preview_enabled,
+            pipes_engine,
             quiet,
             screensaver_enabled,
             preview_needs_choice: quiet.blocks_playback(),
@@ -244,7 +254,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             settings.load_audio(global);
         }
         settings.send(controller::Action::LoadDraft);
-        settings.lock_export.sender = preview_enabled.then_some(export_tx);
+        settings.lock_export.sender =
+            (preview_enabled || settings.pipes_engine.is_some()).then_some(export_tx);
         settings
             .lock_export
             .load_size(settings.render_preferences.lock_still());
@@ -341,12 +352,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             while !stopping_export.load(Ordering::Acquire) {
                 match export_rx.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(request) => {
-                        let result = still_helper
-                            .as_ref()
-                            .ok_or_else(|| {
-                                io::Error::other("still export needs the packaged sandbox")
-                            })
-                            .and_then(|helper| lock_export::run(helper, &export_dir, &request));
+                        let result =
+                            lock_export::run(still_helper.as_deref(), &export_dir, &request);
                         still_updates
                             .update(move |s, _| s.lock_export.finish(&request.cancelled, result));
                     }
@@ -379,10 +386,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                     Ok(validator::Request::Preview(request)) => {
-                        let result = preview_helper
-                            .as_ref()
-                            .ok_or_else(|| "Preview needs the packaged sandbox.".into())
-                            .and_then(|helper| validator::preview(helper, &request));
+                        let result = match &request.document {
+                            live_preview::Document::Pipes(bin, _) => {
+                                validator::preview(bin, &request)
+                            }
+                            _ => preview_helper
+                                .as_ref()
+                                .ok_or_else(|| "Preview needs the packaged sandbox.".into())
+                                .and_then(|helper| validator::preview(helper, &request)),
+                        };
                         updates.update(move |s, _| s.preview_finished(request, result));
                     }
                     Ok(validator::Request::Format(source)) => {

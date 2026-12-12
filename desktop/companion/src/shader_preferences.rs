@@ -111,6 +111,9 @@ fn button(k: &Kit, label: &str, callback: impl Fn(&mut Settings, &mut Tx) + 'sta
 }
 
 pub fn view(s: &Settings, k: &Kit) -> Option<El> {
+    if s.pipes_selected {
+        return None;
+    }
     let path = s.available()?;
     let key = source_key(path)?.to_owned();
     let editor = &s.shader_preferences;

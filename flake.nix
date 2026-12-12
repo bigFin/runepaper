@@ -15,11 +15,16 @@
   }: {
     packages = nixpkgs.lib.genAttrs ["x86_64-linux" "aarch64-linux"] (system: let
       pkgs = nixpkgs.legacyPackages.${system};
+      pipes = import ./nix/pipes.nix {
+        inherit system;
+        inherit (papertoy.inputs) zig2nix;
+      };
       desktop = pkgs.callPackage ./nix/desktop.nix {
+        inherit pipes;
         renderer = papertoy.packages.${system}.audio;
       };
     in {
-      inherit desktop;
+      inherit desktop pipes;
       default = desktop;
     });
 

@@ -14,8 +14,12 @@ use std::{
 
 const FILENAME: &str = "lock-screen.png";
 
+enum Source {
+    Shader(PathBuf),
+    Pipes(PathBuf, papertoy_profile_store::Engine),
+}
 pub struct Request {
-    source: PathBuf,
+    source: Source,
     size: lock_still::Size,
     pub cancelled: Arc<AtomicBool>,
 }
@@ -73,7 +77,7 @@ impl Export {
         self.size = TextEdit::new(format_size(size));
     }
 
-    fn start(&mut self, source: PathBuf) {
+    fn start(&mut self, source: Source) {
         let Some(sender) = &self.sender else { return };
         if self.pending.is_some() {
             return;
@@ -141,11 +145,11 @@ fn save_size(s: &mut Settings) {
     };
 }
 
-pub fn run(helper: &Path, profile: &Path, request: &Request) -> io::Result<PathBuf> {
+pub fn run(helper: Option<&Path>, profile: &Path, request: &Request) -> io::Result<PathBuf> {
     if request.cancelled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let source = read_library_source(&request.source)?;
+
     private_dir(profile)?;
     let path = profile.join(FILENAME);
     match path.symlink_metadata() {
@@ -155,7 +159,18 @@ pub fn run(helper: &Path, profile: &Path, request: &Request) -> io::Result<PathB
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    lock_still::export_png(helper, &source, request.size, &path, &request.cancelled)?;
+    match &request.source {
+        Source::Shader(source) => lock_still::export_png(
+            helper.ok_or_else(|| io::Error::other("still export needs the packaged sandbox"))?,
+            read_library_source(source)?,
+            request.size,
+            &path,
+            &request.cancelled,
+        )?,
+        Source::Pipes(bin, engine) => {
+            lock_still::export_pipes(bin, engine, request.size, &path, &request.cancelled)?
+        }
+    }
     Ok(path)
 }
 
@@ -220,12 +235,14 @@ pub fn library(s: &Settings, k: &Kit) -> El {
         Button::new("Cancel still export").on_press(|s: &mut Settings| s.lock_export.cancel())
     } else {
         Button::new("Export lock-screen still")
-            .disabled(s.available().is_none() || export.sender.is_none())
+            .disabled((!s.pipes_selected && s.available().is_none()) || (!s.pipes_selected && !s.preview_enabled) || export.sender.is_none())
             .on_press(|s: &mut Settings| {
                 if s.editor.open && s.editor.dirty() {
                     s.lock_export.notice = "Save your edits (and select the file if you saved a copy), or discard your edits before exporting a still.".into();
+                } else if s.pipes_selected {
+                    match s.pipes.engine(){Ok(engine)=>if let Some(bin)=s.pipes_engine.clone(){s.lock_export.start(Source::Pipes(bin,engine))},Err(e)=>s.lock_export.notice=e.into()}
                 } else if let Some(source) = s.available().cloned() {
-                    s.lock_export.start(source);
+                    s.lock_export.start(Source::Shader(source));
                 }
             })
     };
