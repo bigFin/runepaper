@@ -190,6 +190,18 @@ pub(super) fn select(s: &mut Settings, tx: &mut Tx, path: PathBuf) {
 // Pin the open directory for both paths. A renamed folder cannot redirect
 // either end of publication, and a directory entry at the destination is never followed.
 pub(crate) fn create(root: &Path, stem: &str, source: &str) -> io::Result<()> {
+    if source.is_empty() || source.len() > crate::validator::MAX_SOURCE || source.contains('\0') {
+        return Err(io::Error::other(
+            "Expected 1..1048576 bytes of plain GLSL without NUL.",
+        ));
+    }
+    create_file(root, stem, source.as_bytes(), "glsl")
+}
+pub(crate) fn create_bundle(root: &Path, stem: &str, bytes: &[u8]) -> io::Result<()> {
+    crate::bundle::decode(bytes)?;
+    create_file(root, stem, bytes, "ptbundle")
+}
+fn create_file(root: &Path, stem: &str, source: &[u8], ext: &str) -> io::Result<()> {
     if stem.len() > 80
         || !stem.starts_with(|c: char| c.is_ascii_alphanumeric())
         || stem.ends_with(' ')
@@ -198,11 +210,6 @@ pub(crate) fn create(root: &Path, stem: &str, source: &str) -> io::Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b" -_".contains(&b))
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, NAME_HELP));
-    }
-    if source.is_empty() || source.len() > crate::validator::MAX_SOURCE || source.contains('\0') {
-        return Err(io::Error::other(
-            "Expected 1..1048576 bytes of plain GLSL without NUL.",
-        ));
     }
     // An existing non-directory at the root isn't a shader-name collision.
     fs::create_dir_all(root)
@@ -213,9 +220,9 @@ pub(crate) fn create(root: &Path, stem: &str, source: &str) -> io::Result<()> {
         .open(root)?;
     let directory = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-    file.write_all(source.as_bytes())?;
+    file.write_all(source)?;
     file.as_file().sync_all()?;
-    file.persist_noclobber(directory.join(format!("{stem}.glsl")))
+    file.persist_noclobber(directory.join(format!("{stem}.{ext}")))
         .map_err(|e| e.error)?;
     Ok(())
 }
@@ -757,7 +764,7 @@ mod tests {
         let Request::Preview(initial) = rx.try_recv().unwrap() else {
             panic!()
         };
-        assert!(initial.matches(&Document::New, Some(TEMPLATE)));
+        assert!(initial.matches(&Document::New, Some(TEMPLATE.as_bytes())));
         s.refresh(Arc::new(crate::catalog::Listing {
             files: vec!["/first-added.glsl".into()],
             ..Default::default()
@@ -784,7 +791,7 @@ mod tests {
         let Request::Preview(latest) = rx.try_recv().unwrap() else {
             panic!()
         };
-        assert!(latest.matches(&Document::New, Some("abc")));
+        assert!(latest.matches(&Document::New, Some(b"abc")));
         s.preview_finished(latest, Err("compile error".into()));
         assert_eq!(
             s.preview_notice,

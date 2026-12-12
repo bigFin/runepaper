@@ -309,9 +309,7 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&direct.cards[0], &page.cards[0]));
         assert!(
-            direct.cards[0]
-                .source
-                .as_ref()
+            std::str::from_utf8(direct.cards[0].artifact.as_ref().unwrap().bytes())
                 .unwrap()
                 .contains("// License: MIT\n")
         );

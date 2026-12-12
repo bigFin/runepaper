@@ -24,14 +24,25 @@ pub(crate) const EDIT_DEBOUNCE: Duration = Duration::from_millis(300);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Document {
     Library(PathBuf),
+    Snapshot(PathBuf, papertoy_profile_store::BundleRef),
     Shadertoy { id: String, digest: blake3::Hash },
     New,
+}
+impl Document {
+    pub fn read(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Library(path) => crate::wire::read_library_source(path)
+                .map_err(|e| format!("Cannot read the shader for preview: {e}.")),
+            Self::Snapshot(dir, reference) => crate::wire::read_snapshot(dir, reference),
+            _ => Err("No shader source for preview.".into()),
+        }
+    }
 }
 
 // One Arc per generation, distinct from the document whose frame can be kept.
 pub struct Generation {
     pub document: Document,
-    source: Option<Arc<str>>,
+    source: Option<Arc<[u8]>>,
     ready_at: Instant,
 }
 
@@ -55,7 +66,7 @@ impl Control {
         )
     }
 
-    pub fn set(&self, target: Option<(Document, Option<&str>)>) -> Option<Arc<Generation>> {
+    pub fn set(&self, target: Option<(Document, Option<&[u8]>)>) -> Option<Arc<Generation>> {
         let mut desired = self.desired.lock().unwrap();
         let active = desired
             .as_deref()
@@ -90,6 +101,27 @@ impl Control {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    #[ignore = "set PAPERTOY_TEST_STILL_HELPER to the packaged libexec/validate-glsl"]
+    fn packaged_live_bundle() {
+        let helper = PathBuf::from(std::env::var_os("PAPERTOY_TEST_STILL_HELPER").unwrap());
+        let bytes = crate::bundle::fixture();
+        let (control, _rx) = Control::channel();
+        let generation = control.set(Some((Document::New, Some(&bytes)))).unwrap();
+        let count = std::cell::Cell::new(0);
+        stream(
+            &helper,
+            &generation,
+            || count.get() < 2,
+            |frame| {
+                assert_eq!(frame.len(), 384 * 216 * 4);
+                count.set(count.get() + 1);
+            },
+        )
+        .unwrap();
+        assert_eq!(count.get(), 2);
+    }
 
     #[test]
     fn preview_worker_uses_latest_editor_bytes_instead_of_the_file() {
@@ -142,9 +174,12 @@ sys.stdout.buffer.write((root / 'frame').read_bytes())
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let (control, _rx) = Control::channel();
-        let set = |source| {
+        let set = |source: &str| {
             control
-                .set(Some((Document::Library(path.clone()), Some(source))))
+                .set(Some((
+                    Document::Library(path.clone()),
+                    Some(source.as_bytes()),
+                )))
                 .unwrap()
         };
         let broken = set("void mainImage(");
@@ -187,16 +222,13 @@ fn stream(
     mut frame_ready: impl FnMut(Vec<u8>),
 ) -> Result<(), String> {
     let disk_source;
-    let source: &str = if let Some(source) = &generation.source {
+    let source: &[u8] = if let Some(source) = &generation.source {
         source
-    } else if let Document::Library(path) = &generation.document {
-        disk_source = crate::wire::read_library_source(path)
-            .map_err(|e| format!("Cannot read shader for preview: {e}."))?;
-        &disk_source
     } else {
-        return Err("No source for live preview.".into());
+        disk_source = generation.document.read()?;
+        &disk_source
     };
-    if source.len() > crate::validator::MAX_SOURCE {
+    if !crate::bundle::is_bundle(source) && source.len() > crate::validator::MAX_SOURCE {
         return Err("Source exceeds the 1 MiB live preview limit.".into());
     }
     if !waiting() {
@@ -205,20 +237,25 @@ fn stream(
     let mut child = Sandbox(
         Command::new(helper)
             .arg("--preview-live-auto-glsl")
+            .args(crate::bundle::is_bundle(source).then_some("--bundle"))
             .env_clear()
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot start live preview: {e}."))?,
     );
     let mut input = child.0.stdin.take();
     let mut output = child.0.stdout.take().unwrap();
-    let mut source = source.as_bytes();
+    let mut errors = child.0.stderr.take().unwrap();
+    let mut log = Vec::new();
+    let mut stderr_eof = false;
+    let mut source = source;
     let io_error = |e: io::Error| format!("Live preview stopped: {e}.");
     nonblocking(input.as_ref().unwrap()).map_err(io_error)?;
     nonblocking(&output).map_err(io_error)?;
+    nonblocking(&errors).map_err(io_error)?;
     let mut banner = [0; HEADER.len()];
     let mut header_read = 0;
     let mut frame = vec![0; FRAME];
@@ -233,6 +270,21 @@ fn stream(
     while waiting() {
         if Instant::now() >= deadline {
             return Err("Live preview timed out. Try a still or a simpler shader.".into());
+        }
+        // Compilation diagnostics can fill the pipe before the first frame.
+        // Drain continuously and retain the tail containing pass labels.
+        if !stderr_eof {
+            let mut buf = [0; 8192];
+            match errors.read(&mut buf) {
+                Ok(0) => stderr_eof = true,
+                Ok(n) => {
+                    let discard = (log.len() + n).saturating_sub(20 * 1024);
+                    log.drain(..discard);
+                    log.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if retryable(&e) => (),
+                Err(e) => return Err(io_error(e)),
+            }
         }
         if source.is_empty() {
             input.take();
@@ -253,6 +305,12 @@ fn stream(
         };
         match output.read(&mut buffer[*used..]) {
             Ok(0) => {
+                if header_read == 0 && !log.is_empty() {
+                    return Err(format!(
+                        "Could not render a live preview. {}",
+                        String::from_utf8_lossy(&log).trim()
+                    ));
+                }
                 return Err(if header_read == 0 {
                     "Could not render a live preview. Use Validate in the editor for GLSL details."
                 } else {
@@ -280,6 +338,11 @@ fn stream(
                     input.take(); // The helper needs EOF before compilation.
                 }
                 let mut fds = [
+                    libc::pollfd {
+                        fd: if stderr_eof { -1 } else { errors.as_raw_fd() },
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
                     libc::pollfd {
                         fd: output.as_raw_fd(),
                         events: libc::POLLIN,

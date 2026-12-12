@@ -482,7 +482,7 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
     let mut page = col().w_full().px(gutter).py(space::S3).gap(space::S3)
         .child(action("Back to library").on_press_tx(|s: &mut Settings, tx| { s.folders.open = false; s.sync_editor(false); s.sync_live_preview(); tx.focus("Manage folders", true); }).build(k).key("folders-back").press_on_return())
         .child(text("Manage folders").role("heading").font(type_::TITLE).color(k.c.text_base))
-        .child(body("The library shows .glsl files directly inside these folders. Removing a folder only stops watching it; no files are deleted."));
+        .child(body("The library shows .glsl and .ptbundle files directly inside these folders. Removing a folder only stops watching it; no files are deleted."));
     for (i, root) in s.folders.roots(Some(&s.library)).into_iter().enumerate() {
         let status = if s.listing.unavailable.contains(&root) {
             "Unavailable — will retry"

@@ -66,7 +66,9 @@ fn scan(root: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in entries {
         let entry = entry?;
         let p = entry.path();
-        if p.extension().is_some_and(|ext| ext == "glsl") && p.to_str().is_some() {
+        if (crate::bundle::path(&p) || p.extension().is_some_and(|ext| ext == "glsl"))
+            && p.to_str().is_some()
+        {
             match entry.file_type() {
                 Ok(ty) if ty.is_file() => files.push(p),
                 Ok(_) => (),
@@ -159,6 +161,13 @@ fn list(roots: &[PathBuf], epoch: u64) -> Listing {
                 ),
             );
         }
+    }
+    for p in listing.files.iter().filter(|p| crate::bundle::path(p)) {
+        listing
+            .labels
+            .entry(p.clone())
+            .or_insert_with(|| crate::controller::name(p).into())
+            .push_str(" · Bundle");
     }
     listing
 }
@@ -290,6 +299,16 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(settings.draft, Some(personal));
+    }
+
+    #[test]
+    fn bundles_are_labelled_and_never_read_as_editor_text() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Feedback.ptbundle");
+        fs::write(&path, crate::bundle::fixture()).unwrap();
+        let listing = list(&[root.path().into()], 0);
+        assert_eq!(listing.labels[&path], "Feedback · Bundle");
+        assert_eq!(listing.files, vec![path]);
     }
 
     #[test]

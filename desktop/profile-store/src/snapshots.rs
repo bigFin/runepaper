@@ -71,6 +71,8 @@ pub fn install_bundle(profile_dir: &Path, bytes: &[u8]) -> Result<BundleRef, Sna
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         stage.write_all(bytes)?;
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::run_before_replace(&std::path::absolute(profile_dir)?.join("bundles"))?;
         stage.as_file().sync_all()?;
         // Never replace a corrupt entry or a concurrent installer's winner.
         match stage.persist_noclobber(&target) {

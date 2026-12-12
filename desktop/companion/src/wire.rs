@@ -1,6 +1,7 @@
-//! Private v1 control pipes, owned solely by the transaction worker. See tests/managed-apply.py.
+//! Private v1/v2 control pipes, owned solely by the transaction worker. See tests/managed-apply.py.
 use papertoy_profile_store::{
-    AudioMode, ConfirmedProfile, DisplayTarget, MAX_IDENTIFIER_BYTES, RenderPreferences,
+    self as store, AudioMode, ConfirmedProfile, DisplayTarget, MAX_IDENTIFIER_BYTES,
+    PaperToyContent, RenderPreferences,
 };
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -21,7 +22,14 @@ pub const SWAPPED: u8 = 0x81;
 pub const FINALIZED: u8 = 0x82;
 pub const ROLLED_BACK: u8 = 0x83;
 pub const WAITING: u8 = 0x95;
-pub const OUTPUT_LOST: u8 = 0x96;
+pub const RESOURCE_LIMIT: u8 = 0x96;
+pub const LIMIT_HINT: &str =
+    "PaperToy ran out of rendering resources. Lower the render scale and try again.";
+// Internal sentinel only. PT1 uses 0x96 for loss, PT2 uses 0x95.
+pub const OUTPUT_LOST: u8 = 0xff;
+fn loss(version: u8) -> u8 {
+    if version == 2 { WAITING } else { 0x96 }
+}
 
 pub fn valid_output(s: &str) -> bool {
     !s.is_empty()
@@ -100,6 +108,7 @@ fn transfer(
     stop: &AtomicBool,
     quiet_current: &mut dyn FnMut() -> io::Result<()>,
     n: usize,
+    pipe: (libc::c_int, libc::c_short),
     mut step: impl FnMut(usize) -> io::Result<usize>,
 ) -> io::Result<()> {
     let mut done = 0;
@@ -123,7 +132,20 @@ fn transfer(
             }
             Ok(m) => done += m,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5))
+                // A bundle can span thousands of pipe windows. Wake as soon
+                // as the peer drains one, without delaying Quiet or shutdown.
+                let mut fd = libc::pollfd {
+                    fd: pipe.0,
+                    events: pipe.1,
+                    revents: 0,
+                };
+                // SAFETY: one initialized entry for the duration of poll.
+                if unsafe { libc::poll(&mut fd, 1, 5) } < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
             Err(e) => return Err(e),
@@ -131,14 +153,16 @@ fn transfer(
     }
     Ok(())
 }
-fn header(op: u8, id: u64, len: u32) -> [u8; 16] {
+fn header(version: u8, op: u8, id: u64, len: u32) -> [u8; 16] {
     let mut h = *b"PT\x01\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    h[2] = version;
     h[3] = op;
     h[4..12].copy_from_slice(&id.to_be_bytes());
     h[12..].copy_from_slice(&len.to_be_bytes());
     h
 }
 pub struct Renderer {
+    pub version: u8,
     pub brightness: u8,
     pub output: DisplayTarget,
     pub render: RenderPreferences,
@@ -159,15 +183,63 @@ fn strength(percent: u16) -> String {
         .into()
 }
 
-pub(super) const UNSUPPORTED: &str = "This companion supports standalone GLSL only. Bundles and 3D Pipes are not supported in this version.";
-pub(super) fn glsl(
-    profile: &ConfirmedProfile,
-) -> Result<papertoy_profile_store::LegacyGlsl<'_>, &'static str> {
-    profile.glsl().ok_or(UNSUPPORTED)
+pub(super) fn read_snapshot(dir: &Path, snapshot: &store::BundleRef) -> Result<Vec<u8>, String> {
+    let bytes=store::snapshots::load_bundle(dir,snapshot).map_err(|e|{
+        format!("Cannot restore bundle snapshot: {e}. Restore the original snapshot or apply a new wallpaper.")
+    })?;
+    crate::bundle::decode(&bytes).map_err(|e| format!("{e}. Apply a new wallpaper."))?;
+    Ok(bytes)
+}
+pub(super) const UNSUPPORTED: &str = "This companion does not support 3D Pipes.";
+pub(super) struct Shader<'a> {
+    pub content: &'a PaperToyContent,
+    pub shader_path: &'a str,
+    pub audio: AudioMode,
+    pub recipe: store::AudioRecipe,
+    pub audio_controls: store::AudioControls,
+    pub brightness: u8,
+}
+impl<'a> Shader<'a> {
+    pub fn version(&self) -> u8 {
+        match self.content {
+            PaperToyContent::Glsl { .. } => 1,
+            PaperToyContent::Bundle { .. } => 2,
+        }
+    }
+    pub fn payload(&self, dir: &Path) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        match self.content {
+            PaperToyContent::Glsl { shader_source, .. } => Ok(shader_source.as_bytes().into()),
+            PaperToyContent::Bundle { snapshot, .. } => {
+                read_snapshot(dir, snapshot).map(Into::into)
+            }
+        }
+    }
+}
+pub(super) fn shader(profile: &ConfirmedProfile) -> Result<Shader<'_>, &'static str> {
+    let store::Engine::PaperToy {
+        content,
+        brightness,
+        audio,
+    } = &profile.engine
+    else {
+        return Err(UNSUPPORTED);
+    };
+    let shader_path = match content {
+        PaperToyContent::Glsl { shader_path, .. } => shader_path,
+        PaperToyContent::Bundle { origin, .. } => origin,
+    };
+    Ok(Shader {
+        content,
+        shader_path,
+        audio: audio.mode,
+        recipe: audio.recipe,
+        audio_controls: audio.controls,
+        brightness: *brightness,
+    })
 }
 
 pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> {
-    let shader = glsl(source).map_err(io::Error::other)?;
+    let shader = shader(source).map_err(io::Error::other)?;
     let mut args = managed_args(&source.selected_output, source.render, &source.overrides)?;
     let audio: &[&str] = match shader.audio {
         AudioMode::Off => &["--no-audio"],
@@ -216,20 +288,28 @@ impl Renderer {
         bin: &Path,
         runtime: &Path,
         source: &ConfirmedProfile,
+        bytes: &[u8],
         stop: Arc<AtomicBool>,
         quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Self, u8)> {
         let args = launch_args(source)?;
-        let shader = glsl(source).map_err(io::Error::other)?;
+        let shader = shader(source).map_err(io::Error::other)?;
         // The child needs a filename only for startup. Never reopen the provenance path.
         let mut file = tempfile::Builder::new()
-            .suffix(".glsl")
+            .suffix(if shader.version() == 2 {
+                ".ptbundle"
+            } else {
+                ".glsl"
+            })
             .tempfile_in(runtime)?;
-        file.write_all(shader.shader_source.as_bytes())?;
+        file.write_all(bytes)?;
         let mut cmd = Command::new(bin);
         cmd.args(args);
         if shader.brightness != papertoy_profile_store::FULL_BRIGHTNESS {
             cmd.arg("--brightness").arg(shader.brightness.to_string());
+        }
+        if shader.version() == 2 {
+            cmd.arg("--bundle");
         }
         cmd.arg(file.path())
             .process_group(0)
@@ -254,9 +334,19 @@ impl Renderer {
         quiet_current()?;
         let mut child = cmd.spawn()?;
         let tx = child.stdin.take().unwrap();
+        if shader.version() == 2 {
+            // PaperToy reads one pipe window per display-loop iteration.
+            // Reduce round trips for large RGBA payloads under render load.
+            // Smaller kernel limits are fine; nonblocking writes handle them.
+            // SAFETY: tx owns the live write end and the size is an int.
+            unsafe {
+                libc::fcntl(tx.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20);
+            }
+        }
         let rx = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         let mut r = Self {
+            version: shader.version(),
             brightness: shader.brightness,
             output: source.selected_output.clone(),
             render: source.render,
@@ -322,14 +412,29 @@ impl Renderer {
         quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<u8> {
         let mut h = [0; 16];
-        transfer(deadline, &self.stop, quiet_current, h.len(), |n| {
-            self.rx.read(&mut h[n..])
-        })?;
-        if h == header(OUTPUT_LOST, 0, 0) || (id == 0 && h == header(WAITING, 0, 0)) {
+        transfer(
+            deadline,
+            &self.stop,
+            quiet_current,
+            h.len(),
+            (self.rx.as_raw_fd(), libc::POLLIN),
+            |n| self.rx.read(&mut h[n..]),
+        )?;
+        if h == header(self.version, loss(self.version), 0, 0)
+            || (id == 0 && h == header(self.version, WAITING, 0, 0))
+        {
             self.wait_absent(quiet_current)?;
-            return Ok(h[3]);
+            return Ok(if id == 0 && h[3] == WAITING {
+                WAITING
+            } else {
+                OUTPUT_LOST
+            });
         }
-        if matches!(h[3], WAITING | OUTPUT_LOST) || h != header(h[3], id, 0) {
+        if h[3] == WAITING
+            || h[3] == loss(self.version)
+            || h[3] == OUTPUT_LOST
+            || h != header(self.version, h[3], id, 0)
+        {
             return Err(io::Error::other("invalid or stale renderer reply"));
         }
         // Pipes can still deliver a complete, matching reply after their owner
@@ -351,10 +456,23 @@ impl Renderer {
         quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<u8> {
         let deadline = Instant::now() + TIMEOUT;
-        for part in [&header(op, id, bytes.len() as u32)[..], bytes] {
-            if let Err(e) = transfer(deadline, &self.stop, quiet_current, part.len(), |n| {
-                self.tx.as_mut().unwrap().write(&part[n..])
-            }) {
+        let limit = if self.version == 2 {
+            crate::bundle::MAX
+        } else {
+            store::MAX_SHADER_SOURCE_BYTES
+        };
+        if id == 0 || !matches!(op, 1..=3) || (op == 1) == bytes.is_empty() || bytes.len() > limit {
+            return Err(io::Error::other("invalid renderer request"));
+        }
+        for part in [&header(self.version, op, id, bytes.len() as u32)[..], bytes] {
+            if let Err(e) = transfer(
+                deadline,
+                &self.stop,
+                quiet_current,
+                part.len(),
+                (self.tx.as_ref().unwrap().as_raw_fd(), libc::POLLOUT),
+                |n| self.tx.as_mut().unwrap().write(&part[n..]),
+            ) {
                 // Output loss can race writing even the request header. A
                 // broken pipe alone is not evidence that the output went away.
                 if e.kind() == io::ErrorKind::BrokenPipe && self.poll_output_lost(quiet_current)? {
@@ -409,7 +527,7 @@ impl Renderer {
         let mut b = [0; 16];
         match self.rx.read(&mut b) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => alive.map(|()| false),
-            Ok(16) if b == header(OUTPUT_LOST, 0, 0) => {
+            Ok(16) if b == header(self.version, loss(self.version), 0, 0) => {
                 self.wait_absent(quiet_current).map(|()| true)
             }
             Ok(0) => alive.and(Err(io::Error::other("renderer closed control pipe"))),
@@ -461,16 +579,16 @@ impl Drop for Renderer {
 }
 
 /// Refuse FIFOs/devices before reading, and put an upper bound on growth during the read.
-pub fn read_source(path: &Path) -> io::Result<String> {
+pub fn read_source(path: &Path) -> io::Result<Vec<u8>> {
     read_source_with_flags(path, 0)
 }
 
 /// For files discovered as regular catalog entries, reject a later symlink.
-pub fn read_library_source(path: &Path) -> io::Result<String> {
+pub fn read_library_source(path: &Path) -> io::Result<Vec<u8>> {
     read_source_with_flags(path, libc::O_NOFOLLOW)
 }
 
-fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<String> {
+fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<Vec<u8>> {
     use papertoy_profile_store::MAX_SHADER_SOURCE_BYTES as MAX;
     use std::os::unix::fs::OpenOptionsExt;
     let f = OpenOptions::new()
@@ -481,18 +599,39 @@ fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<String>
         return Err(io::Error::other("not a regular file"));
     }
     let mut bytes = Vec::new();
-    f.take(MAX as u64 + 1).read_to_end(&mut bytes)?;
+    let bundle = crate::bundle::path(path);
+    let max = if bundle { crate::bundle::MAX } else { MAX };
+    f.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bundle {
+        crate::bundle::decode(&bytes)?;
+        return Ok(bytes);
+    }
     if bytes.is_empty() || bytes.len() > MAX || bytes.contains(&0) {
         return Err(io::Error::other(
             "expected 1..1048576 bytes of plain GLSL without NUL",
         ));
     }
-    String::from_utf8(bytes).map_err(io::Error::other)
+    std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn versions_and_terminal_statuses_are_session_scoped() {
+        for version in [1, 2] {
+            for op in [1, 2, 3] {
+                let len = if op == 1 { 0x12345 } else { 0 };
+                let h = header(version, op, 0x0102030405060708, len);
+                assert_eq!(&h[..12], &[b'P', b'T', version, op, 1, 2, 3, 4, 5, 6, 7, 8]);
+                assert_eq!(&h[12..], &len.to_be_bytes());
+            }
+        }
+        assert_eq!(loss(1), 0x96);
+        assert_eq!(loss(2), 0x95);
+        assert_ne!(loss(2), RESOURCE_LIMIT);
+    }
     #[test]
     fn wallpaper_audio_argv_is_explicit_and_strengths_never_enable_effects() {
         use papertoy_profile_store::{AudioControls, AudioRecipe};

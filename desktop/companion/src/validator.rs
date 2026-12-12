@@ -25,19 +25,19 @@ const PREVIEW_BYTES: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 
 
 pub enum Request {
     Validate(Arc<str>),
-    Shadertoy(Arc<str>, Arc<AtomicBool>),
+    Shadertoy(Arc<[u8]>, Arc<AtomicBool>),
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
 }
 
 pub struct StillPreview {
     pub document: crate::live_preview::Document,
-    source: Option<Arc<str>>,
+    source: Option<Arc<[u8]>>,
     ready_at: Instant,
     cancelled: AtomicBool,
 }
 impl StillPreview {
-    pub fn new(document: crate::live_preview::Document, source: Option<&str>) -> Self {
+    pub fn new(document: crate::live_preview::Document, source: Option<&[u8]>) -> Self {
         Self {
             document,
             source: source.map(Arc::from),
@@ -50,7 +50,7 @@ impl StillPreview {
             cancelled: AtomicBool::new(false),
         }
     }
-    pub fn matches(&self, document: &crate::live_preview::Document, source: Option<&str>) -> bool {
+    pub fn matches(&self, document: &crate::live_preview::Document, source: Option<&[u8]>) -> bool {
         &self.document == document && self.source.as_deref() == source
     }
     pub fn cancel(&self) {
@@ -119,8 +119,24 @@ fn verdict(
         )),
         (true, Some(2), Some((_, diagnostic)))
             if last_byte == Some(b'\n')
-                && (diagnostic.starts_with(b"error: fragment compile: ")
-                    || diagnostic.starts_with(b"error: program link: ")) =>
+                && [
+                    "",
+                    "[Common] ",
+                    "[Image] ",
+                    "[Buffer A] ",
+                    "[Buffer B] ",
+                    "[Buffer C] ",
+                    "[Buffer D] ",
+                ]
+                .iter()
+                .any(|label| {
+                    diagnostic
+                        .strip_prefix(label.as_bytes())
+                        .is_some_and(|msg| {
+                            msg.starts_with(b"error: fragment compile: ")
+                                || msg.starts_with(b"error: program link: ")
+                        })
+                }) =>
         {
             Err(format!(
                 "Invalid GLSL.{}\n{}{suffix}",
@@ -147,7 +163,7 @@ fn verdict(
 pub(crate) struct Reply {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) full_input: bool,
-    diagnostics: Vec<u8>,
+    pub(crate) diagnostics: Vec<u8>,
     last_discarded: Option<u8>,
     pub(crate) stdout: Vec<u8>,
 }
@@ -259,7 +275,32 @@ fn exchange(
             });
         }
         if !progress {
-            thread::sleep(Duration::from_millis(4));
+            // Large asset uploads and 4K exports must not pay a fixed sleep
+            // for every pipe window. Keep the cancellation check bounded.
+            let mut fds = [
+                libc::pollfd {
+                    fd: input.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if eof { -1 } else { output.as_raw_fd() },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: frame_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: the pipe owners stay alive throughout poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 4) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
         }
     }
 }
@@ -274,7 +315,7 @@ fn run(
     run_job(
         helper,
         &[mode],
-        source,
+        source.as_bytes(),
         Instant::now() + timeout,
         output_limit,
         None,
@@ -284,7 +325,7 @@ fn run(
 pub(crate) fn run_job(
     helper: &Path,
     args: &[&str],
-    source: &str,
+    source: &[u8],
     deadline: Instant,
     output_limit: usize,
     cancelled: Option<&AtomicBool>,
@@ -294,6 +335,7 @@ pub(crate) fn run_job(
     // environment settings alone are NOT a sandbox for an unpackaged renderer.
     let mut child = Command::new(helper)
         .args(args)
+        .args(crate::bundle::is_bundle(source).then_some("--bundle"))
         .env_clear()
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
@@ -308,13 +350,7 @@ pub(crate) fn run_job(
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
-    let result = exchange(
-        &mut child,
-        source.as_bytes(),
-        deadline,
-        output_limit,
-        cancelled,
-    );
+    let result = exchange(&mut child, source, deadline, output_limit, cancelled);
     if result.is_err() {
         // Own group, not the wallpaper process. The leader has not been reaped.
         unsafe {
@@ -327,19 +363,21 @@ pub(crate) fn run_job(
 }
 
 pub fn validate(helper: &Path, source: &str) -> String {
-    validate_inner(helper, source, None).unwrap_or_else(|message| message)
+    validate_inner(helper, source.as_bytes(), None).unwrap_or_else(|message| message)
 }
 
-pub fn validate_import(helper: &Path, source: &str, cancelled: &AtomicBool) -> Result<(), String> {
+pub fn validate_import(helper: &Path, source: &[u8], cancelled: &AtomicBool) -> Result<(), String> {
     validate_inner(helper, source, Some(cancelled)).map(|_| ())
 }
 
 fn validate_inner(
     helper: &Path,
-    source: &str,
+    source: &[u8],
     cancelled: Option<&AtomicBool>,
 ) -> Result<String, String> {
-    if source.len() > MAX_SOURCE {
+    if crate::bundle::is_bundle(source) {
+        crate::bundle::decode(source).map_err(|e| e.to_string())?;
+    } else if source.len() > MAX_SOURCE {
         return Err("Source exceeds the 1 MiB validation limit.".into());
     }
     run_job(
@@ -371,7 +409,10 @@ pub fn format(helper: &Path, source: &str) -> Result<String, String> {
 
 fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {
     if r.full_input && r.status.code() == Some(2) && r.stdout.is_empty() {
-        return Err("Preview could not compile this shader. Use Validate for details.".into());
+        return Err(format!(
+            "Preview could not compile this shader. Use Validate for details. {}",
+            String::from_utf8_lossy(&r.diagnostics).trim()
+        ));
     }
     if r.full_input
         && r.status.success()
@@ -394,14 +435,11 @@ pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String>
     let disk_source;
     let source = if let Some(source) = request.source.as_deref() {
         source
-    } else if let crate::live_preview::Document::Library(path) = &request.document {
-        disk_source = crate::wire::read_library_source(path)
-            .map_err(|e| format!("Cannot read the shader for preview: {e}."))?;
-        &disk_source
     } else {
-        return Err("No shader source for preview.".into());
+        disk_source = request.document.read()?;
+        &disk_source
     };
-    if source.len() > MAX_SOURCE {
+    if !crate::bundle::is_bundle(source) && source.len() > MAX_SOURCE {
         return Err("Preview source exceeds 1 MiB.".into());
     }
     preview_frame(

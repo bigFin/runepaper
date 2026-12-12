@@ -177,6 +177,7 @@ pub struct Report {
     pub screensaver: bool,
     pub screensaver_enabled: Option<ScreensaverState>,
     pub restored: Option<RestoredDraft>,
+    pub restored_bundle: Option<store::BundleRef>,
     pub restored_brightness: Option<u8>,
     pub confirmed_apply: Option<u64>,
     pub waiting_apply: Option<u64>,
@@ -243,8 +244,8 @@ fn save_attempt(dir: &Path, gate: &PlaybackGate, c: &Candidate, intent: Intent) 
     store::save_confirmed(dir, c.expected.as_ref(), &c.profile)
 }
 
-struct SaveSettlement {
-    result: std::thread::Result<SaveResult>,
+struct SaveSettlement<T> {
+    result: std::thread::Result<Result<T, StoreError>>,
     revoked: Option<String>,
 }
 pub struct Controller {
@@ -329,7 +330,7 @@ fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
             Ok(_) => (),
         }
         let mut staging = tempfile::NamedTempFile::with_prefix_in(".screensaver-", dir)?;
-        staging.write_all(shader.as_bytes())?;
+        staging.write_all(&shader)?;
         let has_source_key = crate::screensaver::stamp(staging.as_file(), source)?;
         staging.as_file().sync_all()?;
         staging.persist(&path)?;
@@ -453,7 +454,7 @@ impl Controller {
                     intent.check(saved.as_ref())?;
                 }
                 if let Some(record) = &saved {
-                    wire::glsl(&record.profile).map_err(io::Error::other)?;
+                    wire::shader(&record.profile).map_err(io::Error::other)?;
                 }
                 Ok(saved)
             })
@@ -477,7 +478,7 @@ impl Controller {
         Ok(saved)
     }
     fn set_draft(&mut self, profile: &ConfirmedProfile) -> Result<u8, String> {
-        let shader = wire::glsl(profile)?;
+        let shader = wire::shader(profile)?;
         self.restored = Some((
             profile.selected_output.clone(),
             profile.render,
@@ -766,9 +767,9 @@ impl Controller {
                     ShaderSource::Imported(_, digest) => Some(*digest),
                     _ => None,
                 };
-                let (shader_path, shader_source) = match shader {
+                let content = match shader {
                     ShaderSource::Library(path) | ShaderSource::Imported(path, _) => {
-                        let read = if expected.is_some() {
+                        let read = if expected.is_some() || crate::bundle::path(&path) {
                             wire::read_library_source
                         } else {
                             wire::read_source
@@ -779,14 +780,36 @@ impl Controller {
                                 path.display()
                             )
                         })?;
-                        if expected.is_some_and(|digest| blake3::hash(source.as_bytes()) != digest)
-                        {
+                        if expected.is_some_and(|digest| blake3::hash(&source) != digest) {
                             return Err("Imported shader changed before Apply. Review the local file and try again.".into());
                         }
-                        (
-                            path.to_str().ok_or("Shader path must be UTF-8")?.into(),
-                            source,
-                        )
+                        let origin = path.to_str().ok_or("Shader path must be UTF-8")?.to_owned();
+                        if crate::bundle::path(&path) {
+                            // The current wallpaper may still be recording. Keep
+                            // its stop controls live across every snapshot sync.
+                            let install =
+                                self.save_while_watching(&gate, id, emit, true, move |dir, _| {
+                                    store::snapshots::install_bundle(dir, &source)
+                                        .map_err(|e| io::Error::other(e).into())
+                                })?;
+                            if let Some(reason) = install.revoked {
+                                // No witness, profile mutation, or renderer trial
+                                // has started. Never resume this interrupted Apply.
+                                self.waiting = None;
+                                return Err(format!("{reason} Bundle Apply cancelled."));
+                            }
+                            let snapshot = install
+                                .result
+                                .map_err(|_| "Bundle snapshot writer stopped unexpectedly.")?
+                                .map_err(|e| format!("Cannot install bundle snapshot: {e}"))?;
+                            store::PaperToyContent::Bundle { origin, snapshot }
+                        } else {
+                            store::PaperToyContent::Glsl {
+                                shader_path: origin,
+                                shader_source: String::from_utf8(source)
+                                    .map_err(|e| e.to_string())?,
+                            }
+                        }
                     }
                     ShaderSource::Confirmed => {
                         let witness = self.read_witness(gate.directory())?;
@@ -801,11 +824,8 @@ impl Controller {
                             self.retry = true;
                             return Err("The saved wallpaper changed. Retry to reload it before applying settings.".into());
                         };
-                        let shader = wire::glsl(&saved.profile)?;
-                        (
-                            shader.shader_path.to_owned(),
-                            shader.shader_source.to_owned(),
-                        )
+                        let shader = wire::shader(&saved.profile)?;
+                        shader.content.clone()
                     }
                 };
                 let profile = ConfirmedProfile {
@@ -813,10 +833,7 @@ impl Controller {
                     render,
                     overrides,
                     engine: store::Engine::PaperToy {
-                        content: store::PaperToyContent::Glsl {
-                            shader_path,
-                            shader_source,
-                        },
+                        content,
                         brightness,
                         audio: store::AudioSettings {
                             mode: audio,
@@ -903,15 +920,15 @@ impl Controller {
         // by relaunching the saved snapshot, never the failed draft or origin.
         let epoch = self.quiet.epoch;
         let was_running = self.renderer.is_some();
-        let brightness = wire::glsl(&c.profile)?.brightness;
-        let changed_gain = self
+        let shader = wire::shader(&c.profile)?;
+        let changed_startup = self
             .renderer
             .as_ref()
-            .is_some_and(|r| r.brightness != brightness);
+            .is_some_and(|r| r.brightness != shader.brightness || r.version != shader.version());
         let mut may_restore = true;
         match self.submit_once(gate, id, submission, emit, &mut may_restore) {
             Err(why)
-                if changed_gain
+                if changed_startup
                     && may_restore
                     && self.quiet.epoch == epoch
                     && self.renderer.is_none()
@@ -937,25 +954,29 @@ impl Controller {
         }
         Ok(())
     }
-    fn save_while_watching(
+    fn save_while_watching<T: Send + 'static>(
         &mut self,
         gate: &Arc<PlaybackGate>,
-        c: &Candidate,
-        intent: Intent,
         id: u64,
         emit: &mut dyn FnMut(Report),
-    ) -> Result<SaveSettlement, String> {
-        // Advertise READY before the writer can enter a blocking store call.
+        installing_bundle: bool,
+        write: impl FnOnce(&Path, &PlaybackGate) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<SaveSettlement<T>, String> {
+        // Advertise the stop slot before the writer can enter a blocking call.
         // This is a progress update, not a confirmation of the saved profile.
         let stop_capture = self
             .renderer
             .as_ref()
-            .filter(|r| r.audio.uses_microphone())
+            .filter(|r| installing_bundle || r.audio.uses_microphone())
             .map(|_| SaveStop::default());
         if let Some(stop) = &stop_capture {
             let mut progress = self.report(
                 id,
-                "Microphone capture requested. Saving wallpaper…".into(),
+                if installing_bundle {
+                    "Saving bundle snapshot…".into()
+                } else {
+                    "Microphone capture requested. Saving wallpaper…".into()
+                },
                 false,
             );
             progress.save_progress = true;
@@ -963,14 +984,13 @@ impl Controller {
             emit(progress);
         }
         let dir = self.dir.clone();
-        let candidate = c.clone();
         let gate = Arc::clone(gate);
         let writer = std::thread::Builder::new()
             .name("runepaper-profile-save".into())
             .spawn(move || {
                 // If the controller quits, this reference still fences peers
                 // until the store call settles and releases its directory lock.
-                let result = save_attempt(&dir, &gate, &candidate, intent);
+                let result = write(&dir, &gate);
                 drop(gate);
                 result
             });
@@ -988,13 +1008,20 @@ impl Controller {
             if let Some(quiet) = stop_capture.as_ref().and_then(|stop| stop.take(closing)) {
                 // Stop and reap before touching the filesystem, even if
                 // publishing Quiet itself will fail or block.
-                self.renderer.take();
+                let microphone = self
+                    .renderer
+                    .take()
+                    .is_some_and(|r| r.audio.uses_microphone());
                 self.paused = true;
                 self.defer_restore = true;
-                let text = "Paused. Microphone capture stopped. Waiting for the save to finish."
-                    .to_string();
-                revoked = Some(text.clone());
-                let mut progress = self.report(id, text, false);
+                let text = if microphone {
+                    "Paused. Microphone capture stopped."
+                } else {
+                    "Paused."
+                };
+                revoked = Some(text.to_string());
+                let mut progress =
+                    self.report(id, format!("{text} Waiting for the save to finish."), false);
                 progress.save_progress = true;
                 emit(progress);
                 if quiet {
@@ -1046,7 +1073,7 @@ impl Controller {
         Ok(SaveSettlement { result, revoked })
     }
 
-    fn reconcile_stopped_save(&mut self, c: &Candidate, settlement: SaveSettlement) -> String {
+    fn reconcile_stopped_save(&mut self, c: &Candidate, settlement: SaveSettlement<i64>) -> String {
         self.renderer.take();
         self.waiting = None;
         let next_revision = c.expected.as_ref().map_or(0, |s| s.revision).checked_add(1);
@@ -1101,7 +1128,7 @@ impl Controller {
         // Gate every renderer start, including automatic gain recovery, before
         // replacing a running child. Only the bare candidate can be parked.
         let c = match submission {
-            Submission::Request(c) if wire::glsl(&c.profile)?.audio.uses_microphone() => {
+            Submission::Request(c) if wire::shader(&c.profile)?.audio.uses_microphone() => {
                 self.microphone_prompt = Some((id, c));
                 return Err(
                     "Open Settings to confirm microphone capture for this wallpaper.".into(),
@@ -1123,13 +1150,17 @@ impl Controller {
         } else {
             Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
         };
-        let shader = wire::glsl(&c.profile)?;
+        let shader = wire::shader(&c.profile)?;
         let title = name(Path::new(shader.shader_path));
+        let bytes = shader
+            .payload(&self.dir)
+            .inspect_err(|_| self.retry = true)?;
         // Display and audio preferences are startup-only. Stop and reap our
         // previous child before launching its replacement, not two surfaces.
         let restart = c.restore
             || self.renderer.as_ref().is_some_and(|r| {
-                r.output != c.profile.selected_output
+                r.version != shader.version()
+                    || r.output != c.profile.selected_output
                     || r.brightness != shader.brightness
                     || r.render != c.profile.render
                     || (c.profile.selected_output == DisplayTarget::All
@@ -1143,8 +1174,9 @@ impl Controller {
         }
         let trial = self.renderer.is_some();
         if trial {
-            match self.control(1, id, shader.shader_source.as_bytes())? {
+            match self.control(1, id, &bytes)? {
                 wire::SWAPPED => (),
+                wire::RESOURCE_LIMIT => return Err(wire::LIMIT_HINT.into()),
                 op @ (0x90 | 0x91 | 0x94) => {
                     let kind = match op {
                         0x90 => "compile",
@@ -1164,6 +1196,7 @@ impl Controller {
                 &self.bin,
                 &self.runtime,
                 &c.profile,
+                &bytes,
                 self.stop.clone(),
                 &mut self.quiet.guard(&self.dir),
             );
@@ -1174,6 +1207,9 @@ impl Controller {
                 self.waiting = (op == wire::WAITING).then_some(c);
                 self.retry = true;
                 return Ok(msg);
+            }
+            if op == wire::RESOURCE_LIMIT {
+                return Err(self.lost(wire::LIMIT_HINT));
             }
             if op != wire::READY {
                 return Err(self.lost("unexpected startup reply"));
@@ -1200,7 +1236,10 @@ impl Controller {
             return Err(self.lost("quitting"));
         }
         let intent = intent.expect("save has a recovery witness");
-        let settlement = self.save_while_watching(gate, &c, intent, id, emit)?;
+        let candidate = c.clone();
+        let settlement = self.save_while_watching(gate, id, emit, false, move |dir, gate| {
+            save_attempt(dir, gate, &candidate, intent)
+        })?;
         if settlement.revoked.is_some()
             || matches!(
                 &settlement.result,
@@ -1271,7 +1310,7 @@ impl Controller {
     }
     fn report(&mut self, id: u64, text: String, quiet_event: bool) -> Report {
         let microphone_prompt = self.microphone_prompt.as_ref().and_then(|(token, c)| {
-            let g = wire::glsl(&c.profile).ok()?;
+            let g = wire::shader(&c.profile).ok()?;
             Some((
                 *token,
                 g.audio,
@@ -1285,6 +1324,15 @@ impl Controller {
             running_audio: self.renderer.as_ref().map(|r| r.audio),
             id,
             text,
+            restored_bundle: self.restored.as_ref().and_then(|_| {
+                match &self.saved.as_ref()?.profile.engine {
+                    store::Engine::PaperToy {
+                        content: store::PaperToyContent::Bundle { snapshot, .. },
+                        ..
+                    } => Some(snapshot.clone()),
+                    _ => None,
+                }
+            }),
             restored: self.restored.take(),
             restored_brightness: self.restored_brightness.take(),
             confirmed_apply: self.confirmed_apply.take(),

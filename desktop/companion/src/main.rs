@@ -2,6 +2,7 @@ mod appearance;
 mod archive_reset;
 mod audio_editor;
 mod audio_preferences;
+mod bundle;
 mod catalog;
 mod controller;
 mod displays;

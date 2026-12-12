@@ -77,6 +77,15 @@ fn late_stop_after_writer_settles_uses_the_normal_inbox() {
 
 #[test]
 fn settings_and_tray_can_stop_microphone_while_profile_writer_is_blocked() {
+    check_stalled_save(false);
+}
+
+#[test]
+fn settings_and_tray_stop_active_recorder_before_bundle_fsync_returns() {
+    check_stalled_save(true);
+}
+
+fn check_stalled_save(installing_bundle: bool) {
     use crate::settings::{Page, Settings, view};
     use rune::{Env, Key, KeyEvent, Runtime, TrayItem};
     for (tray, quiet) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -104,15 +113,31 @@ fn settings_and_tray_can_stop_microphone_while_profile_writer_is_blocked() {
         s.report(receive());
         let (token, _, identity) = s.microphone_prompt.as_ref().unwrap();
         assert!(identity.contains(root.join("music.glsl").to_str().unwrap()));
+        let token = *token;
+        let mut original = None;
+        let mut writer_dir = dir.clone();
+        if installing_bundle {
+            s.send(Action::ConfirmMicrophone(token));
+            s.report(receive()); // profile writer progress
+            s.report(receive()); // confirmed PT1 microphone wallpaper
+            assert_eq!(s.live_microphone(), Some(AudioMode::Microphone));
+            original = store::load(&dir).unwrap();
+            assert!(original.is_some());
+            writer_dir.push("bundles");
+        }
         let (entered, held) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
-        let _hook = store::test_hooks::before_next_replace(&dir, move || {
+        let _hook = store::test_hooks::before_next_replace(&writer_dir, move || {
             entered.send(()).map_err(io::Error::other)?;
             blocked
                 .recv_timeout(Duration::from_secs(15))
                 .map_err(io::Error::other)
         });
-        s.send(Action::ConfirmMicrophone(*token));
+        if installing_bundle {
+            s.send(bundle_apply(root, AudioMode::Off));
+        } else {
+            s.send(Action::ConfirmMicrophone(token));
+        }
         held.recv_timeout(timeout).unwrap();
         s.report(receive());
         assert_eq!(s.live_microphone(), Some(AudioMode::Microphone));
@@ -175,14 +200,122 @@ fn settings_and_tray_can_stop_microphone_while_profile_writer_is_blocked() {
             assert_eq!(rt.state.quiet, Quiet::On);
             assert!(crate::quiet::enabled(&dir).unwrap());
         }
-        assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+        if installing_bundle {
+            assert_eq!(store::load(&dir).unwrap(), original);
+            assert!(
+                recovery::read(&File::open(&dir).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+        }
         release.send(()).unwrap();
         let settled = receive();
         assert!(settled.running_audio.is_none() && settled.confirmed_apply.is_none());
         rt.state.report(settled);
         assert!(rt.state.save_stop.is_none());
+        if installing_bundle {
+            assert_eq!(store::load(&dir).unwrap(), original);
+            assert!(processes.iter().all(|p| !p.exists()));
+            assert!(
+                recovery::read(&File::open(&dir).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        }
         drop(rt);
         worker.join().unwrap();
+    }
+}
+
+fn bundle_apply(root: &Path, mode: AudioMode) -> Action {
+    let file = root.join("Audio.ptbundle");
+    let (mut m, _) = crate::bundle::decode(&crate::bundle::fixture()).unwrap();
+    m.image.channels.push(crate::bundle::Channel {
+        slot: 0,
+        source: "audio".into(),
+        filter: "linear".into(),
+        wrap: None,
+        vflip: false,
+    });
+    let bytes = m.encode(&[]).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    Action::Apply(
+        ShaderSource::Imported(file, blake3::hash(&bytes)),
+        DisplayTarget::All,
+        Default::default(),
+        mode,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        Default::default(),
+        100,
+    )
+}
+
+#[test]
+fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallback() {
+    for mode in [AudioMode::Microphone, AudioMode::SystemAndMicrophone] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = quiet_fixture(root);
+        assert!(
+            c.work(Job(1, bundle_apply(root, mode), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        assert!(c.renderer.is_none());
+        fs::remove_file(root.join("Audio.ptbundle")).unwrap();
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        assert_eq!(c.renderer.as_ref().unwrap().version, 2);
+        assert_eq!(c.renderer.as_ref().unwrap().audio, mode);
+        drop(c);
+        let mut c = quiet_fixture(root);
+        for (id, action) in [(3, Action::Restore), (5, Action::Retry)] {
+            assert!(
+                c.work(Job(id, action, 0))
+                    .unwrap_err()
+                    .contains("confirm microphone")
+            );
+            assert!(c.renderer.is_none());
+            c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
+                .unwrap();
+            assert_eq!(c.renderer.as_ref().unwrap().audio, mode);
+            if id == 3 {
+                c.lost("output disconnected");
+            }
+        }
+        fs::write(
+            &c.bin,
+            include_str!("mock_renderer.py").replace(
+                "previous = root",
+                "if '--no-audio' in sys.argv: sys.exit(1)\nprevious = root",
+            ),
+        )
+        .unwrap();
+        for (id, action, version) in [
+            (7, audio_apply(root, AudioMode::Off, 100), 2),
+            (11, bundle_apply(root, AudioMode::Off), 1),
+        ] {
+            if version == 1 {
+                assert!(
+                    c.work(Job(9, audio_apply(root, mode, 100), 0))
+                        .unwrap_err()
+                        .contains("confirm microphone")
+                );
+                c.work(Job(10, Action::ConfirmMicrophone(9), 0)).unwrap();
+            }
+            assert_eq!(c.renderer.as_ref().unwrap().version, version);
+            fs::remove_file(root.join("pid")).unwrap();
+            let err = c.work(Job(id, action, 0)).unwrap_err();
+            assert!(err.contains("confirm microphone"), "{err}");
+            assert!(c.renderer.is_none() && !root.join("pid").exists());
+            assert_eq!(c.microphone_prompt.as_ref().unwrap().0, id);
+            c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
+                .unwrap();
+            assert_eq!(c.renderer.as_ref().unwrap().version, version);
+            assert_eq!(c.renderer.as_ref().unwrap().audio, mode);
+        }
     }
 }
 
@@ -332,6 +465,132 @@ fn parked_microphone_and_failed_gain_fallback_each_require_a_new_confirmation() 
     assert!(error.contains("confirm microphone"), "{error}");
     assert!(c.renderer.is_none() && !root.join("pid").exists());
     assert!(c.work(Job(6, Action::ConfirmMicrophone(3), 0)).is_err());
+}
+
+#[test]
+fn bundle_apply_switch_trial_offline_retry_and_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = root.join("Storm - abc123.ptbundle");
+    let bytes = crate::bundle::fixture();
+    fs::write(&file, &bytes).unwrap();
+    let digest = blake3::hash(&bytes);
+    let apply = |source| {
+        Action::Apply(
+            source,
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            Default::default(),
+            100,
+        )
+    };
+    let library = || apply(ShaderSource::Library(file.clone()));
+    let plain = || audio_apply(root, AudioMode::Off, 100);
+    let pid = || fs::read_to_string(root.join("pid")).unwrap();
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, plain(), 0)).unwrap();
+    let first = pid();
+    assert!(
+        c.work(Job(
+            2,
+            apply(ShaderSource::Imported(file.clone(), blake3::hash(b"other"))),
+            0
+        ))
+        .unwrap_err()
+        .contains("changed before Apply")
+    );
+    assert!(!c.dir.join("bundles").exists());
+    c.work(Job(
+        3,
+        apply(ShaderSource::Imported(file.clone(), digest)),
+        0,
+    ))
+    .unwrap();
+    let second = pid();
+    assert_ne!(first, second);
+    let argv = fs::read_to_string(root.join("argv")).unwrap();
+    assert!(argv.ends_with("--bundle") && argv.contains("--no-audio"));
+    let snapshot = c.dir.join(format!("bundles/{digest}.ptbundle"));
+    assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+    let profile = fs::read_to_string(c.dir.join("launcher.toml")).unwrap();
+    assert!(
+        profile.contains("version = 2")
+            && profile.contains(&digest.to_string())
+            && profile.contains("kind = \"bundle\""),
+        "{profile}"
+    );
+    fs::write(root.join("limit"), "").unwrap();
+    assert!(
+        c.work(Job(4, library(), 0))
+            .unwrap_err()
+            .contains("render scale")
+    );
+    assert_eq!(pid(), second);
+    fs::remove_file(root.join("limit")).unwrap();
+    c.work(Job(5, library(), 0)).unwrap();
+    assert_eq!(pid(), second);
+    assert!(root.join("finalized").exists());
+    assert_eq!(fs::read(root.join("apply-source")).unwrap(), bytes);
+    c.work(Job(6, plain(), 0)).unwrap();
+    assert_ne!(pid(), second);
+    assert!(
+        !fs::read_to_string(root.join("argv"))
+            .unwrap()
+            .contains("--bundle")
+    );
+    c.work(Job(7, library(), 0)).unwrap();
+    c.work(Job(8, Action::UseAsScreensaver(file.clone()), 0))
+        .unwrap();
+    assert_eq!(fs::read(c.dir.join(SCREENSAVER_FILENAME)).unwrap(), bytes);
+    drop(c);
+    fs::remove_file(&file).unwrap();
+    let mut c = quiet_fixture(root);
+    fs::write(root.join("absent"), "").unwrap();
+    assert!(
+        c.work(Job(9, Action::Restore, 0))
+            .unwrap()
+            .contains("Waiting")
+    );
+    assert_eq!(fs::read(root.join("source")).unwrap(), bytes);
+    fs::remove_file(root.join("absent")).unwrap();
+    fs::remove_file(root.join("source")).unwrap();
+    c.work(Job(10, Action::Retry, 0)).unwrap();
+    assert_eq!(fs::read(root.join("source")).unwrap(), bytes);
+    c.work(Job(11, apply(ShaderSource::Confirmed), 0)).unwrap();
+    c.work(Job(12, Action::Pause, 0)).unwrap();
+    let mut bad = bytes.clone();
+    bad[0] ^= 1;
+    fs::write(&snapshot, bad).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    assert!(
+        c.work(Job(13, Action::Restore, 0))
+            .unwrap_err()
+            .contains("BLAKE3")
+    );
+    fs::remove_file(&snapshot).unwrap();
+    assert!(
+        c.work(Job(14, Action::Retry, 0))
+            .unwrap_err()
+            .contains("bundle snapshot")
+    );
+    assert!(c.renderer.is_none() && c.retry);
+    c.work(Job(15, library(), 0)).unwrap();
+    assert!(c.renderer.is_some());
+    // An external profile change after startup must roll the PT2 trial
+    // back, not overwrite the other writer or restart the renderer.
+    let before = pid();
+    let prior = c.saved.clone().unwrap();
+    let mut winner = prior.profile.clone();
+    winner.render.fps_cap = Some(30);
+    store::save_confirmed(&c.dir, Some(&prior), &winner).unwrap();
+    let error = c.work(Job(16, library(), 0)).unwrap_err();
+    assert!(error.contains("Previous wallpaper restored"), "{error}");
+    assert!(root.join("rolled-back").exists());
+    assert_eq!(pid(), before);
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, winner);
 }
 
 #[test]

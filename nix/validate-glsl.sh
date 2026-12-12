@@ -5,14 +5,22 @@ set -eu
 [ "$#" -ge 1 ] || exit 3
 mode=$1
 command=(@renderer@ "$mode")
+shift
 case "$mode" in
-  --validate-glsl|--preview-glsl|--preview-live-glsl|--preview-live-auto-glsl|--format-glsl)
-    [ "$#" = 1 ] || exit 3 ;;
-  --export-still-glsl)
-    [ "$#" = 3 ] || exit 3
-    command+=("$2" "$3") ;;
+  --format-glsl) [ "$#" = 0 ] || exit 3 ;;
+  --validate-glsl|--preview-glsl|--preview-still|--preview-live|--preview-live-glsl|--preview-live-auto-glsl) ;;
+  --export-still-glsl|--export-still)
+    [ "$#" -ge 2 ] || exit 3
+    [[ $1 =~ ^[0-9]+$ && $2 =~ ^[0-9]+$ ]] || exit 3
+    command+=("$1" "$2")
+    shift 2 ;;
   *) exit 3 ;;
 esac
+bundle=()
+if [ "$#" != 0 ]; then
+  [ "$#" = 1 ] && [ "$1" = --bundle ] || exit 3
+  bundle=(--bundle)
+fi
 device=
 if [ "$mode" = --preview-live-auto-glsl ]; then
   mode=--preview-live-glsl
@@ -49,6 +57,7 @@ case "$mode" in
   --preview-live-glsl|--preview-live-gpu-glsl) command=(@renderer@ "$mode") ;;
   --format-glsl) command=(@formatter@ --format /proc/self/fd/0) ;;
 esac
+command+=("${bundle[@]}")
 exec @bwrap@ --die-with-parent --new-session --unshare-all --clearenv \
   --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --dir /run \
   --chdir / --setenv HOME /tmp --setenv TMPDIR /tmp \

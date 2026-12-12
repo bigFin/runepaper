@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A v1 protocol peer for the controller tests, not a graphics or audio fixture."""
+"""A v1/v2 protocol peer for the controller tests, not a graphics or audio fixture."""
 import os
 from pathlib import Path
 import signal
@@ -8,15 +8,16 @@ import sys
 import time
 
 root = Path(__file__).parent
+protocol = 2 if sys.argv[-2] == '--bundle' else 1
 pid = os.getpid()
 wire = struct.Struct('>2sBBQI')
 
 def send(op, request):
-    sys.stdout.buffer.write(wire.pack(b'PT', 1, op, request, 0))
+    sys.stdout.buffer.write(wire.pack(b'PT', protocol, op, request, 0))
     sys.stdout.buffer.flush()
 
 def lose_output(_signum, _frame):
-    send(0x96, 0)
+    send(0x95 if protocol == 2 else 0x96, 0)
     sys.exit(3)
 
 signal.signal(signal.SIGUSR1, lose_output)
@@ -34,7 +35,7 @@ if previous.exists():
 previous.write_text(str(pid))
 shader = Path(sys.argv[-1])
 assert os.getenv('PAPERTOY_MANAGED') == '1'
-assert shader.parent == root and shader.suffix == '.glsl'
+assert shader.parent == root and shader.suffix == ('.ptbundle' if protocol == 2 else '.glsl')
 (root / 'argv').write_text('\n'.join(sys.argv[1:-1]))
 (root / 'source').write_bytes(shader.read_bytes())
 if (root / 'absent').exists():
@@ -50,14 +51,16 @@ if '--audio-capture' in sys.argv and (root / 'mock-recorder').exists():
 send(0x80, 0)
 while header := sys.stdin.buffer.read(wire.size):
     magic, version, op, request, size = wire.unpack(header)
-    assert (magic, version) == (b'PT', 1)
+    assert (magic, version) == (b'PT', protocol)
     body = sys.stdin.buffer.read(size)
     if op == 1:
         (root / 'apply-source').write_bytes(body)
         if body == b'lose':
-            send(0x96, 0)
+            send(0x95 if protocol == 2 else 0x96, 0)
             sys.exit(3)
-        if body == b'reject':
+        if protocol == 2 and (root / 'limit').exists():
+            send(0x96, request)
+        elif body == b'reject':
             send(0x90, request)
         else:
             gate('swapped')

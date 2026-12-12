@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::bundle;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -46,10 +48,33 @@ struct Info {
     username: String,
     license: Option<String>,
 }
+#[derive(Deserialize, Default)]
+struct Sampler {
+    filter: Option<String>,
+    wrap: Option<String>,
+    #[serde(default)]
+    vflip: serde_json::Value,
+}
+#[derive(Deserialize)]
+struct Output {
+    id: serde_json::Value,
+    #[serde(default = "default_output_channel")]
+    channel: serde_json::Value,
+}
+fn default_output_channel() -> serde_json::Value {
+    0.into()
+}
 #[derive(Deserialize)]
 struct Input {
     #[serde(default, rename = "ctype", alias = "type")]
     kind: String,
+    #[serde(default)]
+    id: serde_json::Value,
+    #[serde(default, alias = "filepath")]
+    src: String,
+    channel: Option<u8>,
+    #[serde(default)]
+    sampler: Sampler,
 }
 #[derive(Deserialize)]
 struct Pass {
@@ -58,6 +83,8 @@ struct Pass {
     #[serde(default)]
     name: String,
     inputs: Vec<Input>,
+    #[serde(default)]
+    outputs: Vec<Output>,
     code: String,
 }
 #[derive(Deserialize)]
@@ -67,13 +94,188 @@ struct Shader {
     license: Option<String>,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Artifact {
+    Glsl(Arc<str>),
+    Bundle { bytes: Arc<[u8]>, summary: String },
+}
+impl Artifact {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Glsl(s) => s.as_bytes(),
+            Self::Bundle { bytes, .. } => bytes,
+        }
+    }
+    pub fn shared(&self) -> Arc<[u8]> {
+        match self {
+            Self::Glsl(s) => Arc::from(s.as_bytes()),
+            Self::Bundle { bytes, .. } => bytes.clone(),
+        }
+    }
+}
 pub struct Card {
     pub id: String,
     pub title: String,
     pub author: String,
     pub license: String,
     pub badge: String,
-    pub source: Option<Arc<str>>,
+    pub artifact: Option<Artifact>,
+}
+
+fn media_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => value.as_u64().map(|n| n.to_string()),
+    }
+}
+
+// Exact Shadertoy 2D media paths only. Do not fetch URLs or infer noise
+// from a substring of an arbitrary external filename.
+fn noise(input: &Input) -> Option<&'static str> {
+    let key = if input.src.is_empty() {
+        input.id.as_str()?
+    } else {
+        input
+            .src
+            .strip_prefix("https://www.shadertoy.com")
+            .filter(|p| p.starts_with("/media/a/"))
+            .unwrap_or(&input.src)
+    };
+    Some(match key {
+        "/media/a/f735bee5b64ef98879dc618b016ecf7939a5756040c2cde21ccb15e69a6e1cfb.png"
+        | "Xsf3zn"
+        | "noise"
+        | "noise-rgba-256" => "noise-rgba-256",
+        "/media/a/0c7bf5fe9462d5bffbd11126e82908e39be3ce56220d900f633d58fb432e56f5.png"
+        | "noise-gray-256" => "noise-gray-256",
+        "/media/a/3083c722c0c738cad0f468383167a0d246f91af2bfa373e9c5c094fb8c8413e0.png"
+        | "noise-rgba-64" => "noise-rgba-64",
+        _ => return None,
+    })
+}
+fn graph(passes: &[Pass], header: &str) -> Result<(Arc<[u8]>, String), String> {
+    let mut outputs = BTreeMap::new();
+    let mut buffers = BTreeMap::new();
+    let mut image = None;
+    let mut common = None;
+    for p in passes {
+        match p.kind.as_str() {
+            "image" if image.is_none() => image = Some(p),
+            "common" if common.is_none() && p.inputs.is_empty() => common = Some(p.code.clone()),
+            "common" => return Err("duplicate Common or Common inputs".into()),
+            "buffer" => {
+                let [output] = p.outputs.as_slice() else {
+                    return Err("buffer needs one output ID".into());
+                };
+                let key = media_id(&output.id).ok_or("invalid buffer output ID")?;
+                let named = p
+                    .name
+                    .strip_prefix("Buffer ")
+                    .filter(|id| matches!(*id, "A" | "B" | "C" | "D"));
+                let canonical = match key.as_str() {
+                    "257" | "4dXGR8" => Some("A"),
+                    "258" | "XsXGR8" => Some("B"),
+                    "259" | "4sXGR8" => Some("C"),
+                    "260" | "XdfGR8" => Some("D"),
+                    _ => None,
+                };
+                let id = match (named, canonical) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err("ambiguous buffer name and output ID".into());
+                    }
+                    (Some(id), _) | (_, Some(id)) => id,
+                    _ => return Err("cannot identify Buffer A–D".into()),
+                };
+                if outputs.insert(key, id).is_some() || buffers.insert(id, p).is_some() {
+                    return Err("duplicate buffer or output ID".into());
+                }
+            }
+            "cubemap" => return Err("cubemap pass".into()),
+            "sound" => return Err("Sound pass".into()),
+            _ => return Err("pass layout".into()),
+        }
+    }
+    let image = image.ok_or("missing Image")?;
+    if passes
+        .iter()
+        .any(|p| p.kind != "common" && p.code.trim().is_empty())
+    {
+        return Err("empty pass".into());
+    }
+    let mut substitute = false;
+    let mut channels = |p: &Pass| -> Result<Vec<bundle::Channel>, String> {
+        p.inputs
+            .iter()
+            .map(|i| {
+                let source =
+                    match i.kind.as_str() {
+                        "buffer" => {
+                            let key = media_id(&i.id).ok_or("missing buffer input ID")?;
+                            format!(
+                                "buffer:{}",
+                                outputs.get(&key).ok_or("unknown buffer input ID")?
+                            )
+                        }
+                        "music" | "musicstream" | "mic" => "audio".into(),
+                        "texture" => {
+                            substitute = true;
+                            noise(i).ok_or("external image texture")?.into()
+                        }
+                        kind @ ("cubemap" | "keyboard" | "webcam" | "video" | "volume"
+                        | "volume3d") => return Err(format!("{kind} input")),
+                        _ => return Err("unknown input".into()),
+                    };
+                let vflip = match &i.sampler.vflip {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::String(s) if s == "true" || s == "false" => s == "true",
+                    _ => return Err("invalid vflip".into()),
+                };
+                if i.kind == "buffer" && vflip {
+                    return Err("flipped buffer input".into());
+                }
+                Ok(bundle::Channel {
+                    slot: i.channel.ok_or("missing channel slot")?,
+                    source,
+                    filter: i.sampler.filter.clone().unwrap_or_else(|| "linear".into()),
+                    wrap: i.sampler.wrap.clone(),
+                    vflip,
+                })
+            })
+            .collect()
+    };
+    let mut passes_out = Vec::new();
+    for (id, p) in buffers {
+        passes_out.push(bundle::Buffer {
+            id: id.into(),
+            source: p.code.clone(),
+            channels: channels(p)?,
+        });
+    }
+    let manifest = bundle::Manifest {
+        version: 1,
+        common,
+        image: bundle::Pass {
+            source: format!("{header}{}", image.code),
+            channels: channels(image)?,
+        },
+        buffers: passes_out,
+        assets: vec![],
+    };
+    let info = manifest.check(0).map_err(|e| e.to_string())?;
+    let bytes = manifest.encode(&[]).map_err(|e| e.to_string())?;
+    let mut summary = format!("Bundle · {} buffers · {} assets", info.buffers, info.assets);
+    if substitute {
+        summary.push_str(" · Uses PaperToy noise substitute")
+    }
+    if info.audio {
+        summary.push_str(" · Audio texture (silent until audio enabled)")
+    }
+    if let Some(limit) = passes.iter().find_map(|p| limited(&p.code)) {
+        summary.push_str(" · ");
+        summary.push_str(limit)
+    }
+    Ok((bytes.into(), summary))
 }
 
 fn clean(s: &str) -> String {
@@ -153,10 +355,36 @@ pub fn parse(value: serde_json::Value, expected: &str) -> Result<Card, &'static 
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_LICENSE.into()),
         badge: "Unsupported pass layout".into(),
-        source: None,
+        artifact: None,
     };
     if card.title.is_empty() || card.author.is_empty() {
         return Err("Missing shader attribution.");
+    }
+    // Older details omit channel for the sole output. Never silently
+    // discard an additional output, even for a standalone Image.
+    if renderpass
+        .iter()
+        .any(|p| p.outputs.len() > 1 || p.outputs.iter().any(|o| o.channel.as_u64() != Some(0)))
+    {
+        card.badge = "Unsupported: only a single output on channel 0 is supported".into();
+        return Ok(card);
+    }
+    let mut source = format!(
+        "// Title: {}\n// Author: {}\n// Source: {VIEW}{}\n// License: {}\n",
+        card.title, card.author, card.id, card.license
+    );
+    if renderpass
+        .iter()
+        .any(|p| !p.inputs.is_empty() || !matches!(p.kind.as_str(), "common" | "image"))
+    {
+        match graph(&renderpass, &source) {
+            Ok((bytes, summary)) => {
+                card.badge = summary.clone();
+                card.artifact = Some(Artifact::Bundle { bytes, summary });
+            }
+            Err(reason) => card.badge = format!("Unsupported: {reason}"),
+        }
+        return Ok(card);
     }
     let mut common = None;
     let mut image = None;
@@ -164,44 +392,14 @@ pub fn parse(value: serde_json::Value, expected: &str) -> Result<Card, &'static 
         match p.kind.as_str() {
             "image" if image.is_none() => image = Some(&p.code),
             "common" if common.is_none() => common = Some(&p.code),
-            other => {
-                card.badge = match other {
-                    "buffer"
-                        if matches!(
-                            p.name.as_str(),
-                            "Buffer A" | "Buffer B" | "Buffer C" | "Buffer D"
-                        ) =>
-                    {
-                        format!("Requires {}", p.name)
-                    }
-                    "buffer" => "Requires Buffer pass".into(),
-                    "cubemap" => "Requires cubemap pass".into(),
-                    "sound" => "Requires Sound pass".into(),
-                    _ => "Unsupported pass layout".into(),
-                };
-                return Ok(card);
-            }
+            _ => return Ok(card),
         }
-    }
-    if let Some(input) = renderpass.iter().flat_map(|p| &p.inputs).next() {
-        card.badge = match input.kind.as_str() {
-            "music" | "musicstream" | "mic" => "Requires Shadertoy audio texture".into(),
-            kind @ ("texture" | "cubemap" | "volume" | "keyboard" | "webcam" | "video") => {
-                format!("Requires {kind}")
-            }
-            _ => "Requires unknown input".into(),
-        };
-        return Ok(card);
     }
     let Some(image) = image else { return Ok(card) };
     if image.trim().is_empty() || renderpass.iter().any(|p| p.code.contains('\0')) {
         card.badge = "Empty or invalid GLSL".into();
         return Ok(card);
     }
-    let mut source = format!(
-        "// Title: {}\n// Author: {}\n// Source: {VIEW}{}\n// License: {}\n",
-        card.title, card.author, card.id, card.license
-    );
     if let Some(common) = common.filter(|code| !code.trim().is_empty()) {
         source.push_str("// Adaptation: Common and Image combined for PaperToy.\n");
         source.push_str(common);
@@ -213,15 +411,15 @@ pub fn parse(value: serde_json::Value, expected: &str) -> Result<Card, &'static 
         return Ok(card);
     }
     card.badge = limited(&source).unwrap_or("Likely compatible").into();
-    card.source = Some(Arc::from(source));
+    card.artifact = Some(Artifact::Glsl(Arc::from(source)));
     Ok(card)
 }
 
 impl Card {
     pub fn save(&self, root: &Path) -> io::Result<PathBuf> {
-        let source = self
-            .source
-            .as_deref()
+        let artifact = self
+            .artifact
+            .as_ref()
             .ok_or_else(|| io::Error::other("Unsupported shader"))?;
         let title: String = self
             .title
@@ -244,16 +442,31 @@ impl Card {
                 format!("-{i}")
             };
             let stem = format!("{title} - {}{suffix}", self.id);
-            match crate::editor::create(root, &stem, source) {
+            let (ext, result) = match artifact {
+                Artifact::Glsl(source) => ("glsl", crate::editor::create(root, &stem, source)),
+                Artifact::Bundle { bytes, .. } => {
+                    ("ptbundle", crate::editor::create_bundle(root, &stem, bytes))
+                }
+            };
+            match result {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
-                Ok(()) => return Ok(root.join(format!("{stem}.glsl"))),
+                Ok(()) => return Ok(root.join(format!("{stem}.{ext}"))),
             }
         }
         Err(io::Error::other("Too many copies in this folder"))
     }
 }
 
+#[cfg(test)]
+impl Card {
+    fn text(&self) -> Option<&str> {
+        match self.artifact.as_ref()? {
+            Artifact::Glsl(s) => Some(s),
+            _ => None,
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,17 +480,21 @@ mod tests {
     #[test]
     fn blank_common_is_identical_to_image_alone_in_either_order() {
         let image = pass("image", "// notice\r\nvoid mainImage() {}");
-        let alone = card(json!([image])).source.unwrap();
+        let alone = card(json!([image]));
         for blank in ["", " \r\n\t "] {
             let common = pass("common", blank);
             for passes in [json!([common, image]), json!([image, common])] {
-                assert_eq!(card(passes).source.as_deref(), Some(alone.as_ref()));
+                assert_eq!(card(passes).text(), alone.text());
             }
         }
-        assert!(card(json!([image, pass("common", "\0")])).source.is_none());
+        assert!(
+            card(json!([image, pass("common", "\0")]))
+                .artifact
+                .is_none()
+        );
         assert!(
             card(json!([pass("common", "valid"), pass("image", " \n")]))
-                .source
+                .artifact
                 .is_none()
         );
     }
@@ -297,13 +514,13 @@ mod tests {
         let header = format!(
             "// Title: ../Storm // ☂\n// Author: User #define bad\n// Source: {VIEW}aZ0b12\n// License: {DEFAULT_LICENSE}\n"
         );
-        assert_eq!(a.source.as_deref().unwrap(), format!("{header}{image}"));
+        assert_eq!(a.text().unwrap(), format!("{header}{image}"));
         let b = card(json!([
             pass("image", image),
             pass("common", "// license\nfloat x;")
         ]));
         assert_eq!(
-            b.source.as_deref().unwrap(),
+            b.text().unwrap(),
             format!(
                 "{header}// Adaptation: Common and Image combined for PaperToy.\n// license\nfloat x;\n{image}"
             )
@@ -327,16 +544,20 @@ mod tests {
     fn pass_types_not_names_and_all_channels_fail_closed() {
         let image = pass("image", "a");
         for (kind, name, reason) in [
-            ("buffer", "Buffer A", "Requires Buffer A"),
-            ("cubemap", "Cube A", "Requires cubemap pass"),
-            ("sound", "Image", "Requires Sound pass"),
-            ("unknown", "Image", "Unsupported pass layout"),
+            (
+                "buffer",
+                "Buffer A",
+                "Unsupported: buffer needs one output ID",
+            ),
+            ("cubemap", "Cube A", "Unsupported: cubemap pass"),
+            ("sound", "Image", "Unsupported: Sound pass"),
+            ("unknown", "Image", "Unsupported: pass layout"),
         ] {
             let mut extra = pass(kind, "x");
             extra["name"] = json!(name);
             let c = card(json!([image, extra]));
             assert_eq!(c.badge, reason);
-            assert!(c.source.is_none());
+            assert!(c.artifact.is_none());
         }
         for kind in [
             "texture",
@@ -353,9 +574,9 @@ mod tests {
             let mut p = pass("common", "c");
             p["inputs"] = json!([{"ctype":kind}]);
             let c = card(json!([image, p]));
-            assert!(c.source.is_none());
+            assert!(c.artifact.is_none());
             if matches!(kind, "music" | "musicstream" | "mic") {
-                assert_eq!(c.badge, "Requires Shadertoy audio texture")
+                assert_eq!(c.badge, "Unsupported: duplicate Common or Common inputs")
             }
         }
         for passes in [
@@ -366,9 +587,117 @@ mod tests {
             json!([pass("image", "  ")]),
             json!([pass("image", &"a".repeat(crate::validator::MAX_SOURCE))]),
         ] {
-            assert!(card(passes).source.is_none())
+            assert!(card(passes).artifact.is_none())
         }
         assert!(parse(json!({"info":{},"renderpass":[{}]}), "aZ0b12").is_err());
+    }
+    #[test]
+    fn buffer_names_must_agree_with_output_ids_and_single_channel_zero() {
+        let mut image = pass("image", "draw");
+        let mut buffer = json!({"name":"Buffer A","type":"buffer","code":"draw","inputs":[],"outputs":[{"id":258,"channel":0}]});
+        for id in [json!(258), json!("258"), json!("XsXGR8")] {
+            buffer["outputs"][0]["id"] = id;
+            let c = card(json!([image, buffer]));
+            assert!(c.artifact.is_none() && c.badge.contains("ambiguous"));
+        }
+        for outputs in [
+            json!([{"id":257,"channel":1}]),
+            json!([{"id":257,"channel":"0"}]),
+            json!([{"id":257,"channel":0},{"id":258,"channel":1}]),
+        ] {
+            buffer["outputs"] = outputs;
+            let c = card(json!([buffer, image]));
+            assert!(c.artifact.is_none() && c.badge.contains("channel 0"));
+        }
+        for (name, id) in [("Buffer C", json!("opaque")), ("renamed", json!(259))] {
+            buffer["name"] = json!(name);
+            buffer["outputs"] = json!([{"id":id,"channel":0}]);
+            image["inputs"] = json!([{"ctype":"buffer","channel":2,"id":id}]);
+            let c = card(json!([buffer, image]));
+            let (m, _) = bundle::decode(c.artifact.unwrap().bytes()).unwrap();
+            assert_eq!(m.image.channels[0].source, "buffer:C");
+        }
+    }
+    #[test]
+    fn feedback_graph_uses_output_ids_not_renderpass_order() {
+        let a = json!({"name":"Buffer A","type":"buffer","code":"feedback","outputs":[{"id":41}],"inputs":[{"ctype":"buffer","channel":3,"id":41,"sampler":{"filter":"nearest","wrap":"repeat","vflip":"false"}}]});
+        let b = json!({"name":"Buffer B","type":"buffer","code":"second","outputs":[{"id":"second"}],"inputs":[{"ctype":"buffer","id":41,"channel":1}]});
+        let mut image = pass("image", "draw");
+        image["inputs"] = json!([{"ctype":"buffer","id":"second","channel":2,"sampler":{"filter":"mipmap","wrap":"clamp","vflip":false}}]);
+        let c = card(json!([image, b, pass("common", "shared"), a]));
+        let bytes = c.artifact.as_ref().unwrap().bytes();
+        let (m, data) = bundle::decode(bytes).unwrap();
+        assert!(data.is_empty());
+        assert_eq!(m.common.as_deref(), Some("shared"));
+        assert_eq!(m.buffers.len(), 2);
+        let feedback = &m.buffers[0].channels[0];
+        assert_eq!(
+            (
+                feedback.source.as_str(),
+                feedback.slot,
+                feedback.filter.as_str(),
+                feedback.wrap.as_deref()
+            ),
+            ("buffer:A", 3, "nearest", Some("repeat"))
+        );
+        assert_eq!(m.buffers[1].channels[0].source, "buffer:A");
+        assert_eq!(m.image.channels[0].source, "buffer:B");
+        assert_eq!(m.image.channels[0].slot, 2);
+        assert_eq!(m.image.channels[0].filter, "mipmap");
+        assert!(m.image.source.contains("// License:"));
+        let root = tempfile::tempdir().unwrap();
+        let first = c.save(root.path()).unwrap();
+        assert_eq!(first, root.path().join("Storm - aZ0b12.ptbundle"));
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        assert_ne!(first, c.save(root.path()).unwrap());
+        image["inputs"][0]["sampler"]["vflip"] = json!("true");
+        assert!(card(json!([image, a, b])).artifact.is_none());
+    }
+    #[test]
+    fn silent_audio_noise_substitutes_and_external_media() {
+        let mut p = pass("image", "draw");
+        for kind in ["mic", "music", "musicstream"] {
+            p["inputs"] = json!([{"ctype":kind,"channel":1,"src":"private"}]);
+            let c = card(json!([p]));
+            let bytes = c.artifact.as_ref().unwrap().bytes();
+            assert!(c.badge.contains("silent until audio enabled"));
+            let (m, _) = bundle::decode(bytes).unwrap();
+            assert_eq!(m.image.channels[0].source, "audio");
+            assert!(!String::from_utf8_lossy(bytes).contains("private"));
+        }
+        for (path, expected) in [
+            (
+                "/media/a/f735bee5b64ef98879dc618b016ecf7939a5756040c2cde21ccb15e69a6e1cfb.png",
+                "noise-rgba-256",
+            ),
+            (
+                "/media/a/0c7bf5fe9462d5bffbd11126e82908e39be3ce56220d900f633d58fb432e56f5.png",
+                "noise-gray-256",
+            ),
+            (
+                "/media/a/3083c722c0c738cad0f468383167a0d246f91af2bfa373e9c5c094fb8c8413e0.png",
+                "noise-rgba-64",
+            ),
+        ] {
+            p["inputs"] =
+                json!([{"ctype":"texture","channel":0,"src":path,"sampler":{"vflip":"true"}}]);
+            let c = card(json!([p]));
+            assert!(c.badge.contains("Uses PaperToy noise substitute"));
+            let (m, _) = bundle::decode(c.artifact.unwrap().bytes()).unwrap();
+            assert_eq!(m.image.channels[0].source, expected);
+            assert!(m.image.channels[0].vflip);
+        }
+        for kind in [
+            "texture", "cubemap", "keyboard", "webcam", "volume", "video",
+        ] {
+            p["inputs"] = json!([{"ctype":kind,"channel":0,"src":"https://example.org/noise.png"}]);
+            let c = card(json!([p]));
+            assert!(
+                c.badge.starts_with("Unsupported:")
+                    && c.badge.contains(kind)
+                    && c.artifact.is_none()
+            );
+        }
     }
     #[test]
     fn names_are_confined_and_never_clobber() {
@@ -379,10 +708,7 @@ mod tests {
         for n in 2..=3 {
             let file = c.save(dir.path()).unwrap();
             assert_eq!(file, dir.path().join(format!("Storm - aZ0b12-{n}.glsl")));
-            assert_eq!(
-                std::fs::read_to_string(file).unwrap(),
-                c.source.as_deref().unwrap()
-            );
+            assert_eq!(std::fs::read_to_string(file).unwrap(), c.text().unwrap());
         }
         assert_eq!(std::fs::read_to_string(original).unwrap(), "existing");
     }

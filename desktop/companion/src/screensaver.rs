@@ -10,7 +10,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{
             ffi::OsStringExt,
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
             process::CommandExt,
         },
     },
@@ -157,15 +157,29 @@ fn source_key(file: &File) -> Option<PathBuf> {
     (path.is_absolute() && !bytes.contains(&0)).then_some(path)
 }
 
+// Keep a single atomic selection. Inspect the pinned inode, not its legacy
+// filename or optional Library provenance.
+fn is_bundle(file: &File) -> io::Result<bool> {
+    let mut magic = [0; 8];
+    if file.metadata()?.len() < 8 {
+        return Ok(false);
+    }
+    file.read_exact_at(&mut magic, 0)?;
+    Ok(crate::bundle::is_bundle(&magic))
+}
 fn open_shader(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     let stat = file.metadata()?;
-    if !stat.is_file() || !(1..=MAX_SHADER_SOURCE_BYTES as u64).contains(&stat.len()) {
+    if !stat.is_file()
+        || stat.len() == 0
+        || stat.len() > crate::bundle::MAX as u64
+        || (stat.len() > MAX_SHADER_SOURCE_BYTES as u64 && !is_bundle(&file)?)
+    {
         return Err(io::Error::other(
-            "expected a regular, nonempty shader of at most 1 MiB",
+            "expected a regular, nonempty shader (1 MiB GLSL or 80 MiB bundle)",
         ));
     }
     Ok(file)
@@ -311,7 +325,10 @@ fn prepare(
         )
     });
     let shader = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let args = renderer_args(opts.outputs, render, OsStr::new(&shader));
+    let mut args = renderer_args(opts.outputs, render, OsStr::new(&shader));
+    if is_bundle(&file)? {
+        args.insert(args.len() - 1, "--bundle".into());
+    }
     Ok(Some(Prepared {
         renderer: opts.renderer,
         quiet_profile: quiet::profile_path(&opts.dir),
@@ -702,6 +719,11 @@ mod tests {
             [OsStr::new("--no-audio")]
         );
 
+        fs::write(profile.join(SNAPSHOT), crate::bundle::fixture()).unwrap();
+        let bundle = attempt().unwrap().unwrap();
+        assert_eq!(bundle.args[bundle.args.len() - 2], "--bundle");
+        assert!(bundle.args.iter().any(|a| a == "--no-audio"));
+        assert!(!bundle.args.iter().any(|a| a == "--audio-reactive"));
         let marker = profile.join(ENABLED_FILENAME);
         fs::write(&marker, b"bad\n").unwrap();
         assert!(attempt().is_err());

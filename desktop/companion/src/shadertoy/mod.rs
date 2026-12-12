@@ -138,7 +138,11 @@ impl Browser {
         let Some(token) = self.validation.as_ref() else {
             return;
         };
-        let Some(source) = self.selected.as_ref().and_then(|c| c.source.clone()) else {
+        let Some(source) = self
+            .selected
+            .as_ref()
+            .and_then(|c| c.artifact.as_ref().map(compat::Artifact::shared))
+        else {
             return;
         };
         match worker.map(|tx| tx.try_send(Request::Shadertoy(source, token.clone()))) {
@@ -164,21 +168,21 @@ impl Browser {
                 self.validated = self
                     .selected
                     .as_ref()
-                    .and_then(|c| c.source.as_ref())
-                    .map(|src| blake3::hash(src.as_bytes()));
+                    .and_then(|c| c.artifact.as_ref())
+                    .map(|src| blake3::hash(src.bytes()));
                 self.diagnostic.clear();
             }
             Err(e) => self.diagnostic = e,
         }
     }
-    pub fn preview(&self) -> Option<(Document, Option<&str>)> {
+    pub fn preview(&self) -> Option<(Document, Option<&[u8]>)> {
         let card = self.selected.as_ref()?;
         Some((
             Document::Shadertoy {
                 id: card.id.clone(),
                 digest: self.validated?,
             },
-            Some(card.source.as_deref()?),
+            Some(card.artifact.as_ref()?.bytes()),
         ))
     }
 }
@@ -250,7 +254,7 @@ fn search(s: &mut Settings, from: Option<usize>) {
 fn select(s: &mut Settings, card: Arc<compat::Card>) {
     let b = &mut s.shadertoy;
     b.deselect();
-    if card.source.is_some() {
+    if card.artifact.is_some() {
         b.validation = Some(Arc::new(AtomicBool::new(false)));
         b.diagnostic = "Validating…".into();
     }
@@ -389,13 +393,17 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
     if !b.notice.is_empty() {
         panel = panel.child(note(&b.notice).live_region(LiveRegion::Polite))
     }
-    if !busy && b.next > b.from && !b.show_all && !b.cards.iter().any(|c| c.source.is_some()) {
+    if !busy && b.next > b.from && !b.show_all && !b.cards.iter().any(|c| c.artifact.is_some()) {
         panel = panel.child(note(
             "No compatible shaders in these results. Turn off Compatible only to see why.",
         ));
     }
     let mut list = col().w_full().gap(space::S1);
-    for card in b.cards.iter().filter(|c| b.show_all || c.source.is_some()) {
+    for card in b
+        .cards
+        .iter()
+        .filter(|c| b.show_all || c.artifact.is_some())
+    {
         let selected = b.selected.as_ref().is_some_and(|c| c.id == card.id);
         let badge = if selected && b.validated.is_some() {
             "Validated"
@@ -436,7 +444,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                 &card.badge
             }))
             .children(
-                (b.validated.is_some() && card.badge.starts_with("Limited:"))
+                (b.validated.is_some() && card.badge != "Likely compatible")
                     .then(|| note(&card.badge)),
             )
             .child(note(&format!("{}{}", compat::VIEW, card.id)))
@@ -456,7 +464,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
         if !s.preview_notice.is_empty() {
             detail = detail.child(note(&s.preview_notice))
         }
-        if card.source.is_some() {
+        if card.artifact.is_some() {
             detail = detail.child(
                 line()
                     .child(action("Save to Library", b.validated.is_none(), |s| {
@@ -531,17 +539,17 @@ mod tests {
         let helper =
             std::path::PathBuf::from(std::env::var_os("PAPERTOY_TEST_STILL_HELPER").unwrap());
         let card = fixture();
-        let source = card.source.as_deref().unwrap();
+        let source = card.artifact.as_ref().unwrap().bytes();
         let token = AtomicBool::new(false);
         validate_import(&helper, source, &token).unwrap();
         let document = Document::Shadertoy {
             id: card.id.clone(),
-            digest: blake3::hash(source.as_bytes()),
+            digest: blake3::hash(&source),
         };
         let frame = preview(&helper, &StillPreview::new(document, Some(source))).unwrap();
         assert_eq!(frame.len(), 384 * 216 * 4);
         assert!(
-            validate_import(&helper, "void mainImage(", &token)
+            validate_import(&helper, b"void mainImage(", &token)
                 .unwrap_err()
                 .starts_with("Invalid GLSL")
         );
@@ -564,7 +572,7 @@ mod tests {
                 .map(|index| {
                     let mut card = Arc::try_unwrap(fixture()).ok().unwrap();
                     card.id = format!("abc{index:03}");
-                    card.source = Some(Arc::from("x".repeat(512 * 1024)));
+                    card.artifact = Some(compat::Artifact::Glsl(Arc::from("x".repeat(512 * 1024))));
                     Arc::new(card)
                 })
                 .collect();
@@ -589,6 +597,77 @@ mod tests {
         assert_eq!(browser.from, 0);
         assert_eq!(browser.cards.len(), 12);
         assert!(browser.selected.is_some());
+    }
+    #[test]
+    fn imported_audio_texture_respects_explicit_wallpaper_audio_preferences() {
+        use papertoy_profile_store::AudioMode;
+        for audio in [
+            AudioMode::Off,
+            AudioMode::SystemPlayback,
+            AudioMode::Microphone,
+            AudioMode::SystemAndMicrophone,
+        ] {
+            for kind in ["music", "mic"] {
+                check_imported_audio(kind, audio);
+            }
+        }
+    }
+    fn check_imported_audio(kind: &str, audio: papertoy_profile_store::AudioMode) {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile_dir = tmp.path().join("profile");
+        let mut audio_preferences = crate::audio_preferences::Store::load(&profile_dir);
+        let global = crate::audio_preferences::Global {
+            audio,
+            ..Default::default()
+        };
+        audio_preferences.save_global(global).unwrap();
+        let (tx, requests) = sync_channel(1);
+        let (worker, jobs) = sync_channel(1);
+        let mut s = Settings {
+            window_open: true,
+            library: tmp.path().join("library"),
+            profile_dir,
+            supports_wallpaper_audio: true,
+            audio_preferences,
+            generation: 1,
+            worker: Some(worker),
+            validator: Some(tx),
+            output: Some(papertoy_profile_store::DisplayTarget::All),
+            ..Default::default()
+        };
+        s.load_audio(global);
+        switch(&mut s, true);
+        let card = compat::parse(
+            json!({
+                "info":{"id":"abc123","name":"Storm","username":"Jane"},
+                "renderpass":[{"type":"image","inputs":[{"ctype":kind,"channel":0}],"code":"draw"}]
+            }),
+            "abc123",
+        )
+        .unwrap();
+        select(&mut s, Arc::new(card));
+        let Request::Shadertoy(bytes, token) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        save(&mut s, true);
+        assert!(!s.library.exists());
+        s.shadertoy.validated(token, Ok(()));
+        save(&mut s, false);
+        assert_eq!(
+            fs::read(s.library.join("Storm - abc123.ptbundle")).unwrap(),
+            &*bytes
+        );
+        save(&mut s, true);
+        let Job(_, Action::Apply(ShaderSource::Imported(path, digest), _, _, mode, ..), _) =
+            jobs.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(mode, audio);
+        assert_eq!(s.audio_preferences.global(), Some(global));
+        assert_eq!(path, s.library.join("Storm - abc123-2.ptbundle"));
+        assert_eq!(digest, blake3::hash(&bytes));
+        assert_eq!(fs::read(path).unwrap(), &*bytes);
     }
     #[test]
     fn selection_only_validates_preview_and_saves_the_exact_snapshot() {
@@ -628,11 +707,11 @@ mod tests {
         let Request::Shadertoy(source, token) = requests.try_recv().unwrap() else {
             panic!()
         };
-        assert_eq!(Some(&source), card.source.as_ref());
+        assert_eq!(&*source, card.artifact.as_ref().unwrap().bytes());
         assert!(s.live_generation.is_none());
         s.shadertoy.validated(token, Ok(()));
         s.sync_live_preview();
-        let digest = blake3::hash(source.as_bytes());
+        let digest = blake3::hash(&source);
         assert_eq!(
             s.live_generation.as_ref().unwrap().document,
             Document::Shadertoy {
@@ -667,7 +746,7 @@ mod tests {
         save(&mut s, false);
         assert!(jobs.try_recv().is_err() && s.draft.is_none());
         assert_eq!(
-            fs::read_to_string(s.library.join("Storm - abc123.glsl")).unwrap(),
+            fs::read(s.library.join("Storm - abc123.glsl")).unwrap(),
             source.as_ref()
         );
         save(&mut s, true);
@@ -679,7 +758,7 @@ mod tests {
         assert_eq!(path, s.library.join("Storm - abc123-2.glsl"));
         assert_eq!(s.selected(), Some(&path));
         assert_eq!(expected, digest);
-        assert_eq!(fs::read_to_string(path).unwrap(), source.as_ref());
+        assert_eq!(fs::read(path).unwrap(), source.as_ref());
     }
 
     #[test]

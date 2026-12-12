@@ -148,6 +148,7 @@ pub struct Settings {
     pub folders: crate::folders::Folders,
     pub(super) draft: Option<PathBuf>,
     pub(super) confirmed_shader: Option<PathBuf>,
+    pub(super) confirmed_bundle: Option<papertoy_profile_store::BundleRef>,
     pub(super) draft_explicit: bool,
     pub catalog_worker: Option<Sender<Command>>,
     pub worker: Option<SyncSender<Job>>,
@@ -259,6 +260,12 @@ impl Settings {
             self.copy_notice.clear();
             return;
         };
+        if crate::bundle::path(&path) {
+            self.copy_request = None;
+            self.copy_notice =
+                "PaperToy bundle · Read-only. The GLSL editor opens text shaders only.".into();
+            return;
+        }
         if self.copy_request.as_deref() == Some(&path) {
             self.copy_focus |= focus;
             return;
@@ -279,6 +286,7 @@ impl Settings {
         self.draft = Some(path);
         self.draft_explicit = true;
         self.confirmed_shader = None;
+        self.confirmed_bundle = None;
         self.editor = Default::default();
         self.sync_editor(false);
         self.request_preview();
@@ -294,6 +302,7 @@ impl Settings {
         self.draft = Some(path);
         self.draft_explicit = true;
         self.confirmed_shader = None;
+        self.confirmed_bundle = None;
         self.reset_preview();
         self.sync_live_preview();
     }
@@ -319,13 +328,21 @@ impl Settings {
     fn previews_suppressed(&self) -> bool {
         self.quiet.blocks_playback() || self.quiet_starting || self.preview_needs_choice
     }
-    fn preview_target(&self) -> Option<(Document, Option<&str>)> {
+    fn preview_target(&self) -> Option<(Document, Option<&[u8]>)> {
         if self.shadertoy.active {
             return self.shadertoy.preview();
         }
+        if let Some(snapshot) = &self.confirmed_bundle
+            && !self.editor.open
+        {
+            return Some((
+                Document::Snapshot(self.profile_dir.clone(), snapshot.clone()),
+                None,
+            ));
+        }
         self.editor
             .preview_source(self.available())
-            .map(|(document, source)| (document, Some(source)))
+            .map(|(document, source)| (document, Some(source.as_bytes())))
             .or_else(|| {
                 self.available()
                     .map(|path| (Document::Library(path.clone()), None))
@@ -617,7 +634,12 @@ impl Settings {
                     self.quiet_starting = true;
                     self.suspend_previews();
                 }
-                self.set_status(StatusKind::Pending, "Stopping microphone capture…".into());
+                let message = if self.live_microphone().is_some() {
+                    "Stopping microphone capture…"
+                } else {
+                    "Stopping wallpaper…"
+                };
+                self.set_status(StatusKind::Pending, message.into());
                 return;
             }
             // The writer already settled. Queue the click behind its reply.
@@ -792,6 +814,7 @@ impl Settings {
                 self.reset_preview();
                 self.draft = None;
                 self.confirmed_shader = Some(shader);
+                self.confirmed_bundle = r.restored_bundle;
             }
         }
         self.sync_editor(false);
@@ -1387,7 +1410,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     if s.listing.files.is_empty() {
         shader_list = shader_list.child(
             text(format!(
-                "Add .glsl files to {}. They will appear here.",
+                "Add .glsl or .ptbundle files to {}. They will appear here.",
                 s.library.display()
             ))
             .wrap()
@@ -1463,7 +1486,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 tx.scroll_into_view("shader-name");
             }));
     }
-    if s.available().is_some() {
+    if s.available().is_some_and(|p| !crate::bundle::path(p)) {
         if !s.editor.open || (s.editor.is_copy() && !s.editor.dirty()) {
             library_actions =
                 library_actions.child(button(k, "Edit Shader", ButtonVariant::Neutral, |s, tx| {
@@ -2067,6 +2090,31 @@ mod tests {
         assert!(notice.contains("saved version of Tidelines"), "{notice}");
         s.choose_shader("/library/Tidelines.glsl".into());
         assert_eq!(library_confirmed_notice(&s), None);
+    }
+    #[test]
+    fn restored_bundle_previews_snapshot_until_explicit_library_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = crate::bundle::fixture();
+        let snapshot =
+            papertoy_profile_store::snapshots::install_bundle(root.path(), &bytes).unwrap();
+        let path = root.path().join("Feedback.ptbundle");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Settings {
+            profile_dir: root.path().to_owned(),
+            confirmed_shader: Some(path.clone()),
+            confirmed_bundle: Some(snapshot),
+            window_open: true,
+            catalog_worker: Some(tx),
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec![path.clone()],
+            ..Default::default()
+        }));
+        assert_eq!(s.preview_target().unwrap().0.read().unwrap(), bytes);
+        s.choose_shader(path.clone());
+        assert_eq!(s.preview_target().unwrap().0, Document::Library(path));
+        assert!(s.copy_notice.contains("Read-only") && !s.editor.open && rx.try_recv().is_err());
     }
     #[test]
     fn automatic_editor_loads_only_the_current_selection() {

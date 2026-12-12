@@ -57,7 +57,7 @@ impl Size {
 /// destination untouched.
 pub fn export_png(
     helper: &Path,
-    source: &str,
+    source: impl AsRef<[u8]>,
     size: Size,
     destination: &Path,
     cancelled: &AtomicBool,
@@ -92,7 +92,10 @@ fn verify_frame<'a>(reply: &'a Reply, header: &str, frame_bytes: usize) -> io::R
     if reply.full_input && reply.status.code() == Some(2) && reply.stdout.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "still export could not compile or link the shader",
+            format!(
+                "still export could not compile or link the shader: {}",
+                String::from_utf8_lossy(&reply.diagnostics).trim()
+            ),
         ));
     }
     if reply.full_input
@@ -114,14 +117,17 @@ fn verify_frame<'a>(reply: &'a Reply, header: &str, frame_bytes: usize) -> io::R
 
 fn export_until(
     helper: &Path,
-    source: &str,
+    source: impl AsRef<[u8]>,
     size: Size,
     destination: &Path,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> io::Result<()> {
     let frame_bytes = size.frame_bytes()?;
-    if source.is_empty() || source.len() > MAX_SOURCE || source.as_bytes().contains(&0) {
+    let source = source.as_ref();
+    if crate::bundle::is_bundle(source) {
+        crate::bundle::decode(source)?;
+    } else if source.is_empty() || source.len() > MAX_SOURCE || source.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "still export needs nonempty GLSL without NUL bytes (up to 1 MiB)",
