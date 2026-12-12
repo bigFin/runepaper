@@ -145,12 +145,61 @@ pub struct Renderer {
     pub overrides: papertoy_profile_store::OutputOverrides,
     pub audio: AudioMode,
     pub recipe: papertoy_profile_store::AudioRecipe,
+    pub audio_controls: papertoy_profile_store::AudioControls,
     child: Child,
     tx: Option<ChildStdin>,
     rx: ChildStdout,
     log: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
 }
+fn strength(percent: u16) -> String {
+    format!("{}.{:02}", percent / 100, percent % 100)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .into()
+}
+
+pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> {
+    let mut args = managed_args(&source.selected_output, source.render, &source.overrides)?;
+    let audio = match source.audio {
+        AudioMode::Off => "--no-audio",
+        AudioMode::SystemPlayback => "--audio-reactive",
+    };
+    match source.selected_output {
+        DisplayTarget::Named(_) => args.insert(0, audio.into()),
+        DisplayTarget::All => args.push(audio.into()),
+    }
+    if source.audio == AudioMode::SystemPlayback {
+        let c = source.audio_controls;
+        if c.time_reactive {
+            args.extend([
+                "--audio-time-reactive".into(),
+                "--audio-time-strength".into(),
+                strength(c.time_strength_percent),
+            ]);
+        }
+        if c.visual_reactive {
+            args.extend([
+                "--audio-visual-reactive".into(),
+                "--audio-visual-strength".into(),
+                strength(c.visual_strength_percent),
+            ]);
+        }
+        if source.recipe == papertoy_profile_store::AudioRecipe::SoftGlow {
+            args.extend(["--audio-recipe".into(), "soft-glow".into()]);
+            if c.recipe_strength_percent
+                != papertoy_profile_store::AudioControls::default().recipe_strength_percent
+            {
+                args.extend([
+                    "--audio-recipe-strength".into(),
+                    strength(c.recipe_strength_percent.into()),
+                ]);
+            }
+        }
+    }
+    Ok(args)
+}
+
 impl Renderer {
     pub fn start(
         bin: &Path,
@@ -159,24 +208,14 @@ impl Renderer {
         stop: Arc<AtomicBool>,
         quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Self, u8)> {
-        let args = managed_args(&source.selected_output, source.render, &source.overrides)?;
+        let args = launch_args(source)?;
         // The child needs a filename only for startup. Never reopen the provenance path.
         let mut file = tempfile::Builder::new()
             .suffix(".glsl")
             .tempfile_in(runtime)?;
         file.write_all(source.shader_source.as_bytes())?;
         let mut cmd = Command::new(bin);
-        let audio = match source.audio {
-            AudioMode::Off => "--no-audio",
-            AudioMode::SystemPlayback => "--audio-reactive",
-        };
-        match source.selected_output {
-            DisplayTarget::Named(_) => cmd.arg(audio).args(args), // preserve named argv order
-            DisplayTarget::All => cmd.args(args).arg(audio),
-        };
-        if source.recipe == papertoy_profile_store::AudioRecipe::SoftGlow {
-            cmd.args(["--audio-recipe", "soft-glow"]);
-        }
+        cmd.args(args);
         if source.brightness != papertoy_profile_store::FULL_BRIGHTNESS {
             cmd.arg("--brightness").arg(source.brightness.to_string());
         }
@@ -212,6 +251,7 @@ impl Renderer {
             overrides: source.overrides.clone(),
             audio: source.audio,
             recipe: source.recipe,
+            audio_controls: source.audio_controls,
             child,
             tx: Some(tx),
             rx,
@@ -441,6 +481,75 @@ fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallpaper_audio_argv_is_explicit_and_strengths_never_enable_effects() {
+        use papertoy_profile_store::{AudioControls, AudioRecipe};
+        let mut p = ConfirmedProfile {
+            shader_path: "/test.glsl".into(),
+            shader_source: "test".into(),
+            selected_output: DisplayTarget::All,
+            brightness: 100,
+            render: Default::default(),
+            overrides: Default::default(),
+            audio: AudioMode::Off,
+            recipe: AudioRecipe::SoftGlow,
+            audio_controls: AudioControls {
+                time_reactive: true,
+                time_strength_percent: 135,
+                visual_reactive: true,
+                visual_strength_percent: 205,
+                recipe_strength_percent: 45,
+            },
+        };
+        assert_eq!(launch_args(&p).unwrap(), ["--all-displays", "--no-audio"]);
+        p.audio = AudioMode::SystemPlayback;
+        for time in [false, true] {
+            for visual in [false, true] {
+                for glow in [false, true] {
+                    p.audio_controls.time_reactive = time;
+                    p.audio_controls.visual_reactive = visual;
+                    p.recipe = if glow {
+                        AudioRecipe::SoftGlow
+                    } else {
+                        AudioRecipe::ShaderOnly
+                    };
+                    let mut want = vec!["--all-displays", "--audio-reactive"];
+                    if time {
+                        want.extend(["--audio-time-reactive", "--audio-time-strength", "1.35"]);
+                    }
+                    if visual {
+                        want.extend(["--audio-visual-reactive", "--audio-visual-strength", "2.05"]);
+                    }
+                    if glow {
+                        want.extend([
+                            "--audio-recipe",
+                            "soft-glow",
+                            "--audio-recipe-strength",
+                            "0.45",
+                        ]);
+                    }
+                    assert_eq!(launch_args(&p).unwrap(), want);
+                }
+            }
+        }
+        p.selected_output = DisplayTarget::Named("DP-1".into());
+        p.audio_controls = AudioControls::default();
+        assert_eq!(
+            launch_args(&p).unwrap(),
+            [
+                "--audio-reactive",
+                "--output",
+                "DP-1",
+                "--audio-recipe",
+                "soft-glow"
+            ]
+        );
+        assert_eq!(
+            [0, 1, 70, 100, 1000].map(strength),
+            ["0", "0.01", "0.7", "1", "10"]
+        );
+    }
+
     #[test]
     fn managed_scale_uses_one_size_per_scope_and_literal_connector_names() {
         let relative = |p| RenderPreferences {

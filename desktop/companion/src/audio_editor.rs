@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Audio widgets edit drafts only. Only Settings::apply queues playback.
+use crate::{
+    audio_preferences::{Global, Override},
+    displays::choice,
+    render_preferences::source_key,
+    settings::{Preference, Settings},
+};
+use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe};
+use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Default)]
+pub struct Editor {
+    expanded: Option<String>,
+    drafts: BTreeMap<String, Draft>,
+}
+
+pub struct Draft {
+    choices: Override,
+    time: TextEdit,
+    visual: TextEdit,
+    glow: TextEdit,
+    notice: String,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        AudioControls::default().into()
+    }
+}
+
+impl From<AudioControls> for Draft {
+    fn from(c: AudioControls) -> Self {
+        Override {
+            time_reactive: Some(c.time_reactive),
+            visual_reactive: Some(c.visual_reactive),
+            time_strength_percent: Some(c.time_strength_percent),
+            visual_strength_percent: Some(c.visual_strength_percent),
+            recipe_strength_percent: Some(c.recipe_strength_percent),
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+impl From<Override> for Draft {
+    fn from(choices: Override) -> Self {
+        let field = |v: Option<u16>| TextEdit::new(v.map(|n| n.to_string()).unwrap_or_default());
+        Self {
+            time: field(choices.time_strength_percent),
+            visual: field(choices.visual_strength_percent),
+            glow: field(choices.recipe_strength_percent.map(u16::from)),
+            choices,
+            notice: String::new(),
+        }
+    }
+}
+
+fn percent(field: &TextEdit, max: u16) -> Result<Option<u16>, &'static str> {
+    let raw = field.text.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u16>()
+        .ok()
+        .filter(|n| *n <= max && raw.bytes().all(|b| b.is_ascii_digit()))
+        .map(Some)
+        .ok_or(if max == 100 {
+            "Enter a whole Soft Glow strength from 0 to 100%."
+        } else {
+            "Enter whole time and visual strengths from 0 to 1000%."
+        })
+}
+
+impl Draft {
+    fn item(&self) -> Result<Override, &'static str> {
+        Ok(Override {
+            time_strength_percent: percent(&self.time, 1000)?,
+            visual_strength_percent: percent(&self.visual, 1000)?,
+            recipe_strength_percent: percent(&self.glow, 100)?.map(|n| n as u8),
+            ..self.choices
+        })
+    }
+
+    pub fn global(&self, audio: AudioMode, recipe: AudioRecipe) -> Result<Global, &'static str> {
+        let time_reactive = self.choices.time_reactive.unwrap_or(false);
+        let visual_reactive = self.choices.visual_reactive.unwrap_or(false);
+        let defaults = AudioControls::default();
+        // Keep valid dormant values for items that opt in. Never block Apply
+        // on an unfinished edit that is hidden after switching a response off.
+        let value = |field, max, enabled, fallback| {
+            let parsed = percent(field, max);
+            if audio == AudioMode::SystemPlayback && enabled {
+                parsed?.ok_or("Enter a whole percentage for each enabled audio strength.")
+            } else {
+                Ok(parsed.ok().flatten().unwrap_or(fallback))
+            }
+        };
+        Ok(Global {
+            audio,
+            recipe,
+            controls: AudioControls {
+                time_reactive,
+                visual_reactive,
+                time_strength_percent: value(
+                    &self.time,
+                    1000,
+                    time_reactive,
+                    defaults.time_strength_percent,
+                )?,
+                visual_strength_percent: value(
+                    &self.visual,
+                    1000,
+                    visual_reactive,
+                    defaults.visual_strength_percent,
+                )?,
+                recipe_strength_percent: value(
+                    &self.glow,
+                    100,
+                    recipe == AudioRecipe::SoftGlow,
+                    defaults.recipe_strength_percent.into(),
+                )? as u8,
+            },
+        })
+    }
+}
+
+impl Settings {
+    pub fn load_audio(&mut self, global: Global) {
+        self.audio = global.audio;
+        self.recipe = global.recipe;
+        self.audio_draft = global.controls.into();
+    }
+
+    fn selected_audio_key(&self) -> Option<&str> {
+        source_key(self.selected()?)
+    }
+
+    pub(super) fn draft_audio_mode(&self) -> AudioMode {
+        self.selected_audio_key()
+            .and_then(|key| match self.audio_editor.drafts.get(key) {
+                Some(draft) => draft.choices.audio,
+                None => self.audio_preferences.item(Path::new(key)).audio,
+            })
+            .unwrap_or(self.audio)
+    }
+
+    pub(super) fn save_audio_for_apply(
+        &mut self,
+    ) -> Result<(AudioMode, AudioRecipe, AudioControls), String> {
+        let global = self.audio_draft.global(self.audio, self.recipe)?;
+        let path = self
+            .selected()
+            .cloned()
+            .ok_or("Choose a shader before applying audio settings.")?;
+        let item = if let Some(draft) =
+            source_key(&path).and_then(|key| self.audio_editor.drafts.get(key))
+        {
+            let item = draft
+                .item()
+                .map_err(|why| format!("Shader audio overrides: {why}"))?;
+            self.audio_preferences.save_with_item(global, &path, item)?;
+            item
+        } else {
+            self.audio_preferences.save_global(global)?;
+            self.audio_preferences.item(&path)
+        };
+        Ok(crate::audio_preferences::resolve(global, item))
+    }
+}
+
+fn edit<'a>(s: &'a mut Settings, key: Option<&str>) -> &'a mut Draft {
+    if let Some(key) = key {
+        let draft = s
+            .audio_editor
+            .drafts
+            .get_mut(key)
+            .expect("mounted audio draft");
+        draft.notice.clear();
+        draft
+    } else {
+        s.edit_preference(Preference::Audio);
+        &mut s.audio_draft
+    }
+}
+
+fn options<T: Copy + Eq + 'static>(
+    k: &Kit,
+    key: Option<&str>,
+    label: &'static str,
+    current: Option<T>,
+    values: [(&'static str, T); 2],
+    set: fn(&mut Override, Option<T>),
+) -> El {
+    let mut buttons = row().flex_wrap().gap(space::S1);
+    for (name, value) in key
+        .map(|_| ("Inherit", None))
+        .into_iter()
+        .chain(values.map(|(name, v)| (name, Some(v))))
+    {
+        let path = key.map(str::to_owned);
+        buttons = buttons.child(
+            choice(k, name, current == value, move |s| {
+                set(&mut edit(s, path.as_deref()).choices, value)
+            })
+            .label(format!("{label}: {name}"))
+            .key(format!("audio-{label}:{name}")),
+        );
+    }
+    col()
+        .gap(space::S1)
+        .child(text(label).font(k.ty.ui).color(k.c.text_base))
+        .child(buttons)
+}
+
+fn strength(
+    k: &Kit,
+    key: Option<&str>,
+    label: &'static str,
+    field: &TextEdit,
+    access: fn(&mut Draft) -> &mut TextEdit,
+) -> El {
+    let path = key.map(str::to_owned);
+    let changed = path.clone();
+    row()
+        .flex_wrap()
+        .gap(space::S2)
+        .child(text(label).font(k.ty.ui).color(k.c.text_base))
+        .child(
+            TextInput::new(field)
+                .label(label)
+                .width(Some(92.))
+                .placeholder(if key.is_some() { "Inherit" } else { "%" })
+                .on_edit(move |s: &mut Settings| match path.as_deref() {
+                    Some(p) => access(s.audio_editor.drafts.get_mut(p).unwrap()),
+                    None => access(&mut s.audio_draft),
+                })
+                .on_change(move |s: &mut Settings, _| {
+                    edit(s, changed.as_deref());
+                })
+                .build(k)
+                .key(format!("audio-{label}")),
+        )
+}
+
+fn responses(k: &Kit, key: Option<&str>, draft: &Draft, glow: bool) -> El {
+    let mut panel = col().gap(space::S2);
+    if glow || key.is_some() {
+        panel = panel.child(strength(
+            k,
+            key,
+            "Soft Glow strength (0–100%)",
+            &draft.glow,
+            |d| &mut d.glow,
+        ));
+    }
+    let switches = [("Off", false), ("On", true)];
+    panel = panel.child(options(
+        k,
+        key,
+        "Time response",
+        draft.choices.time_reactive,
+        switches,
+        |c, v| c.time_reactive = v,
+    ));
+    if key.is_some() || draft.choices.time_reactive == Some(true) {
+        panel = panel.child(strength(
+            k,
+            key,
+            "Time strength (0–1000%)",
+            &draft.time,
+            |d| &mut d.time,
+        ));
+    }
+    panel = panel.child(options(
+        k,
+        key,
+        "Visual response",
+        draft.choices.visual_reactive,
+        switches,
+        |c, v| c.visual_reactive = v,
+    ));
+    if key.is_some() || draft.choices.visual_reactive == Some(true) {
+        panel = panel.child(strength(
+            k,
+            key,
+            "Visual strength (0–1000%)",
+            &draft.visual,
+            |d| &mut d.visual,
+        ));
+    }
+    panel
+}
+
+pub fn global_view(s: &Settings, k: &Kit) -> El {
+    responses(k, None, &s.audio_draft, s.recipe == AudioRecipe::SoftGlow)
+}
+
+fn toggle(s: &mut Settings, key: &str) {
+    let editor = &mut s.audio_editor;
+    if editor.expanded.as_deref() == Some(key) {
+        editor.expanded = None;
+    } else {
+        editor
+            .drafts
+            .entry(key.into())
+            .or_insert_with(|| s.audio_preferences.item(Path::new(key)).into());
+        editor.expanded = Some(key.into());
+    }
+}
+
+fn save(s: &mut Settings, key: &str, reset: bool) {
+    if s.selected_audio_key() != Some(key) {
+        return;
+    }
+    let draft = s.audio_editor.drafts.get_mut(key).unwrap();
+    let item = if reset {
+        Ok(Override::default())
+    } else {
+        draft.item()
+    };
+    draft.notice = match item
+        .map_err(String::from)
+        .and_then(|item| s.audio_preferences.save_item(Path::new(key), item))
+    {
+        Ok(()) if reset => {
+            *draft = Override::default().into();
+            "Inheriting audio defaults. Wallpaper unchanged.".into()
+        }
+        Ok(()) => "Audio overrides saved. Wallpaper unchanged.".into(),
+        Err(err) => err,
+    };
+}
+
+pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
+    if !s.supports_wallpaper_audio {
+        return None;
+    }
+    let key = s.selected_audio_key()?;
+    let expanded = s.audio_editor.expanded.as_deref() == Some(key);
+    let path = key.to_owned();
+    let mut panel = col()
+        .w_full()
+        .gap(space::S2)
+        .key(format!("shader-audio:{key}"))
+        .child(
+            Button::new("Shader audio overrides")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press_tx(move |s: &mut Settings, _| toggle(s, &path))
+                .build(k)
+                .press_on_return()
+                .expanded(expanded)
+                .justify_start()
+                .key("shader-audio-overrides"),
+        );
+    if !expanded {
+        return Some(panel);
+    }
+    let draft = &s.audio_editor.drafts[key];
+    panel = panel
+        .child(
+            text("Blank strengths inherit Settings defaults. Changes take effect on Apply.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(options(
+            k,
+            Some(key),
+            "Mode",
+            draft.choices.audio,
+            [
+                ("Off", AudioMode::Off),
+                ("System playback", AudioMode::SystemPlayback),
+            ],
+            |c, v| c.audio = v,
+        ))
+        .child(options(
+            k,
+            Some(key),
+            "Playback effect",
+            draft.choices.recipe,
+            [
+                ("Shader only", AudioRecipe::ShaderOnly),
+                ("Soft Glow", AudioRecipe::SoftGlow),
+            ],
+            |c, v| c.recipe = v,
+        ))
+        .child(responses(k, Some(key), draft, false));
+    let mut actions = row().flex_wrap().gap(space::S2);
+    for (name, reset) in [("Save audio overrides", false), ("Reset to defaults", true)] {
+        let path = key.to_owned();
+        actions = actions.child(
+            Button::new(name)
+                .on_press_tx(move |s: &mut Settings, tx| {
+                    save(s, &path, reset);
+                    tx.scroll_into_view("audio-override-status");
+                })
+                .build(k)
+                .press_on_return()
+                .key(name),
+        );
+    }
+    Some(
+        panel.child(actions).child(
+            text(&draft.notice)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .live_region(LiveRegion::Polite)
+                .key("audio-override-status"),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio_preferences::Store,
+        catalog::Listing,
+        controller::{Action, Job, Report, ShaderSource},
+    };
+    use papertoy_profile_store::{ConfirmedProfile, DisplayTarget};
+    use rune::{Env, Key, KeyEvent, Runtime, Tx};
+    use std::sync::mpsc::{self, Receiver};
+
+    const A: &str = "/one/test.glsl";
+    const B: &str = "/two/test.glsl";
+
+    fn fixture(dir: &Path) -> (Settings, Receiver<Job>) {
+        let (worker, jobs) = mpsc::sync_channel(4);
+        let mut s = Settings {
+            generation: 1,
+            worker: Some(worker),
+            output: Some(DisplayTarget::All),
+            audio: AudioMode::SystemPlayback,
+            supports_wallpaper_audio: true,
+            audio_preferences: Store::load(dir),
+            ..Default::default()
+        };
+        s.refresh(std::sync::Arc::new(Listing {
+            files: vec![A.into(), B.into()],
+            ..Default::default()
+        }));
+        s.choose_shader(A.into());
+        (s, jobs)
+    }
+
+    fn apply(s: &mut Settings, jobs: &Receiver<Job>, path: &str, confirmed: bool) -> Vec<String> {
+        s.apply(&mut Tx::default());
+        let Job(
+            id,
+            Action::Apply(
+                source,
+                selected_output,
+                render,
+                audio,
+                recipe,
+                audio_controls,
+                overrides,
+                brightness,
+            ),
+            _,
+        ) = jobs.try_recv().unwrap()
+        else {
+            panic!("expected Apply")
+        };
+        match source {
+            ShaderSource::Library(p) => {
+                assert!(!confirmed);
+                assert_eq!(p, Path::new(path));
+            }
+            ShaderSource::Confirmed => assert!(confirmed),
+        }
+        let args = crate::wire::launch_args(&ConfirmedProfile {
+            shader_path: path.into(),
+            shader_source: "saved".into(),
+            selected_output,
+            render,
+            audio,
+            recipe,
+            audio_controls,
+            overrides,
+            brightness,
+        })
+        .unwrap();
+        s.report(Report {
+            id,
+            confirmed_apply: Some(id),
+            ..Default::default()
+        });
+        args
+    }
+
+    #[test]
+    fn apply_uses_only_the_selected_draft_and_clears_all_inherit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let (mut s, jobs) = fixture(&dir);
+        toggle(&mut s, A);
+        edit(&mut s, Some(A)).choices.audio = Some(AudioMode::Off);
+        s.choose_shader(B.into());
+        toggle(&mut s, B);
+        edit(&mut s, Some(B)).choices.time_reactive = Some(true);
+        s.choose_shader(A.into());
+        toggle(&mut s, A);
+        assert_eq!(s.draft_audio_mode(), AudioMode::Off);
+        assert_eq!(
+            apply(&mut s, &jobs, A, false),
+            ["--all-displays", "--no-audio"]
+        );
+        let prefs = Store::load(&dir);
+        assert_eq!(prefs.global().unwrap().audio, AudioMode::SystemPlayback);
+        assert_eq!(prefs.item(Path::new(A)).audio, Some(AudioMode::Off));
+        assert_eq!(prefs.item(Path::new(B)), Override::default());
+        s.choose_shader(B.into());
+        toggle(&mut s, B);
+        assert_eq!(
+            apply(&mut s, &jobs, B, false),
+            [
+                "--all-displays",
+                "--audio-reactive",
+                "--audio-time-reactive",
+                "--audio-time-strength",
+                "1.35"
+            ]
+        );
+        s.choose_shader(A.into());
+        toggle(&mut s, A);
+        edit(&mut s, Some(A)).choices.audio = None;
+        assert_eq!(s.draft_audio_mode(), AudioMode::SystemPlayback);
+        assert_eq!(
+            apply(&mut s, &jobs, A, false),
+            ["--all-displays", "--audio-reactive"]
+        );
+        let prefs = Store::load(&dir);
+        assert_eq!(prefs.item(Path::new(A)), Override::default());
+        assert_eq!(prefs.item(Path::new(B)).time_reactive, Some(true));
+    }
+
+    #[test]
+    fn invalid_item_blocks_apply_before_any_write_or_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let (mut s, jobs) = fixture(&dir);
+        toggle(&mut s, A);
+        edit(&mut s, Some(A)).time = TextEdit::new("invalid");
+        s.apply(&mut Tx::default());
+        assert!(s.status.contains("0 to 1000%"), "{}", s.status);
+        assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn changed_preferences_block_apply_without_partial_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let (mut s, jobs) = fixture(&dir);
+        toggle(&mut s, A);
+        edit(&mut s, Some(A)).choices.audio = Some(AudioMode::Off);
+        let other = Override {
+            time_reactive: Some(true),
+            ..Default::default()
+        };
+        Store::load(&dir).save_item(Path::new(B), other).unwrap();
+        s.apply(&mut Tx::default());
+        assert!(s.status.contains("changed outside"), "{}", s.status);
+        assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let prefs = Store::load(&dir);
+        assert_eq!(prefs.global(), None);
+        assert_eq!(prefs.item(Path::new(A)), Override::default());
+        assert_eq!(prefs.item(Path::new(B)), other);
+    }
+
+    #[test]
+    fn missing_confirmed_source_still_allows_reset_before_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let path = tmp.path().join("gone.glsl");
+        std::fs::write(&path, "saved").unwrap();
+        let (mut s, jobs) = fixture(&dir);
+        s.audio = AudioMode::Off;
+        s.audio_preferences
+            .save_item(
+                &path,
+                Override {
+                    audio: Some(AudioMode::SystemPlayback),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.draft_explicit = false;
+        s.report(Report {
+            id: 1,
+            restored: Some((
+                DisplayTarget::All,
+                Default::default(),
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                Default::default(),
+                path.clone(),
+            )),
+            ..Default::default()
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(s.available().is_none());
+        let key = path.to_str().unwrap();
+        assert!(item_view(&s, crate::appearance::kit(true, false)).is_some());
+        toggle(&mut s, key);
+        assert_eq!(
+            s.audio_editor.drafts[key].choices.audio,
+            Some(AudioMode::SystemPlayback)
+        );
+        save(&mut s, key, true);
+        assert_eq!(Store::load(&dir).item(&path), Override::default());
+        assert_eq!(
+            apply(&mut s, &jobs, key, true),
+            ["--all-displays", "--no-audio"]
+        );
+    }
+
+    #[test]
+    fn response_choices_have_contextual_accessible_names_and_keyboard_activation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, jobs) = fixture(&tmp.path().join("private"));
+        let mut rt = Runtime::new(
+            s,
+            |s, _| item_view(s, crate::appearance::kit(true, false)).unwrap(),
+            (760., 900.),
+            Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        let press = |rt: &mut Runtime<Settings>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+        };
+        press(&mut rt, Key::Tab);
+        assert_eq!(rt.presented_focus_key(), Some("shader-audio-overrides"));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.audio_editor.expanded.as_deref(), Some(A));
+        let tree = rt.accessibility_tree();
+        for response in ["Time response", "Visual response"] {
+            for option in ["Inherit", "Off", "On"] {
+                let name = format!("{response}: {option}");
+                assert!(rt.find(&format!("audio-{response}:{option}")).is_some());
+                assert!(
+                    tree.nodes.iter().any(|(_, n)| n.label() == Some(&name)),
+                    "missing {name}"
+                );
+            }
+        }
+        for _ in 0..16 {
+            press(&mut rt, Key::Tab);
+            if rt.presented_focus_key() == Some("audio-Time response:On") {
+                break;
+            }
+        }
+        assert_eq!(rt.presented_focus_key(), Some("audio-Time response:On"));
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.audio_editor.drafts[A].choices.time_reactive,
+            Some(true)
+        );
+        assert!(jobs.try_recv().is_err());
+    }
+}
+
+#[test]
+fn editing_browsing_saving_and_reset_never_queue_playback() {
+    use crate::{audio_preferences::Store, catalog::Listing};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("private");
+    let (worker, jobs) = std::sync::mpsc::sync_channel(4);
+    let mut s = Settings {
+        worker: Some(worker),
+        supports_wallpaper_audio: true,
+        audio_preferences: Store::load(&dir),
+        ..Default::default()
+    };
+    let (a, b) = ("/one/test.glsl", "/two/test.glsl");
+    s.refresh(std::sync::Arc::new(Listing {
+        files: vec![a.into(), b.into()],
+        ..Default::default()
+    }));
+    s.choose_shader(a.into());
+    s.audio = AudioMode::SystemPlayback;
+    let global = edit(&mut s, None);
+    global.choices.time_reactive = Some(true);
+    global.time = TextEdit::new("1001");
+    assert!(
+        global
+            .global(AudioMode::SystemPlayback, AudioRecipe::ShaderOnly)
+            .is_err()
+    );
+    global.time = TextEdit::new("255");
+    toggle(&mut s, a);
+    let draft = edit(&mut s, Some(a));
+    draft.choices.visual_reactive = Some(true);
+    draft.visual = TextEdit::new("0");
+    draft.glow = TextEdit::new("101");
+    save(&mut s, a, false);
+    assert!(!dir.exists());
+    edit(&mut s, Some(a)).glow = TextEdit::new("20");
+    save(&mut s, a, false);
+    let prefs = Store::load(&dir);
+    assert_eq!(prefs.global(), None);
+    assert_eq!(prefs.item(Path::new(a)).visual_strength_percent, Some(0));
+    s.choose_shader(b.into());
+    toggle(&mut s, b);
+    assert_eq!(
+        s.audio_editor.drafts[b].item().unwrap(),
+        Override::default()
+    );
+    save(&mut s, a, true);
+    assert_eq!(
+        s.audio_preferences
+            .item(Path::new(a))
+            .recipe_strength_percent,
+        Some(20)
+    );
+    s.choose_shader(a.into());
+    save(&mut s, a, true);
+    assert_eq!(Store::load(&dir).item(Path::new(a)), Override::default());
+    assert!(matches!(
+        jobs.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+}

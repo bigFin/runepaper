@@ -1,5 +1,7 @@
 mod appearance;
 mod archive_reset;
+mod audio_editor;
+mod audio_preferences;
 mod catalog;
 mod controller;
 mod displays;
@@ -12,6 +14,7 @@ mod lock_export;
 mod lock_still;
 mod login;
 mod playback_gate;
+mod preference_store;
 mod quiet;
 mod recovery;
 mod render_preferences;
@@ -166,6 +169,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let library = library.unwrap_or(data.join("papertoy/shaders"));
     let login = login::Login::discover(config, data)?;
     let folders = folders::Folders::load(&dir, &library);
+    let audio_preferences = audio_preferences::Store::load(&dir);
     let render_preferences = render_preferences::Store::load(&dir);
     let roots = folders.catalog_roots(Some(&library));
     let (catalog_tx, catalog_rx) = std::sync::mpsc::channel();
@@ -223,11 +227,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|w| w.policy)
                 .unwrap_or_default(),
             screensaver_settings: render_preferences.screensaver().into(),
+            // The pinned PaperToy adapter supports playback controls. Other
+            // engines must opt in; previews and still exports never do.
+            supports_wallpaper_audio: true,
+            audio_preferences,
             render_preferences,
             login,
             session_endpoint: Some(session_endpoint),
             ..Default::default()
         };
+        if let Some(global) = settings.audio_preferences.global() {
+            settings.load_audio(global);
+        }
         settings.send(controller::Action::LoadDraft);
         settings.lock_export.sender = preview_enabled.then_some(export_tx);
         settings

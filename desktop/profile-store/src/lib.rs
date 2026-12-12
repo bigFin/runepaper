@@ -128,6 +128,58 @@ impl AudioRecipe {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioControls {
+    pub time_reactive: bool,
+    pub time_strength_percent: u16,
+    pub visual_reactive: bool,
+    pub visual_strength_percent: u16,
+    pub recipe_strength_percent: u8,
+}
+
+impl Default for AudioControls {
+    fn default() -> Self {
+        Self {
+            time_reactive: false,
+            time_strength_percent: 135,
+            visual_reactive: false,
+            visual_strength_percent: 100,
+            recipe_strength_percent: 70,
+        }
+    }
+}
+
+impl AudioControls {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate_strengths(self) -> Result<(), &'static str> {
+        if self.time_strength_percent > 1000 || self.visual_strength_percent > 1000 {
+            return Err("Time and visual strengths must be between 0 and 1000%.");
+        }
+        if self.recipe_strength_percent > 100 {
+            return Err("Soft Glow strength must be between 0 and 100%.");
+        }
+        Ok(())
+    }
+
+    pub fn validate(self, audio: AudioMode, recipe: AudioRecipe) -> Result<(), &'static str> {
+        recipe.validate(audio)?;
+        self.validate_strengths()?;
+        if audio == AudioMode::Off && !self.is_default() {
+            return Err("Audio controls require System playback.");
+        }
+        if recipe != AudioRecipe::SoftGlow
+            && self.recipe_strength_percent != Self::default().recipe_strength_percent
+        {
+            return Err("Custom glow strength requires Soft Glow.");
+        }
+        Ok(())
+    }
+}
+
 /// A string always denotes one literal connector, even if its name is "all".
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -180,6 +232,8 @@ pub struct ConfirmedProfile {
     pub audio: AudioMode,
     #[serde(default, skip_serializing_if = "AudioRecipe::is_shader_only")]
     pub recipe: AudioRecipe,
+    #[serde(default, skip_serializing_if = "AudioControls::is_default")]
+    pub audio_controls: AudioControls,
     #[serde(default, skip_serializing_if = "RenderPreferences::is_default")]
     pub render: RenderPreferences,
     #[serde(default, skip_serializing_if = "OutputOverrides::is_empty")]
@@ -213,7 +267,7 @@ impl ConfirmedProfile {
             return Err("selected_output must name one output without NUL");
         }
         validate_brightness(self.brightness)?;
-        self.recipe.validate(self.audio)?;
+        self.audio_controls.validate(self.audio, self.recipe)?;
         self.render.validate()?;
         validate_overrides(&self.overrides)
     }

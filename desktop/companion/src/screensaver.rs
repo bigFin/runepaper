@@ -669,7 +669,37 @@ mod tests {
             "Quiet Off does not override Disabled"
         );
         set_enabled(&profile, true).unwrap();
-        assert!(attempt().unwrap().is_some());
+        let mut audio = crate::audio_preferences::Store::load(&profile);
+        audio
+            .save_global(crate::audio_preferences::Global {
+                audio: papertoy_profile_store::AudioMode::SystemPlayback,
+                recipe: papertoy_profile_store::AudioRecipe::SoftGlow,
+                ..Default::default()
+            })
+            .unwrap();
+        audio
+            .save_item(
+                &fallback,
+                crate::audio_preferences::Override {
+                    time_reactive: Some(true),
+                    visual_reactive: Some(true),
+                    recipe_strength_percent: Some(45),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let snapshot = File::create(profile.join(SNAPSHOT)).unwrap();
+        fs::write(profile.join(SNAPSHOT), "test").unwrap();
+        stamp(&snapshot, &fallback).unwrap();
+        let silent = attempt().unwrap().unwrap();
+        assert_eq!(
+            silent
+                .args
+                .iter()
+                .filter(|arg| arg.to_string_lossy().contains("audio"))
+                .collect::<Vec<_>>(),
+            [OsStr::new("--no-audio")]
+        );
 
         let marker = profile.join(ENABLED_FILENAME);
         fs::write(&marker, b"bad\n").unwrap();

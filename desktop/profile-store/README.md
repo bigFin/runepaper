@@ -20,6 +20,21 @@ selected_output = "DP-1"
 
 Audio is a launch preference, not stream telemetry. Missing `last_confirmed.audio` means **Off**, including all older profiles; loading does not migrate or rewrite them. **System playback** persists as `audio = "system-playback"` in `[last_confirmed]`. Saving Off omits the field again. Missing `last_confirmed.recipe` means **Shader only**, and saving Shader only omits that field. **Soft Glow** persists as `recipe = "soft-glow"` and requires `audio = "system-playback"`. Unknown modes or recipes, and a recipe paired with Off, require explicit recovery. An older strict reader preserves a file it cannot interpret.
 
+The optional v1 `[last_confirmed.audio_controls]` table records resolved wallpaper
+settings, not links to Library preferences. Restore and Retry use this snapshot.
+`time_reactive` and `visual_reactive` default to false. `time_strength_percent`
+and `visual_strength_percent` range from 0 to 1000 (defaults 135 and 100).
+`recipe_strength_percent` ranges from 0 to 100 (default 70). Strength alone
+never enables an effect. Off rejects any non-default controls; Shader only
+rejects non-default recipe strength. Default controls are omitted on save.
+
+The companion stores wallpaper defaults and sparse per-path overrides in
+`audio_preferences.toml`. Saving an override does not change `launcher.toml`
+or start capture. Reset removes the path entry. On Apply, the companion
+merges each field, resets inactive strengths to their defaults, and submits
+the result for confirmation. Without saved global defaults, Settings starts
+from the last confirmation, or Off if there is none.
+
 Phase 2 profiles have no render settings and read as **Native / Display rate** without migration or a write. A non-default confirmation can add the following optional table; either field can be omitted independently. Old strict readers reject and preserve a document containing this table rather than dropping settings. Restoring the defaults omits the table again.
 
 ```toml

@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Wallpaper intent only. The controller never reads this file on Restore or Retry.
+use crate::{
+    preference_store::{PreferenceStore, Preferences},
+    render_preferences::source_key,
+};
+use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, path::Path};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Global {
+    pub audio: AudioMode,
+    pub recipe: AudioRecipe,
+    pub controls: AudioControls,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Override {
+    pub audio: Option<AudioMode>,
+    pub recipe: Option<AudioRecipe>,
+    pub time_reactive: Option<bool>,
+    pub time_strength_percent: Option<u16>,
+    pub visual_reactive: Option<bool>,
+    pub visual_strength_percent: Option<u16>,
+    pub recipe_strength_percent: Option<u8>,
+}
+
+impl Override {
+    fn merge(self, base: AudioControls) -> AudioControls {
+        AudioControls {
+            time_reactive: self.time_reactive.unwrap_or(base.time_reactive),
+            time_strength_percent: self
+                .time_strength_percent
+                .unwrap_or(base.time_strength_percent),
+            visual_reactive: self.visual_reactive.unwrap_or(base.visual_reactive),
+            visual_strength_percent: self
+                .visual_strength_percent
+                .unwrap_or(base.visual_strength_percent),
+            recipe_strength_percent: self
+                .recipe_strength_percent
+                .unwrap_or(base.recipe_strength_percent),
+        }
+    }
+}
+
+pub fn resolve(global: Global, item: Override) -> (AudioMode, AudioRecipe, AudioControls) {
+    let audio = item.audio.unwrap_or(global.audio);
+    let defaults = AudioControls::default();
+    if audio == AudioMode::Off {
+        return (audio, AudioRecipe::ShaderOnly, defaults);
+    }
+    let recipe = item.recipe.unwrap_or(global.recipe);
+    let mut controls = item.merge(global.controls);
+    if recipe != AudioRecipe::SoftGlow {
+        controls.recipe_strength_percent = defaults.recipe_strength_percent;
+    }
+    if !controls.time_reactive {
+        controls.time_strength_percent = defaults.time_strength_percent;
+    }
+    if !controls.visual_reactive {
+        controls.visual_strength_percent = defaults.visual_strength_percent;
+    }
+    (audio, recipe, controls)
+}
+
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    version: u32,
+    global: Option<Global>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shaders: BTreeMap<String, Override>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            global: None,
+            shaders: BTreeMap::new(),
+        }
+    }
+}
+
+impl Preferences for Document {
+    const FILENAME: &'static str = "audio_preferences.toml";
+    fn validate(&self) -> io::Result<()> {
+        if self.version != 1 {
+            return Err(io::Error::other("Unsupported audio preferences version."));
+        }
+        if let Some(global) = self.global {
+            global
+                .controls
+                .validate_strengths()
+                .map_err(io::Error::other)?;
+        }
+        for (key, item) in &self.shaders {
+            if source_key(Path::new(key)).is_none() || *item == Override::default() {
+                return Err(io::Error::other(
+                    "Invalid shader path or empty audio override.",
+                ));
+            }
+            item.merge(Default::default())
+                .validate_strengths()
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+pub type Store = PreferenceStore<Document>;
+
+impl Store {
+    pub fn global(&self) -> Option<Global> {
+        self.prefs.global
+    }
+
+    pub fn item(&self, path: &Path) -> Override {
+        source_key(path)
+            .and_then(|key| self.prefs.shaders.get(key))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn save_item(&mut self, path: &Path, item: Override) -> Result<(), String> {
+        self.update_item(path, item, None)
+    }
+
+    pub fn save_global(&mut self, global: Global) -> Result<(), String> {
+        global.controls.validate_strengths()?;
+        self.save(|doc| doc.global = Some(global))
+    }
+
+    // Publish both layers together so a failed write cannot save just one.
+    pub fn save_with_item(
+        &mut self,
+        global: Global,
+        path: &Path,
+        item: Override,
+    ) -> Result<(), String> {
+        global.controls.validate_strengths()?;
+        self.update_item(path, item, Some(global))
+    }
+
+    fn update_item(
+        &mut self,
+        path: &Path,
+        item: Override,
+        global: Option<Global>,
+    ) -> Result<(), String> {
+        let key = source_key(path).ok_or("Invalid audio override path.")?;
+        item.merge(Default::default()).validate_strengths()?;
+        self.save(|doc| {
+            if let Some(global) = global {
+                doc.global = Some(global);
+            }
+            if item == Override::default() {
+                doc.shaders.remove(key);
+            } else {
+                doc.shaders.insert(key.into(), item);
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn sparse_overrides_follow_defaults_and_normalize_only_after_merging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        let file = dir.join(Document::FILENAME);
+        let a = Path::new("/one/Same.glsl");
+        let b = Path::new("/two/Same.glsl");
+        let mut store = Store::load(&dir);
+        assert_eq!(
+            resolve(store.global().unwrap_or_default(), store.item(a)),
+            (
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                AudioControls::default()
+            )
+        );
+        let mut global = Global {
+            audio: AudioMode::SystemPlayback,
+            recipe: AudioRecipe::SoftGlow,
+            controls: AudioControls {
+                time_reactive: true,
+                time_strength_percent: 222,
+                visual_reactive: false,
+                visual_strength_percent: 350,
+                recipe_strength_percent: 43,
+            },
+        };
+        store.save_global(global).unwrap();
+        let mut stale = Store::load(&dir);
+        let item = Override {
+            recipe: Some(AudioRecipe::ShaderOnly),
+            time_reactive: Some(false),
+            visual_reactive: Some(true),
+            ..Default::default()
+        };
+        store.save_item(a, item).unwrap();
+        assert!(stale.save_item(b, item).is_err());
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut store = Store::load(&dir);
+        assert_eq!(store.item(a), item);
+        assert_eq!(
+            resolve(global, store.item(a)),
+            (
+                AudioMode::SystemPlayback,
+                AudioRecipe::ShaderOnly,
+                AudioControls {
+                    visual_reactive: true,
+                    visual_strength_percent: 350,
+                    ..Default::default()
+                }
+            )
+        );
+        assert_eq!(resolve(global, store.item(b)).2.time_strength_percent, 222);
+        assert_eq!(
+            resolve(
+                global,
+                Override {
+                    audio: Some(AudioMode::Off),
+                    ..item
+                }
+            ),
+            (
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                AudioControls::default()
+            )
+        );
+        store.save_item(a, Override::default()).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("shaders"));
+        global.controls.time_strength_percent = 999;
+        store.save_global(global).unwrap();
+        let store = Store::load(&dir);
+        for path in [a, b] {
+            let (_, recipe, controls) = resolve(store.global().unwrap(), store.item(path));
+            assert_eq!(recipe, AudioRecipe::SoftGlow);
+            assert_eq!(controls.time_strength_percent, 999);
+            assert_eq!(controls.recipe_strength_percent, 43);
+        }
+    }
+
+    #[test]
+    fn invalid_preferences_are_not_silently_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        crate::controller::private_dir(&dir).unwrap();
+        let file = dir.join(Document::FILENAME);
+        for bad in [
+            "version=2",
+            "version=1\nunknown=true",
+            "version=1\n[shaders.'/test']\ntime_strength_percent=1001",
+            "version=1\n[shaders.'relative']\ntime_reactive=true",
+            "version=1\n[shaders.'/test']\nmic=true",
+        ] {
+            fs::write(&file, bad).unwrap();
+            let mut store = Store::load(&dir);
+            assert!(store.error().is_some());
+            assert!(store.save_global(Global::default()).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), bad);
+        }
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(papertoy_profile_store::MAX_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(Store::load(&dir).error().unwrap().contains("8 MiB"));
+    }
+}

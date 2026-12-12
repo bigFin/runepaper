@@ -1,11 +1,11 @@
 //! Local render intent. No source bytes, renderer state, or launcher revisions.
-use papertoy_profile_store::{MAX_DOCUMENT_BYTES, MAX_IDENTIFIER_BYTES, RenderPreferences};
+use papertoy_profile_store::{MAX_IDENTIFIER_BYTES, RenderPreferences};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    fs::File,
+    io,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
 
@@ -168,7 +168,7 @@ const FILENAME: &str = "render-preferences.toml";
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+pub(crate) struct Document {
     version: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shaders: BTreeMap<String, RenderPreferences>,
@@ -192,11 +192,10 @@ impl Default for Document {
     }
 }
 
-#[derive(Default)]
-pub struct Store {
-    dir: PathBuf,
-    prefs: Document,
-    error: Option<String>,
+pub(crate) type Store = crate::preference_store::PreferenceStore<Document>;
+
+fn read(path: &Path) -> io::Result<Document> {
+    crate::preference_store::read(path)
 }
 
 pub fn source_key(path: &Path) -> Option<&str> {
@@ -204,52 +203,34 @@ pub fn source_key(path: &Path) -> Option<&str> {
         .filter(|s| path.is_absolute() && s.len() <= MAX_IDENTIFIER_BYTES && !s.contains('\0'))
 }
 
-fn read(path: &Path) -> io::Result<Document> {
-    // Never follow a link or block on a FIFO, even if the entry changed after
-    // opening the profile directory.
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Document::default()),
-        Err(e) => return Err(e),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    let mut text = String::new();
-    file.take(MAX_DOCUMENT_BYTES as u64 + 1)
-        .read_to_string(&mut text)?;
-    if text.len() > MAX_DOCUMENT_BYTES {
-        return Err(io::Error::other("file exceeds 8 MiB"));
-    }
-    let doc: Document = toml::from_str(&text).map_err(io::Error::other)?;
-    if doc.version != VERSION {
-        return Err(io::Error::other(format!(
-            "unsupported version {}",
-            doc.version
-        )));
-    }
-    for (key, prefs) in &doc.shaders {
-        if source_key(Path::new(key)).is_none() || *prefs == RenderPreferences::default() {
-            return Err(io::Error::other(
-                "invalid source path or empty recommendation",
-            ));
+impl crate::preference_store::Preferences for Document {
+    const FILENAME: &'static str = FILENAME;
+    fn validate(&self) -> io::Result<()> {
+        if self.version != VERSION {
+            return Err(io::Error::other(format!(
+                "unsupported version {}",
+                self.version
+            )));
         }
-        prefs.validate().map_err(io::Error::other)?;
+        for (key, prefs) in &self.shaders {
+            if source_key(Path::new(key)).is_none() || *prefs == RenderPreferences::default() {
+                return Err(io::Error::other(
+                    "invalid source path or empty recommendation",
+                ));
+            }
+            prefs.validate().map_err(io::Error::other)?;
+        }
+        if let Some(wallpaper) = self.wallpaper {
+            wallpaper.defaults.validate().map_err(io::Error::other)?;
+        }
+        if let Some(screensaver) = self.screensaver {
+            screensaver.defaults.validate().map_err(io::Error::other)?;
+        }
+        if let Some(still) = self.lock_still {
+            still.validate()?;
+        }
+        Ok(())
     }
-    if let Some(wallpaper) = doc.wallpaper {
-        wallpaper.defaults.validate().map_err(io::Error::other)?;
-    }
-    if let Some(screensaver) = doc.screensaver {
-        screensaver.defaults.validate().map_err(io::Error::other)?;
-    }
-    if let Some(still) = doc.lock_still {
-        still.validate()?;
-    }
-    Ok(doc)
 }
 
 /// Resolve preferences from the same validated, open profile directory as the
@@ -266,34 +247,6 @@ pub fn screensaver_from_dir(dir: &File, key: Option<&Path>) -> io::Result<Render
 }
 
 impl Store {
-    pub fn load(dir: &Path) -> Self {
-        let path = dir.join(FILENAME);
-        let result = match crate::controller::prepare_private_dir(dir, false) {
-            Ok(()) => read(&path),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Document::default()),
-            Err(e) => Err(e),
-        };
-        let (prefs, error) = match result {
-            Ok(prefs) => (prefs, None),
-            Err(e) => (
-                Document::default(),
-                Some(format!(
-                    "Cannot load {}: {e}. Fix the render preferences file and restart PaperToy.",
-                    path.display()
-                )),
-            ),
-        };
-        Self {
-            dir: dir.into(),
-            prefs,
-            error,
-        }
-    }
-
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
     pub fn recommendation(&self, path: &Path) -> RenderPreferences {
         source_key(path)
             .and_then(|key| self.prefs.shaders.get(key))
@@ -346,66 +299,6 @@ impl Store {
         let prefs = LockStill { resolution };
         prefs.validate().map_err(|err| err.to_string())?;
         self.save(|doc| doc.lock_still = Some(prefs))
-    }
-
-    fn save(&mut self, edit: impl FnOnce(&mut Document)) -> Result<(), String> {
-        if let Some(err) = &self.error {
-            return Err(err.clone());
-        }
-        let mut next = self.prefs.clone();
-        edit(&mut next);
-        let path = self.dir.join(FILENAME);
-        let mut replaced = false;
-        let result = (|| -> io::Result<()> {
-            crate::controller::private_dir(&self.dir)?;
-            let directory = File::open(&self.dir)?;
-            // Use the same write lock as the launcher. Never overwrite another
-            // controller's changes or a now-unsupported document.
-            directory.try_lock().map_err(io::Error::from)?;
-            let result = (|| {
-                if read(&path)? != self.prefs {
-                    return Err(io::Error::other(
-                        "preferences changed outside this window; restart PaperToy to reload them",
-                    ));
-                }
-                if next == self.prefs {
-                    return Ok(());
-                }
-                let text = toml::to_string(&next).map_err(io::Error::other)?;
-                if text.len() > MAX_DOCUMENT_BYTES {
-                    return Err(io::Error::other("document exceeds 8 MiB"));
-                }
-                let mut staging =
-                    tempfile::NamedTempFile::with_prefix_in(".render-preferences-", &self.dir)?;
-                staging.write_all(text.as_bytes())?;
-                staging.as_file().sync_all()?;
-                staging.persist(&path)?;
-                replaced = true;
-                directory.sync_all()
-            })();
-            // A renderer fork can briefly inherit the descriptor, so closing
-            // this copy alone does not necessarily release the lock.
-            let _ = directory.unlock();
-            result
-        })();
-        match result {
-            Ok(()) => {
-                self.prefs = next;
-                Ok(())
-            }
-            Err(e) if replaced => {
-                let message = format!(
-                    "Replaced {}, but could not sync its directory: {e}. Restart PaperToy to reload the visible file.",
-                    path.display()
-                );
-                self.error = Some(message.clone());
-                Err(message)
-            }
-            Err(e) => Err(format!(
-                "Cannot save {}: {e}. No replacement made.",
-                path.display()
-            )),
-        }
     }
 }
 

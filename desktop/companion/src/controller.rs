@@ -8,8 +8,8 @@ use crate::{
     wire::{self, Renderer},
 };
 use papertoy_profile_store::{
-    self as store, AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget, OutputOverrides,
-    RenderPreferences, SavedProfile, StoreError,
+    self as store, AudioControls, AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget,
+    OutputOverrides, RenderPreferences, SavedProfile, StoreError,
 };
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -45,6 +45,7 @@ pub enum Action {
         RenderPreferences,
         AudioMode,
         AudioRecipe,
+        AudioControls,
         OutputOverrides,
         u8,
     ),
@@ -158,6 +159,7 @@ type RestoredDraft = (
     RenderPreferences,
     AudioMode,
     AudioRecipe,
+    AudioControls,
     OutputOverrides,
     PathBuf,
 );
@@ -430,6 +432,7 @@ impl Controller {
             profile.render,
             profile.audio,
             profile.recipe,
+            profile.audio_controls,
             profile.overrides.clone(),
             PathBuf::from(&profile.shader_path),
         ));
@@ -653,7 +656,16 @@ impl Controller {
             }
             Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
             Action::SetScreensaverEnabled(enabled) => self.set_screensaver_enabled(enabled),
-            Action::Apply(shader, output, render, audio, recipe, overrides, brightness) => {
+            Action::Apply(
+                shader,
+                output,
+                render,
+                audio,
+                recipe,
+                audio_controls,
+                overrides,
+                brightness,
+            ) => {
                 let gate = self.playback_gate()?;
                 if self.recovery {
                     return Err("Profile needs recovery. Inspect the file, then Retry.".into());
@@ -661,7 +673,7 @@ impl Controller {
                 if matches!(&output, DisplayTarget::Named(name) if !wire::valid_output(name)) {
                     return Err("Expected one literal output name.".into());
                 }
-                recipe.validate(audio)?;
+                audio_controls.validate(audio, recipe)?;
                 store::validate_brightness(brightness)?;
                 render.validate()?;
                 store::validate_overrides(&overrides)?;
@@ -701,6 +713,7 @@ impl Controller {
                     brightness,
                     audio,
                     recipe,
+                    audio_controls,
                     render,
                     overrides,
                 };
@@ -958,6 +971,7 @@ impl Controller {
                     && r.overrides != c.profile.overrides)
                 || r.audio != c.profile.audio
                 || r.recipe != c.profile.recipe
+                || r.audio_controls != c.profile.audio_controls
         });
         if restart {
             self.renderer.take();

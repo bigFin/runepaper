@@ -133,6 +133,10 @@ pub struct Settings {
     pub editing_name: Option<String>,
     pub audio: AudioMode,
     pub recipe: AudioRecipe,
+    pub supports_wallpaper_audio: bool,
+    pub audio_preferences: crate::audio_preferences::Store,
+    pub audio_draft: crate::audio_editor::Draft,
+    pub audio_editor: crate::audio_editor::Editor,
     pub(super) preference_draft: PreferenceDraftState,
     pub(super) listing: Arc<Listing>,
     pub tidelines_still: Option<rune::Pixels>,
@@ -685,7 +689,7 @@ impl Settings {
         {
             self.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
         }
-        if let Some((target, prefs, audio, recipe, overrides, shader)) = r.restored {
+        if let Some((target, prefs, audio, recipe, controls, overrides, shader)) = r.restored {
             if !self.preference_edited(Preference::Target) {
                 self.output = Some(target);
             }
@@ -699,9 +703,14 @@ impl Settings {
                 self.editing_name = None;
                 self.override_drafts = overrides.into_iter().map(|(n, p)| (n, p.into())).collect();
             }
-            if !self.preference_edited(Preference::Audio) {
-                self.audio = audio;
-                self.recipe = recipe;
+            if self.audio_preferences.global().is_none()
+                && !self.preference_edited(Preference::Audio)
+            {
+                self.load_audio(crate::audio_preferences::Global {
+                    audio,
+                    recipe,
+                    controls,
+                });
             }
             if !self.draft_explicit {
                 self.reset_preview();
@@ -744,7 +753,7 @@ impl Settings {
             self.send(Action::UseAsScreensaver(path));
         }
     }
-    fn apply(&mut self, _: &mut Tx) {
+    pub(super) fn apply(&mut self, _: &mut Tx) {
         // Bootstrap must observe the saved revision before any draft is submitted.
         if self.pending()
             || self.generation == 0
@@ -765,7 +774,7 @@ impl Settings {
         let Some(shader) = shader else {
             return;
         };
-        let Some(output) = &self.output else {
+        let Some(output) = self.output.clone() else {
             self.status("Choose All Displays or a named display.".into());
             return;
         };
@@ -808,15 +817,24 @@ impl Settings {
         let global = policy.resolve(defaults, recommendation);
         // All Displays forwards the sparse overrides to the renderer. A
         // single connector gets the same precedence through its startup args.
-        let effective = match output {
+        let effective = match &output {
             DisplayTarget::Named(name) => overrides
                 .get(name)
                 .map_or(global, |p| crate::render_preferences::layer(global, *p)),
             DisplayTarget::All => global,
         };
-        // If there is nothing new to store, keep the legacy initialization
-        // path. Otherwise save the *raw* UI defaults before queuing an Apply
-        // that could confirm different effective values (including on Retry).
+        // Save the raw defaults separately from the resolved Apply snapshot.
+        let (audio, recipe, controls) = if self.supports_wallpaper_audio {
+            match self.save_audio_for_apply() {
+                Ok(value) => value,
+                Err(error) => {
+                    self.status(error);
+                    return;
+                }
+            }
+        } else {
+            (AudioMode::Off, AudioRecipe::ShaderOnly, Default::default())
+        };
         let wallpaper = Wallpaper { policy, defaults };
         let saved = self.render_preferences.wallpaper();
         if (saved.is_some() || policy != Policy::default() || effective != defaults)
@@ -827,13 +845,7 @@ impl Settings {
             return;
         }
         self.send(Action::Apply(
-            shader,
-            output.clone(),
-            effective,
-            self.audio,
-            self.recipe,
-            overrides,
-            brightness,
+            shader, output, effective, audio, recipe, controls, overrides, brightness,
         ));
     }
     pub fn ready(&mut self) {
@@ -932,6 +944,7 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
                 .color(k.c.text_base),
         )
         .child(recipes)
+        .child(crate::audio_editor::global_view(s, k))
 }
 
 fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
@@ -1261,7 +1274,8 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .min_w(0.)
         .gap(space::S1)
         .child(shader_list)
-        .children(crate::shader_preferences::view(s, k));
+        .children(crate::shader_preferences::view(s, k))
+        .children(crate::audio_editor::item_view(s, k));
     library = library.child(if wide_library {
         row()
             .w_full()
@@ -1459,8 +1473,8 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .child(crate::screensaver_settings::view(s, k))
         .child(crate::lock_export::settings(s, k))
         .child(brightness)
-        .child(section().child(heading("Audio")).child(audio_controls(s, k))
-            .child(caption("System playback uses output audio, never a microphone. Capture may be unavailable.")))
+        .children(s.supports_wallpaper_audio.then(|| section().child(heading("Audio")).child(audio_controls(s, k))
+            .child(caption("These defaults apply unless a shader overrides them. System playback uses output audio, never a microphone. Capture may be unavailable."))))
         .child(startup);
     let content = if s.page == Page::Library {
         library.w_full().min_w(0.).px(gutter).py(space::S3)
@@ -1476,6 +1490,14 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .child(content)
     };
     let target = s.output.as_ref().map_or("None", DisplayTarget::label);
+    let audio_summary = if s.supports_wallpaper_audio {
+        match s.draft_audio_mode() {
+            AudioMode::Off => " · Audio: Off",
+            AudioMode::SystemPlayback => " · Audio: System playback",
+        }
+    } else {
+        ""
+    };
     let mut draft = col()
         .gap(space::S1)
         .child(
@@ -1485,7 +1507,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .color(k.c.text_base),
         )
         .child(caption(&format!(
-            "Display: {target} · Brightness: {}%",
+            "Display: {target} · Brightness: {}%{audio_summary}",
             s.brightness.0.text
         )));
     if let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none()) {
@@ -1566,6 +1588,118 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn engine_without_audio_ignores_saved_playback_overrides() {
+        use crate::audio_preferences::{Override, Store};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let path = PathBuf::from("/music.glsl");
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            generation: 1,
+            worker: Some(worker),
+            output: Some(DisplayTarget::All),
+            confirmed_shader: Some(path.clone()),
+            supports_wallpaper_audio: false,
+            audio_preferences: Store::load(&dir),
+            ..Default::default()
+        };
+        let item = Override {
+            audio: Some(AudioMode::SystemPlayback),
+            time_reactive: Some(true),
+            ..Default::default()
+        };
+        s.audio_preferences.save_item(&path, item).unwrap();
+        s.apply(&mut Tx::default());
+        let Job(
+            _,
+            Action::Apply(_, _, _, AudioMode::Off, AudioRecipe::ShaderOnly, controls, _, _),
+            _,
+        ) = jobs.try_recv().unwrap()
+        else {
+            panic!("expected silent Apply")
+        };
+        assert_eq!(controls, papertoy_profile_store::AudioControls::default());
+        assert_eq!(Store::load(&dir).item(&path), item);
+        assert!(Store::load(&dir).global().is_none());
+    }
+
+    #[test]
+    fn apply_saves_raw_audio_defaults_but_sends_the_resolved_values() {
+        use crate::audio_preferences::{Global, Override, Store};
+        use papertoy_profile_store::AudioControls;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            worker: Some(worker),
+            supports_wallpaper_audio: true,
+            audio_preferences: Store::load(&dir),
+            ..Default::default()
+        };
+        let path = PathBuf::from("/music.glsl");
+        let global = Global {
+            audio: AudioMode::SystemPlayback,
+            recipe: AudioRecipe::SoftGlow,
+            controls: AudioControls {
+                time_reactive: true,
+                time_strength_percent: 200,
+                ..Default::default()
+            },
+        };
+        let report = || Report {
+            id: 1,
+            restored: Some((
+                DisplayTarget::All,
+                Default::default(),
+                global.audio,
+                global.recipe,
+                global.controls,
+                Default::default(),
+                path.clone(),
+            )),
+            ..Default::default()
+        };
+        s.generation = 1;
+        s.report(report());
+        assert_eq!(s.audio_draft.global(s.audio, s.recipe).unwrap(), global);
+        s.audio_preferences
+            .save_item(
+                &path,
+                Override {
+                    recipe_strength_percent: Some(25),
+                    time_strength_percent: Some(50),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+        s.apply(&mut Tx::default());
+        let Job(_, Action::Apply(ShaderSource::Confirmed, _, _, audio, recipe, controls, _, _), _) =
+            jobs.try_recv().unwrap()
+        else {
+            panic!("expected Apply")
+        };
+        assert_eq!((audio, recipe), (global.audio, global.recipe));
+        assert_eq!(controls.recipe_strength_percent, 25);
+        assert_eq!(controls.time_strength_percent, 50);
+        assert_eq!(Store::load(&dir).global(), Some(global));
+        let mut fresh = Settings {
+            supports_wallpaper_audio: true,
+            audio_preferences: Store::load(&dir),
+            generation: 1,
+            ..Default::default()
+        };
+        fresh.load_audio(fresh.audio_preferences.global().unwrap());
+        let mut restored = report();
+        restored.restored.as_mut().unwrap().4 = controls;
+        fresh.report(restored);
+        assert_eq!(
+            fresh.audio_draft.global(fresh.audio, fresh.recipe).unwrap(),
+            global
+        );
+    }
+
     #[test]
     fn library_cue_follows_the_confirmed_shader() {
         let mut s = Settings {
@@ -1961,6 +2095,7 @@ mod tests {
                 AudioMode::Off,
                 AudioRecipe::ShaderOnly,
                 Default::default(),
+                Default::default(),
                 "/B.glsl".into(),
             )),
             restored_brightness: Some(100),
@@ -2003,6 +2138,7 @@ mod tests {
                 prefs,
                 AudioMode::Off,
                 AudioRecipe::ShaderOnly,
+                Default::default(),
                 Default::default(),
                 "/saved.glsl".into(),
             )),
@@ -2051,6 +2187,7 @@ mod tests {
                 AudioMode::Off,
                 AudioRecipe::ShaderOnly,
                 Default::default(),
+                Default::default(),
                 "/saved.glsl".into(),
             )),
             ..Default::default()
@@ -2081,6 +2218,7 @@ mod tests {
             Default::default(),
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
+            Default::default(),
             Default::default(),
             40,
         ));
@@ -2125,7 +2263,7 @@ mod tests {
                 .or_default()
                 .quality = Quality::Economy;
             s.apply(&mut Tx::default());
-            let Job(_, Action::Apply(_, DisplayTarget::All, global, _, _, overrides, _), _) =
+            let Job(_, Action::Apply(_, DisplayTarget::All, global, _, _, _, overrides, _), _) =
                 rx.try_recv().unwrap()
             else {
                 panic!("expected Apply on All Displays")
@@ -2166,7 +2304,8 @@ mod tests {
         s.override_drafts.entry("DP-1".into()).or_default().quality = Quality::Economy;
         s.override_drafts.entry("DP-2".into()).or_default();
         s.apply(&mut Tx::default());
-        let Job(_, Action::Apply(_, _, effective, _, _, overrides, _), _) = rx.try_recv().unwrap()
+        let Job(_, Action::Apply(_, _, effective, _, _, _, overrides, _), _) =
+            rx.try_recv().unwrap()
         else {
             panic!("expected Apply")
         };
@@ -2276,12 +2415,13 @@ mod tests {
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
             Default::default(),
+            Default::default(),
             100,
         ));
         s.draft = Some("/second".into());
         s.send(Action::Retry);
         assert!(
-            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,100),0)) if p==std::path::Path::new("/first"))
+            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,_,100),0)) if p==std::path::Path::new("/first"))
         );
         assert!(rx.try_recv().is_err());
         s.report(Report {

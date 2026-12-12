@@ -19,6 +19,92 @@ fn quiet_fixture(root: &Path) -> Controller {
 }
 
 #[test]
+fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
+    use crate::audio_preferences::{Global, Override, Store, resolve};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("music.glsl");
+    fs::write(&path, "music").unwrap();
+    let mut c = quiet_fixture(root);
+    let mut prefs = Store::load(&c.dir);
+    let global = Global {
+        audio: AudioMode::SystemPlayback,
+        recipe: AudioRecipe::SoftGlow,
+        controls: AudioControls {
+            time_reactive: true,
+            visual_reactive: true,
+            ..Default::default()
+        },
+    };
+    prefs.save_global(global).unwrap();
+    let mut item = Override {
+        visual_strength_percent: Some(205),
+        recipe_strength_percent: Some(44),
+        ..Default::default()
+    };
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let mut pid = String::new();
+    for (id, glow) in [(2, 44), (3, 45)] {
+        item.recipe_strength_percent = Some(glow);
+        prefs.save_item(&path, item).unwrap();
+        let (mode, recipe, controls) = resolve(global, prefs.item(&path));
+        c.work(Job(
+            id,
+            Action::Apply(
+                ShaderSource::Library(path.clone()),
+                DisplayTarget::All,
+                Default::default(),
+                mode,
+                recipe,
+                controls,
+                Default::default(),
+                100,
+            ),
+            0,
+        ))
+        .unwrap();
+        let next = fs::read_to_string(root.join("pid")).unwrap();
+        assert_ne!(pid, next, "strength-only change must restart");
+        pid = next;
+        let saved = store::load(&c.dir).unwrap().unwrap();
+        assert_eq!(saved.profile.audio_controls, controls);
+        let witness = crate::recovery::Intent::new(Some(&saved), &saved.profile).unwrap();
+        let mut other = saved.clone();
+        other.profile.audio_controls.recipe_strength_percent += 1;
+        assert!(witness.check(Some(&other)).is_err());
+    }
+    let expected = "--all-displays --audio-reactive --audio-time-reactive --audio-time-strength 1.35 --audio-visual-reactive --audio-visual-strength 2.05 --audio-recipe soft-glow --audio-recipe-strength 0.45";
+    let argv = || {
+        fs::read_to_string(root.join("argv"))
+            .unwrap()
+            .replace('\n', " ")
+    };
+    assert_eq!(argv(), expected);
+    drop(c);
+    prefs.save_global(Global::default()).unwrap();
+    prefs
+        .save_item(
+            &path,
+            Override {
+                audio: Some(AudioMode::Off),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    let mut c = quiet_fixture(root);
+    fs::write(root.join("absent"), "").unwrap();
+    c.work(Job(4, Action::Restore, 0)).unwrap();
+    assert!(c.renderer.is_none());
+    assert_eq!(argv(), expected);
+    fs::remove_file(root.join("absent")).unwrap();
+    fs::remove_file(root.join("argv")).unwrap();
+    c.work(Job(5, Action::Retry, 0)).unwrap();
+    assert!(c.renderer.is_some());
+    assert_eq!(argv(), expected);
+}
+
+#[test]
 fn quiet_persists_without_a_confirmed_profile() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -45,7 +131,8 @@ fn quiet_saves_before_teardown_and_exit_requires_explicit_resume() {
     let dir = c.dir.clone();
     private_dir(&dir).unwrap();
     let disk = dir.join(store::PROFILE_FILENAME);
-    let saved = seed("'test-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    let saved = seed("'test-output'")
+        + "audio = 'system-playback'\nrecipe = 'soft-glow'\n[last_confirmed.audio_controls]\ntime_reactive=true\nrecipe_strength_percent=45\n";
     fs::write(&disk, &saved).unwrap();
     let (jobs, incoming) = mpsc::channel();
     let (reports, responses) = mpsc::channel();
@@ -55,6 +142,11 @@ fn quiet_saves_before_teardown_and_exit_requires_explicit_resume() {
         responses.recv_timeout(Duration::from_secs(5)).unwrap()
     };
     assert!(step(1, Action::Restore, 0).playback == Playback::Running);
+    assert!(
+        fs::read_to_string(root.join("argv"))
+            .unwrap()
+            .contains("--audio-time-reactive")
+    );
     let pid = fs::read_to_string(root.join("pid")).unwrap();
     let process = Path::new("/proc").join(&pid);
     let unchanged = step(2, Action::SetQuiet(false), 0);
@@ -103,6 +195,7 @@ fn quiet_restart_loads_draft_and_clears_parked_retry_instead_of_replaying_it() {
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
             Default::default(),
+            Default::default(),
             100,
         )
     };
@@ -127,7 +220,7 @@ fn quiet_restart_loads_draft_and_clears_parked_retry_instead_of_replaying_it() {
         assert_eq!(c.quiet(), Quiet::On);
         c.work(Job(1, startup, 0)).unwrap();
         assert_eq!(
-            c.restored.take().unwrap().5,
+            c.restored.take().unwrap().6,
             Path::new("/missing/seed.glsl")
         );
         assert_eq!(c.restored_brightness, Some(27));
@@ -363,6 +456,7 @@ fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() 
             audio,
             AudioRecipe::ShaderOnly,
             Default::default(),
+            Default::default(),
             store::FULL_BRIGHTNESS,
         )
     };
@@ -483,6 +577,7 @@ fn gate_precedes_apply_validation_and_restore_but_not_draft_reads() {
             Default::default(),
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
+            Default::default(),
             Default::default(),
             store::FULL_BRIGHTNESS,
         )
@@ -606,6 +701,7 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 old.profile.render,
                 old.profile.audio,
                 old.profile.recipe,
+                old.profile.audio_controls,
                 old.profile.overrides.clone(),
                 candidate.profile.brightness,
             ),
@@ -715,6 +811,7 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                     old.profile.render,
                     old.profile.audio,
                     old.profile.recipe,
+                    old.profile.audio_controls,
                     old.profile.overrides.clone(),
                     candidate.profile.brightness,
                 ),
@@ -822,6 +919,7 @@ fn missing_finalize_reply_leaves_one_save_and_requires_explicit_retry() {
                 AudioMode::Off,
                 AudioRecipe::ShaderOnly,
                 Default::default(),
+                Default::default(),
                 store::FULL_BRIGHTNESS,
             ),
             0,
@@ -914,6 +1012,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         AudioMode::SystemPlayback,
         AudioRecipe::ShaderOnly,
         Default::default(),
+        Default::default(),
         100,
     );
     assert!(
@@ -969,6 +1068,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         Default::default(),
         AudioMode::Off,
         AudioRecipe::ShaderOnly,
+        Default::default(),
         Default::default(),
         100,
     );
@@ -1093,6 +1193,7 @@ fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
                 AudioMode::SystemPlayback,
                 AudioRecipe::ShaderOnly,
                 Default::default(),
+                Default::default(),
                 100,
             )
         };
@@ -1128,6 +1229,7 @@ fn witness_conflict_discards_a_parked_apply_before_reinspection() {
         Default::default(),
         AudioMode::SystemPlayback,
         AudioRecipe::ShaderOnly,
+        Default::default(),
         Default::default(),
         100,
     );
@@ -1222,6 +1324,7 @@ fn unreadable_recovery_witness_fails_closed_before_restore_or_apply() {
         Default::default(),
         AudioMode::SystemPlayback,
         AudioRecipe::ShaderOnly,
+        Default::default(),
         Default::default(),
         100,
     );
@@ -1696,6 +1799,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
         AudioMode::Off,
         AudioRecipe::ShaderOnly,
         Default::default(),
+        Default::default(),
         27,
     );
     assert!(c.work(Job(4, apply, 0)).unwrap().contains("revision 8"));
@@ -1725,7 +1829,7 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
             .contains("Restored seed")
     );
     assert_eq!(
-        c.restored.take().unwrap().5,
+        c.restored.take().unwrap().6,
         Path::new("/missing/seed.glsl")
     );
     let apply = |brightness| {
@@ -1735,6 +1839,7 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
             Default::default(),
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
+            Default::default(),
             Default::default(),
             brightness,
         )
@@ -1847,6 +1952,7 @@ fn parked_apply_retry_checks_the_whole_prior_record_before_launch() {
         AudioMode::Off,
         AudioRecipe::ShaderOnly,
         Default::default(),
+        Default::default(),
         store::FULL_BRIGHTNESS,
     );
     assert!(c.work(Job(2, apply, 0)).unwrap().contains("Waiting"));
@@ -1926,6 +2032,7 @@ fn same_revision_save_conflict_does_not_adopt_the_winner() {
                 Default::default(),
                 AudioMode::Off,
                 AudioRecipe::ShaderOnly,
+                Default::default(),
                 Default::default(),
                 brightness,
             )
@@ -2008,6 +2115,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
                 prefs,
                 audio,
                 AudioRecipe::ShaderOnly,
+                Default::default(),
                 Default::default(),
                 store::FULL_BRIGHTNESS,
             ),
@@ -2134,6 +2242,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
             render,
             AudioMode::Off,
             AudioRecipe::SoftGlow,
+            Default::default(),
             Default::default(),
             store::FULL_BRIGHTNESS,
         ),

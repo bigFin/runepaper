@@ -178,9 +178,60 @@ fn profile(name: &str) -> ConfirmedProfile {
         selected_output: DisplayTarget::Named("DP-2".into()),
         audio: AudioMode::Off,
         recipe: AudioRecipe::ShaderOnly,
+        audio_controls: Default::default(),
         render: Default::default(),
         overrides: Default::default(),
     }
+}
+
+#[test]
+fn resolved_audio_round_trip_and_invalid_combinations() {
+    let tmp = tempdir().unwrap();
+    let mut p = profile("audio");
+    save_confirmed(tmp.path(), None, &p).unwrap();
+    let path = tmp.path().join(PROFILE_FILENAME);
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains("audio_controls")
+    );
+    let old = load(tmp.path()).unwrap().unwrap();
+    assert_eq!(old.profile.audio_controls, AudioControls::default());
+    p.audio_controls.time_strength_percent = 0;
+    assert!(p.validate().is_err());
+    p.audio_controls.time_reactive = true;
+    p.audio_controls.visual_reactive = true;
+    assert!(p.validate().is_err());
+    p.audio = AudioMode::SystemPlayback;
+    p.audio_controls.recipe_strength_percent = 100;
+    assert!(p.validate().is_err());
+    p.recipe = AudioRecipe::SoftGlow;
+    p.audio_controls.visual_strength_percent = 1000;
+    save_confirmed(tmp.path(), Some(&old), &p).unwrap();
+    assert_eq!(load(tmp.path()).unwrap().unwrap().profile, p);
+    let c = p.audio_controls;
+    for bad in [
+        AudioControls {
+            time_strength_percent: 1001,
+            ..c
+        },
+        AudioControls {
+            visual_strength_percent: 1001,
+            ..c
+        },
+        AudioControls {
+            recipe_strength_percent: 101,
+            ..c
+        },
+    ] {
+        p.audio_controls = bad;
+        assert!(p.validate().is_err());
+    }
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("time_reactive =", "unknown =");
+    fs::write(path, text).unwrap();
+    assert!(load(tmp.path()).is_err());
 }
 
 #[test]

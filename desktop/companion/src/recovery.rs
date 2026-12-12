@@ -144,6 +144,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
         brightness,
         audio,
         recipe,
+        audio_controls,
         render,
         overrides,
     } = profile;
@@ -177,6 +178,16 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
     for (name, prefs) in overrides {
         text(&mut h, name);
         preferences(&mut h, *prefs);
+    }
+    // Keep existing v1 recovery witnesses valid for default controls.
+    if *audio_controls != Default::default() {
+        h.update(&[
+            audio_controls.time_reactive as u8,
+            audio_controls.visual_reactive as u8,
+            audio_controls.recipe_strength_percent,
+        ]);
+        h.update(&audio_controls.time_strength_percent.to_le_bytes());
+        h.update(&audio_controls.visual_strength_percent.to_le_bytes());
     }
     h.finalize()
 }
