@@ -1054,8 +1054,12 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     let (width, height) = cx.window_size();
     let mounted = width >= COMPACT_WIDTH && s.emblem_pixels.is_some();
     let dark = cx.system_dark();
+    let reduced_motion = cx.is_reduced_motion();
     if let Some(emblem) = &s.emblem {
-        emblem.set_view_state(mounted, cx.is_reduced_motion(), dark);
+        emblem.set_view_state(mounted, reduced_motion, dark);
+    }
+    if let Some(tray) = &s.tray {
+        tray.set_reduced_motion(reduced_motion);
     }
     let compact = width < COMPACT_WIDTH || height < 300.;
     let k = crate::appearance::kit(dark, cx.system_reduced_transparency());

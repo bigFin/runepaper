@@ -281,23 +281,26 @@ PanelWindow {
                     seen_frames.add(bytes(frame))
                 return len(seen_frames) >= 2
             until('tray spins while wallpaper is running', tray_spinning)
-            F['push'](d, 'pause-for-tray', 'Pause wallpaper')
-            until('tray restores static frame when paused',
-                  lambda: json.loads(d.run(*sni, 'IconPixmap'))['data'][0][2] == argb)
-            # Monitor actual D-Bus NewIcon signals while paused to confirm zero phantom icon traffic.
-            mon = sp.Popen(
-                ['dbus-monitor', '--session', "type='signal',interface='org.kde.StatusNotifierItem',member='NewIcon'"],
-                env=d.env, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True,
-            )
-            try:
-                time.sleep(0.45)
-                mon.terminate()
-                out, _ = mon.communicate(timeout=3)
-            except Exception:
-                mon.kill()
-                mon.wait()
-                raise
-            paused_signals = out.count('member=NewIcon')
+            # Prove the same monitor sees live traffic before measuring silence.
+            log = d.logs / 'tray-signals.log'
+            match = "type='signal',interface='org.kde.StatusNotifierItem',member='NewIcon'"
+            with log.open('wb') as output, sp.Popen(
+                ['dbus-monitor', '--session', match], env=d.env, stdout=output,
+            ) as mon:
+                def icon_signals():
+                    require(mon.poll() is None, 'dbus-monitor exited during the tray test')
+                    return log.read_bytes().count(b'member=NewIcon')
+                try:
+                    until('dbus-monitor sees a spinning NewIcon', icon_signals)
+                    F['push'](d, 'pause-for-tray', 'Pause wallpaper')
+                    until('tray restores static frame when paused',
+                          lambda: json.loads(d.run(*sni, 'IconPixmap'))['data'][0][2] == argb)
+                    time.sleep(0.125)  # Allow the final static icon signal to arrive.
+                    baseline = icon_signals()
+                    time.sleep(0.45)
+                    paused_signals = icon_signals() - baseline
+                finally:
+                    mon.kill()
             require(paused_signals == 0, f'tray emitted {paused_signals} NewIcon signals while paused')
             require(json.loads(d.run(*sni, 'IconPixmap'))['data'][0][2] == argb,
                     'tray kept animating while wallpaper was paused')

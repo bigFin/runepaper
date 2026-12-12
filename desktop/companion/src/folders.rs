@@ -37,9 +37,10 @@ fn valid(path: &Path) -> bool {
         && !path.components().any(|c| c == Component::ParentDir)
 }
 
-// Recognize old opt-ins by their store name, even after garbage collection.
-fn packaged_examples(path: &Path) -> bool {
-    path.parent() == Some(Path::new("/nix/store"))
+const STORE: &str = "/nix/store";
+
+fn packaged_examples(path: &Path, store: &Path) -> bool {
+    let store_name = path.parent() == Some(store)
         && path
             .file_name()
             .and_then(|name| name.to_str())
@@ -49,7 +50,22 @@ fn packaged_examples(path: &Path) -> bool {
                     && hash
                         .bytes()
                         .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
-            })
+            });
+    if !store_name {
+        return false;
+    }
+    if matches!(path.try_exists(), Ok(false)) {
+        return true;
+    }
+    // nix/desktop.nix pins these exact bytes by SHA-256.
+    let bundled = include_bytes!("../examples/Tidelines.glsl");
+    let tide = path.join("Tidelines.glsl");
+    tide.metadata().is_ok_and(|meta| {
+        meta.is_file()
+            && (path.join("Pipes.glsl").is_file()
+                || (meta.len() == bundled.len() as u64
+                    && fs::read(tide).is_ok_and(|bytes| bytes.as_slice() == bundled)))
+    })
 }
 
 impl Folders {
@@ -101,13 +117,16 @@ impl Folders {
             .collect()
     }
     pub fn catalog_roots(&self, pinned: Option<&Path>) -> Vec<PathBuf> {
+        self.catalog_roots_in(pinned, Path::new(STORE))
+    }
+    fn catalog_roots_in(&self, pinned: Option<&Path>, store: &Path) -> Vec<PathBuf> {
         let mut roots = self.roots(pinned);
         if let Some(dir) = crate::catalog::EXAMPLES.map(Path::new)
             && dir.is_dir()
         {
             // Filter only the scan, not the saved folders or the pinned root.
             roots.retain(|root| {
-                Some(root.as_path()) == pinned || (root != dir && !packaged_examples(root))
+                Some(root.as_path()) == pinned || (root != dir && !packaged_examples(root, store))
             });
             if pinned != Some(dir) {
                 roots.push(dir.to_owned());
@@ -193,9 +212,9 @@ fn add(s: &mut Settings, path: PathBuf) {
     }
     if path == s.library
         || s.folders.extra.contains(&path)
-        || crate::catalog::EXAMPLES
-            .map(Path::new)
-            .is_some_and(|dir| dir.is_dir() && (path == dir || packaged_examples(&path)))
+        || crate::catalog::EXAMPLES.map(Path::new).is_some_and(|dir| {
+            dir.is_dir() && (path == dir || packaged_examples(&path, Path::new(STORE)))
+        })
     {
         s.folders.notice = "This folder is already in the library.".into();
         return;
@@ -273,8 +292,36 @@ mod tests {
             "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-examples",
             "/nix/store/00000000000000000000000000000000-other",
         ] {
-            assert!(!packaged_examples(Path::new(path)));
+            assert!(!packaged_examples(Path::new(path), Path::new(STORE)));
         }
+    }
+
+    #[test]
+    fn unrelated_store_examples_stay_visible_until_identified_as_legacy() {
+        let store = tempfile::tempdir().unwrap();
+        let root = store
+            .path()
+            .join("00000000000000000000000000000000-examples");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Other.glsl"), "other").unwrap();
+        let folders = Folders {
+            extra: vec![root.clone()],
+            ..Default::default()
+        };
+        let visible = || folders.catalog_roots_in(None, store.path()).contains(&root);
+        assert!(visible());
+        let tide = root.join("Tidelines.glsl");
+        let mut bytes = include_bytes!("../examples/Tidelines.glsl").to_vec();
+        bytes[0] ^= 1;
+        fs::write(&tide, &bytes).unwrap();
+        assert!(visible());
+        let active = crate::catalog::EXAMPLES.is_some_and(|dir| Path::new(dir).is_dir());
+        fs::write(root.join("Pipes.glsl"), "pipes").unwrap();
+        assert_eq!(visible(), !active);
+        fs::remove_file(root.join("Pipes.glsl")).unwrap();
+        bytes[0] ^= 1;
+        fs::write(tide, bytes).unwrap();
+        assert_eq!(visible(), !active);
     }
 
     #[test]

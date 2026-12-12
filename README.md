@@ -1,20 +1,23 @@
 # RunePaper
 
-RunePaper is a desktop app for managing wallpapers and screensaver content. The
-plan is to use [Rune](https://github.com/anomalyco/rune) for the interface and
-the [PaperToy fork](https://github.com/bigFin/papertoy) as the first rendering
-backend.
+RunePaper manages animated wallpapers and screensavers on Linux Wayland.
+It uses [Rune](https://github.com/anomalyco/rune) for the desktop interface
+and [PaperToy](https://github.com/bigFin/papertoy) to render GLSL shaders.
 
-The goal is one Library for editable GLSL and other kinds of animations.
-RunePaper would own the Library and playback controls, while each engine
-would report what it can render. Lock-screen artwork would be an explicit
-still-image export; RunePaper would not handle authentication.
+Run it with Nix flakes:
 
-## Status
+```sh
+nix run github:bigFin/runepaper
+```
 
-This repository is a starting point, not a release. The existing PaperToy
-Desktop remains in the PaperToy fork. No renderer migration or plugin API has
-shipped.
+Browse the bundled screensavers in the Library or add your own shader folders.
+Spatial render presets set the resolution as a percentage of the display size,
+independently of the frame rate. You can turn the screensaver on or off from
+Settings or the tray without changing wallpaper playback or Quiet mode.
 
-Start with the [project hub](PROJECT.md) for the next step, progress, and
-links to the specs. The [product spec](SPEC.md) is the short overview.
+For Home Manager, import `runepaper.homeManagerModules.default` from the
+flake input and set `programs.papertoy.enable = true;`. The app starts in
+the tray at sign-in by default.
+
+See the [product spec](SPEC.md) for the design and [project hub](PROJECT.md)
+for progress and next steps.

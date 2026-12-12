@@ -14,7 +14,14 @@ const RESTING_PHASE: f64 = 12.0 / 90.0;
 
 struct AnimState {
     spinning: bool,
+    reduced_motion: bool,
     closed: bool,
+}
+
+impl AnimState {
+    fn should_spin(&self) -> bool {
+        self.spinning && !self.reduced_motion
+    }
 }
 
 pub struct TrayHandle {
@@ -37,6 +44,15 @@ impl TrayHandle {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.spinning != spinning {
             guard.spinning = spinning;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.reduced_motion != reduced {
+            guard.reduced_motion = reduced;
             cvar.notify_all();
         }
     }
@@ -144,6 +160,7 @@ pub fn create(
     let state = Arc::new((
         Mutex::new(AnimState {
             spinning: false,
+            reduced_motion: false,
             closed: false,
         }),
         Condvar::new(),
@@ -152,7 +169,11 @@ pub fn create(
     let anim_state = Arc::clone(&state);
     let animator = thread::Builder::new()
         .name("papertoy-tray-spin".into())
-        .spawn(move || run_tray_animator(anim_tray, anim_state, static_icon))
+        .spawn(move || {
+            run_tray_animator(anim_state, static_icon, |icon| {
+                anim_tray.set_icon(icon).is_ok()
+            })
+        })
         .inspect_err(|e| eprintln!("Papertoy tray spinner unavailable: {e}"))
         .ok();
 
@@ -164,9 +185,9 @@ pub fn create(
 }
 
 fn run_tray_animator(
-    tray: Arc<Tray>,
     state: Arc<(Mutex<AnimState>, Condvar)>,
     static_icon: TrayIcon,
+    mut set_icon: impl FnMut(TrayIcon) -> bool,
 ) {
     let mut frames: Option<Vec<TrayIcon>> = None;
     let (lock, cvar) = &*state;
@@ -174,12 +195,14 @@ fn run_tray_animator(
     let mut showing_static = true;
 
     loop {
-        let spinning = {
+        {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !guard.closed && !guard.spinning {
+            while !guard.closed && !guard.should_spin() {
                 if !showing_static {
                     drop(guard);
-                    let _ = tray.set_icon(static_icon.clone());
+                    if !set_icon(static_icon.clone()) {
+                        return;
+                    }
                     showing_static = true;
                     frame_idx = 0;
                     guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -190,26 +213,22 @@ fn run_tray_animator(
             if guard.closed {
                 return;
             }
-            guard.spinning
-        };
+        }
+        let frames = frames.get_or_insert_with(|| build_spin_frames(&static_icon));
+        frame_idx = (frame_idx + 1) % frames.len();
+        if !set_icon(frames[frame_idx].clone()) {
+            return;
+        }
+        showing_static = false;
 
-        if spinning {
-            let frames = frames.get_or_insert_with(|| build_spin_frames(&static_icon));
-            frame_idx = (frame_idx + 1) % frames.len();
-            if tray.set_icon(frames[frame_idx].clone()).is_err() {
-                return;
-            }
-            showing_static = false;
-
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.closed {
-                return;
-            }
-            if guard.spinning {
-                let _ = cvar
-                    .wait_timeout(guard, SPIN_INTERVAL)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return;
+        }
+        if guard.should_spin() {
+            let _ = cvar
+                .wait_timeout(guard, SPIN_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -395,6 +414,46 @@ fn render_a24_frame(points: &[([f64; 3], bool)], phase: f64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduced_motion_restores_static_once_and_resumes_running_wallpaper() {
+        let state = Arc::new((
+            Mutex::new(AnimState {
+                spinning: true,
+                reduced_motion: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        let resting = TrayIcon::rgba(1, 1, vec![0; 4]);
+        let icon = resting.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut first = true;
+            run_tray_animator(worker_state.clone(), icon, |frame| {
+                if first {
+                    worker_state.0.lock().unwrap().reduced_motion = true;
+                    first = false;
+                }
+                tx.send(frame).is_ok()
+            })
+        });
+        let (lock, wake) = &*state;
+        let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(next(), resting);
+        assert_eq!(next(), resting);
+        assert_eq!(
+            rx.recv_timeout(SPIN_INTERVAL * 2),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        lock.lock().unwrap().reduced_motion = false;
+        wake.notify_all();
+        assert_ne!(next(), resting);
+        lock.lock().unwrap().closed = true;
+        wake.notify_all();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn pending_playback_keeps_its_menu_item_but_disables_it() {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Procedural 7-act RunePaper dodecahedron <-> C60 buckyball UI emblem.
 //!
 //! Renders at 80x80 straight-alpha RGBA on a transparent background for exact
