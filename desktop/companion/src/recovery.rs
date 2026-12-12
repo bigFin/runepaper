@@ -190,6 +190,7 @@ fn preferences(
     h: &mut blake3::Hasher,
     RenderPreferences {
         resolution,
+        render_scale_percent,
         fps_cap,
     }: RenderPreferences,
 ) {
@@ -197,6 +198,8 @@ fn preferences(
         h.update(&[1]);
         h.update(&w.to_le_bytes());
         h.update(&h_px.to_le_bytes());
+    } else if let Some(percent) = render_scale_percent {
+        h.update(&[2, percent]);
     } else {
         h.update(&[0]);
     }

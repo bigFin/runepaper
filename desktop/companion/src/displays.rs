@@ -10,14 +10,12 @@ use std::collections::BTreeMap;
 pub struct Discovery {
     names: Vec<String>,
     sizes: BTreeMap<String, [u32; 2]>,
-    incomplete: bool,
 }
 
 impl Discovery {
     pub fn install(self, s: &mut Settings) {
         s.outputs = self.names;
         s.output_sizes = self.sizes;
-        s.incomplete_outputs = self.incomplete;
     }
 }
 
@@ -35,49 +33,27 @@ pub fn discover(displays: &[rune::Display]) -> Discovery {
             names.push(name);
         }
     }
-    Discovery {
-        // All Displays includes unnamed and ambiguous connectors too. Never
-        // infer their dimensions from the subset that can be addressed.
-        incomplete: sizes.len() != displays.len(),
-        names,
-        sizes,
-    }
+    Discovery { names, sizes }
 }
 
-const UNKNOWN: &str = "Percentage presets need a connected display with a known size.";
-pub type Reference<'a> = Result<(&'a str, [u32; 2]), &'static str>;
+pub type Reference<'a> = Option<(&'a str, [u32; 2])>;
 
 impl Settings {
     pub fn connector_reference<'a>(&self, name: &'a str) -> Reference<'a> {
-        self.output_sizes
-            .get(name)
-            .map(|&size| (name, size))
-            .ok_or(UNKNOWN)
+        self.output_sizes.get(name).map(|&size| (name, size))
     }
 
     // Shader and screensaver saves are global, not tied to a wallpaper target.
     pub fn reference_display(&self) -> Reference<'_> {
         self.outputs
             .iter()
-            .find_map(|n| self.connector_reference(n).ok())
-            .ok_or(UNKNOWN)
+            .find_map(|n| self.connector_reference(n))
     }
 
     pub fn wallpaper_reference(&self) -> Reference<'_> {
-        match self.output.as_ref().ok_or(UNKNOWN)? {
+        match self.output.as_ref()? {
             DisplayTarget::Named(n) => self.connector_reference(n),
-            DisplayTarget::All if self.incomplete_outputs => Err(UNKNOWN),
-            DisplayTarget::All => {
-                let (_, size) = self.reference_display()?;
-                for n in &self.outputs {
-                    if self.connector_reference(n)?.1 != size {
-                        return Err(
-                            "Display sizes differ. Choose percentage presets in per-display overrides.",
-                        );
-                    }
-                }
-                Ok(("All Displays", size))
-            }
+            DisplayTarget::All => None,
         }
     }
 }
@@ -92,7 +68,7 @@ pub struct Draft {
 impl From<RenderPreferences> for Draft {
     fn from(p: RenderPreferences) -> Self {
         Self {
-            quality: Quality::loaded(p.resolution),
+            quality: Quality::loaded(p),
             capped: p.fps_cap.is_some(),
             size: TextEdit::new(
                 p.resolution
@@ -103,12 +79,9 @@ impl From<RenderPreferences> for Draft {
     }
 }
 impl Draft {
-    pub fn preferences(&self, reference: Reference<'_>) -> Result<RenderPreferences, &'static str> {
-        self.quality.resolve(
-            reference.map(|(_, size)| size),
-            &self.size.text,
-            self.capped.then_some(&self.rate.text),
-        )
+    pub fn preferences(&self) -> Result<RenderPreferences, &'static str> {
+        self.quality
+            .resolve(&self.size.text, self.capped.then_some(&self.rate.text))
     }
 }
 pub(crate) fn choice(
@@ -141,6 +114,32 @@ fn choice_button(label: &str, selected: bool) -> Button {
         .pressed(selected)
 }
 
+fn quality_caption(
+    quality: Quality,
+    label: &str,
+    custom: &str,
+    reference: Reference<'_>,
+) -> String {
+    if let Some(percent) = quality.percent() {
+        if let Some((name, native)) = reference {
+            let [w, h] = crate::render_preferences::scaled_resolution(native, percent);
+            return format!("{label} · {w}×{h} on {name}");
+        }
+        return format!("{label} · scales each display automatically");
+    }
+    match quality.resolve(custom, None) {
+        Ok(p) => match p.resolution {
+            Some([w, h]) => format!("Fixed render size · {w}×{h}"),
+            None if label != "Native" => format!("{label} · uses the active default"),
+            None => reference.map_or_else(
+                || "Native size".into(),
+                |(name, [w, h])| format!("Native size · {w}×{h} on {name}"),
+            ),
+        },
+        Err(message) => message.into(),
+    }
+}
+
 pub fn quality_selector(
     k: &Kit,
     key: &'static str,
@@ -151,40 +150,27 @@ pub fn quality_selector(
     select: impl Fn(&mut Settings, Quality) + Clone + 'static,
 ) -> El {
     let mut buttons = row().flex_wrap().gap(space::S2);
-    let mut caption = String::new();
+    let mut caption = match quality {
+        Quality::Relative(p) => quality_caption(quality, &format!("{p}%"), custom, reference),
+        _ => String::new(),
+    };
     for (q, label) in [
         (Quality::Native, native_label),
         (Quality::Balanced, "Balanced (75%)"),
         (Quality::Economy, "Economy (50%)"),
         (Quality::Custom, "Custom"),
     ] {
-        let pixels = q.resolve(reference.map(|(_, size)| size), custom, None);
-        let disabled = q.percent().is_some() && pixels.is_err();
         let select = select.clone();
         buttons = buttons.child(
             choice_button(label, q == quality)
-                .disabled(disabled)
                 .on_press(move |s: &mut Settings| select(s, q))
                 .build(k)
                 .key(format!("{key}:{label}"))
                 .press_on_return(),
         );
         if q == quality {
-            caption = match (pixels.map(|p| p.resolution), reference) {
-                (Ok(Some([w, h])), _) if q == Quality::Custom => {
-                    format!("Fixed render size · {w}×{h}")
-                }
-                (Ok(Some([w, h])), Ok((name, _))) => format!("{label} · {w}×{h} · {name}"),
-                (Ok(None), Ok((name, [w, h]))) => format!("Preset reference · {w}×{h} · {name}"),
-                (Err(message), _) | (_, Err(message)) => message.into(),
-            };
+            caption = quality_caption(q, label, custom, reference);
         }
-    }
-    if quality == Quality::Custom
-        && let Err(message) = reference
-    {
-        caption.push_str(" · ");
-        caption.push_str(message);
     }
     col()
         .gap(space::S1)
@@ -413,50 +399,63 @@ mod tests {
     }
 
     #[test]
-    fn all_needs_uniform_physical_pixels_and_disconnect_never_becomes_native() {
+    fn inherited_size_does_not_claim_native_dimensions() {
+        let reference = Some(("DP-2", [1920, 1080]));
+        assert_eq!(
+            quality_caption(Quality::Native, "Inherit size", "", reference),
+            "Inherit size · uses the active default"
+        );
+        assert_eq!(
+            quality_caption(Quality::Native, "Native", "", reference),
+            "Native size · 1920×1080 on DP-2"
+        );
+        assert_eq!(
+            quality_caption(Quality::Native, "Native", "", None),
+            "Native size"
+        );
+    }
+
+    #[test]
+    fn mixed_and_unknown_sizes_only_affect_the_preview() {
         let mut s = Settings {
             output: Some(DisplayTarget::All),
             ..Default::default()
         };
-        let d = Draft {
-            quality: Quality::Balanced,
-            ..Default::default()
-        };
-        let primary = monitor("DP-2", (1920, 1080), true);
-        assert!(d.preferences(s.wallpaper_reference()).is_err());
         for other in [(0, 1080), (3840, 2160), (1920, 1080)] {
-            discover(&[monitor("DP-1", other, false), primary.clone()]).install(&mut s);
-            assert_eq!(s.reference_display(), Ok(("DP-2", [1920, 1080])));
-            let all = d.preferences(s.wallpaper_reference());
-            match other.0 {
-                0 => assert_eq!(all, Err(UNKNOWN)),
-                3840 => assert!(all.unwrap_err().contains("overrides")),
-                _ => assert_eq!(all.unwrap().resolution, Some([1440, 810])),
+            discover(&[
+                monitor("DP-1", other, false),
+                monitor("DP-2", (1920, 1080), true),
+            ])
+            .install(&mut s);
+            assert_eq!(s.reference_display(), Some(("DP-2", [1920, 1080])));
+            for (quality, percent, label) in [
+                (Quality::Balanced, 75, "Balanced (75%)"),
+                (Quality::Economy, 50, "Economy (50%)"),
+            ] {
+                let draft = Draft {
+                    quality,
+                    ..Default::default()
+                };
+                let prefs = draft.preferences().unwrap();
+                assert_eq!(prefs.render_scale_percent, Some(percent));
+                assert_eq!(prefs.resolution, None);
+                assert_eq!(Draft::from(prefs).quality, quality);
+                assert_eq!(
+                    quality_caption(quality, label, "", s.wallpaper_reference()),
+                    format!("{label} · scales each display automatically")
+                );
             }
-            assert_eq!(
-                d.preferences(s.connector_reference("DP-2"))
-                    .unwrap()
-                    .resolution,
-                Some([1440, 810])
-            );
         }
-        let mut unnamed = monitor("DP-1", (2560, 1440), false);
-        unnamed.name = None;
-        discover(&[primary.clone(), unnamed]).install(&mut s);
-        assert_eq!(s.wallpaper_reference(), Err(UNKNOWN));
         s.output = Some(DisplayTarget::Named("DP-2".into()));
-        discover(&[monitor("DP-1", (2560, 1440), true)]).install(&mut s);
-        assert_eq!(d.preferences(s.wallpaper_reference()), Err(UNKNOWN));
         assert_eq!(
-            Draft::default()
-                .preferences(s.connector_reference("DP-2"))
-                .unwrap(),
-            RenderPreferences::default()
+            quality_caption(
+                Quality::Balanced,
+                "Balanced (75%)",
+                "",
+                s.wallpaper_reference()
+            ),
+            "Balanced (75%) · 1440×810 on DP-2"
         );
-        discover(&[primary]).install(&mut s);
-        let p = d.preferences(s.wallpaper_reference()).unwrap();
-        assert_eq!(p.resolution, Some([1440, 810]));
-        assert_eq!(Draft::from(p).quality, Quality::Custom);
     }
     #[test]
     fn hidden_fields_do_not_apply_and_malformed_fields_are_rejected() {
@@ -477,22 +476,20 @@ mod tests {
             "1x1 --output DP-2",
         ] {
             d.size = TextEdit::new(size);
-            assert!(d.preferences(Err(UNKNOWN)).is_err(), "{size}");
+            assert!(d.preferences().is_err(), "{size}");
         }
         d.quality = Quality::Native;
         for rate in ["", "0", "361", "-1", "30.5", "+30", "nan"] {
             d.rate = TextEdit::new(rate);
-            assert!(d.preferences(Err(UNKNOWN)).is_err(), "{rate}");
+            assert!(d.preferences().is_err(), "{rate}");
         }
         d.capped = false;
-        assert_eq!(
-            d.preferences(Err(UNKNOWN)).unwrap(),
-            RenderPreferences::default()
-        );
+        assert_eq!(d.preferences().unwrap(), RenderPreferences::default());
         let p = RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([7680, 4320]),
             fps_cap: Some(360),
         };
-        assert_eq!(Draft::from(p).preferences(Err(UNKNOWN)).unwrap(), p);
+        assert_eq!(Draft::from(p).preferences().unwrap(), p);
     }
 }

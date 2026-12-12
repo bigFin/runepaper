@@ -1798,7 +1798,8 @@ fn restore_waits_for_ready_before_reporting_saved_gain_without_rewriting() {
     let dir = root.join("config");
     private_dir(&dir).unwrap();
     let disk = dir.join(store::PROFILE_FILENAME);
-    let bytes = seed("{policy = 'all'}") + "brightness = 27\n";
+    let bytes = seed("{policy = 'all'}")
+        + "brightness = 27\n[last_confirmed.render]\nrender_scale_percent = 75\n[last_confirmed.overrides.DP-1]\nrender_scale_percent = 50\n";
     fs::write(&disk, &bytes).unwrap();
     fs::write(root.join("absent"), "").unwrap();
     let mut c = Controller::new(bin, root.into(), dir, Default::default());
@@ -1818,7 +1819,7 @@ fn restore_waits_for_ready_before_reporting_saved_gain_without_rewriting() {
     assert_eq!(c.restored_brightness, Some(27));
     assert_eq!(
         fs::read_to_string(root.join("argv")).unwrap(),
-        "--all-displays\n--no-audio\n--brightness\n27"
+        "--all-displays\n--render-scale\n0.75\n--render-override\nrender-scale=0.5::DP-1\n--no-audio\n--brightness\n27"
     );
     assert_eq!(fs::read_to_string(disk).unwrap(), bytes);
     assert_eq!(c.saved.as_ref().map(|s| s.revision), Some(7));
@@ -1993,6 +1994,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
         .selected_output;
     let path = root.join("next.glsl");
     let render = RenderPreferences {
+        render_scale_percent: None,
         resolution: Some([320, 240]),
         fps_cap: Some(24),
     };
@@ -2084,7 +2086,12 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
 
     // Missing at startup retains precisely the new requested source and settings.
     fs::write(root.join("absent"), "").unwrap();
-    apply(7, "all-three", all, render, AudioMode::SystemPlayback);
+    let relative = RenderPreferences {
+        render_scale_percent: Some(75),
+        resolution: None,
+        ..render
+    };
+    apply(7, "all-three", all, relative, AudioMode::SystemPlayback);
     let waiting = report();
     assert_eq!(
         waiting.text,
@@ -2106,8 +2113,9 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
     assert_eq!(confirmed.waiting_apply, None);
     assert_eq!(
         read("argv"),
-        "--all-displays\n--resolution\n320x240\n--frame-rate\n24\n--audio-reactive"
+        "--all-displays\n--render-scale\n0.75\n--frame-rate\n24\n--audio-reactive"
     );
+    assert_eq!(store::load(&dir).unwrap().unwrap().profile.render, relative);
     assert_eq!(read("source"), "all-three");
     // Returning to a literal name preserves the old launch order.
     apply(9, "named", name, render, AudioMode::SystemPlayback);

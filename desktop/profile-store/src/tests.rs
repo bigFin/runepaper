@@ -56,6 +56,7 @@ fn display_preferences_survive_save_and_restore() {
     let restored = load(dir.path())
         .expect("read custom render preferences")
         .unwrap();
+    assert_eq!(restored.profile.render.render_scale_percent, None);
     save_confirmed(dir.path(), Some(&restored), &restored.profile).unwrap();
     let value: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let want: toml::Value = toml::from_str(fields).unwrap();
@@ -63,6 +64,37 @@ fn display_preferences_survive_save_and_restore() {
         value["last_confirmed"]["render"],
         want["last_confirmed"]["render"]
     );
+}
+
+#[test]
+fn v1_scale_round_trips_and_rejects_conflicting_or_invalid_sizes() {
+    let root = tempdir().unwrap();
+    let path = root.path().join(PROFILE_FILENAME);
+    let doc = "version = 1\nrevision = 4\n[last_confirmed]\nshader_path = '/shader'\nshader_source = 'exact'\nselected_output = { policy = 'all' }\n[last_confirmed.render]\n";
+    for value in ["24", "101", "-1", "0.75", "75\nresolution = [640, 360]"] {
+        fs::write(&path, format!("{doc}render_scale_percent = {value}\n")).unwrap();
+        assert!(
+            matches!(load(root.path()), Err(StoreError::Corrupt(_))),
+            "{value}"
+        );
+    }
+    for percent in [25, 50, 75, 100] {
+        fs::write(&path, format!("{doc}render_scale_percent = {percent}\n[last_confirmed.overrides.DP-1]\nrender_scale_percent = 63\n")).unwrap();
+        let saved = load(root.path()).unwrap().unwrap();
+        assert_eq!(saved.profile.render.render_scale_percent, Some(percent));
+        assert_eq!(
+            saved.profile.overrides["DP-1"].render_scale_percent,
+            Some(63)
+        );
+        save_confirmed(root.path(), Some(&saved), &saved.profile).unwrap();
+        assert_eq!(load(root.path()).unwrap().unwrap().profile, saved.profile);
+    }
+    fs::write(
+        &path,
+        format!("{doc}render_scale_percent = 75\nunknown_scale = 50\n"),
+    )
+    .unwrap();
+    assert!(matches!(load(root.path()), Err(StoreError::Corrupt(_))));
 }
 
 #[test]

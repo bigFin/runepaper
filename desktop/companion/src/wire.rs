@@ -40,11 +40,48 @@ fn display_args(output: &DisplayTarget, render: RenderPreferences) -> io::Result
         }
         DisplayTarget::All => vec!["--all-displays".into()],
     };
+    args.extend(render_args(render));
+    Ok(args)
+}
+
+fn factor(percent: u8) -> String {
+    (f64::from(percent) / 100.0).to_string()
+}
+
+pub fn render_args(render: RenderPreferences) -> Vec<String> {
+    let mut args = Vec::new();
     if let Some([w, h]) = render.resolution {
         args.extend(["--resolution".into(), format!("{w}x{h}")]);
+    } else if let Some(percent) = render.render_scale_percent.filter(|&p| p != 100) {
+        args.extend(["--render-scale".into(), factor(percent)]);
     }
     if let Some(fps) = render.fps_cap {
         args.extend(["--frame-rate".into(), fps.to_string()]);
+    }
+    args
+}
+
+fn managed_args(
+    output: &DisplayTarget,
+    render: RenderPreferences,
+    overrides: &papertoy_profile_store::OutputOverrides,
+) -> io::Result<Vec<String>> {
+    let mut args = display_args(output, render)?;
+    if *output == DisplayTarget::All {
+        for (name, prefs) in overrides {
+            if *prefs == RenderPreferences::default() {
+                continue;
+            }
+            prefs.validate_override(name).map_err(io::Error::other)?;
+            // Here an empty size inherits the global size, so native needs an explicit 1.
+            let size = match (prefs.resolution, prefs.render_scale_percent) {
+                (Some([w, h]), _) => format!("{w}x{h}"),
+                (_, Some(percent)) => format!("render-scale={}", factor(percent)),
+                _ => String::new(),
+            };
+            let cap = prefs.fps_cap.map_or_else(String::new, |f| f.to_string());
+            args.extend(["--render-override".into(), format!("{size}:{cap}:{name}")]);
+        }
     }
     Ok(args)
 }
@@ -122,16 +159,7 @@ impl Renderer {
         stop: Arc<AtomicBool>,
         quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Self, u8)> {
-        let mut args = display_args(&source.selected_output, source.render)?;
-        if source.selected_output == DisplayTarget::All {
-            for (name, prefs) in &source.overrides {
-                let size = prefs
-                    .resolution
-                    .map_or_else(String::new, |[w, h]| format!("{w}x{h}"));
-                let cap = prefs.fps_cap.map_or_else(String::new, |f| f.to_string());
-                args.extend(["--render-override".into(), format!("{size}:{cap}:{name}")]);
-            }
-        }
+        let args = managed_args(&source.selected_output, source.render, &source.overrides)?;
         // The child needs a filename only for startup. Never reopen the provenance path.
         let mut file = tempfile::Builder::new()
             .suffix(".glsl")
@@ -413,6 +441,92 @@ fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_scale_uses_one_size_per_scope_and_literal_connector_names() {
+        let relative = |p| RenderPreferences {
+            render_scale_percent: Some(p),
+            ..Default::default()
+        };
+        let overrides = [
+            (
+                "HEADLESS-1".into(),
+                RenderPreferences {
+                    fps_cap: Some(30),
+                    ..relative(50)
+                },
+            ),
+            ("X:2".into(), relative(75)),
+            (
+                "X:3".into(),
+                RenderPreferences {
+                    resolution: Some([320, 180]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "X:4".into(),
+                RenderPreferences {
+                    fps_cap: Some(20),
+                    ..relative(100)
+                },
+            ),
+            ("X:5".into(), relative(100)),
+            (
+                "X:6".into(),
+                RenderPreferences {
+                    fps_cap: Some(20),
+                    ..Default::default()
+                },
+            ),
+            ("X:7".into(), RenderPreferences::default()),
+        ]
+        .into();
+        let args = managed_args(&DisplayTarget::All, relative(75), &overrides).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--all-displays",
+                "--render-scale",
+                "0.75",
+                "--render-override",
+                "render-scale=0.5:30:HEADLESS-1",
+                "--render-override",
+                "render-scale=0.75::X:2",
+                "--render-override",
+                "320x180::X:3",
+                "--render-override",
+                "render-scale=1:20:X:4",
+                "--render-override",
+                "render-scale=1::X:5",
+                "--render-override",
+                ":20:X:6"
+            ]
+        );
+        assert_eq!(
+            managed_args(
+                &DisplayTarget::Named("DP-1".into()),
+                relative(50),
+                &overrides
+            )
+            .unwrap(),
+            ["--output", "DP-1", "--render-scale", "0.5"]
+        );
+        assert_eq!(
+            display_args(&DisplayTarget::All, relative(100)).unwrap(),
+            ["--all-displays"]
+        );
+        assert!(
+            display_args(
+                &DisplayTarget::All,
+                RenderPreferences {
+                    resolution: Some([1, 1]),
+                    ..relative(75)
+                }
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn independent_overrides_are_single_argv_values_for_one_literal_output() {
         let display_args =

@@ -124,7 +124,6 @@ pub struct Settings {
     pub output: Option<DisplayTarget>,
     pub outputs: Vec<String>,
     pub output_sizes: std::collections::BTreeMap<String, [u32; 2]>,
-    pub incomplete_outputs: bool,
     pub display_draft: crate::displays::Draft,
     pub render_preferences: Store,
     pub render_policy: Policy,
@@ -779,7 +778,7 @@ impl Settings {
             }
         };
         for (name, draft) in &self.override_drafts {
-            match draft.preferences(self.connector_reference(name)) {
+            match draft.preferences() {
                 Ok(p) if p != Default::default() => {
                     overrides.insert(name.clone(), p);
                 }
@@ -790,7 +789,7 @@ impl Settings {
                 }
             }
         }
-        let defaults = match self.display_draft.preferences(self.wallpaper_reference()) {
+        let defaults = match self.display_draft.preferences() {
             Ok(p) => p,
             Err(why) => {
                 self.status(why.into());
@@ -1994,6 +1993,7 @@ mod tests {
             s.edit_preference(field);
         }
         let prefs = papertoy_profile_store::RenderPreferences {
+            render_scale_percent: Some(75),
             fps_cap: Some(24),
             ..Default::default()
         };
@@ -2016,13 +2016,7 @@ mod tests {
         assert!(s.output == Some(DisplayTarget::All));
         assert!(s.audio == AudioMode::SystemPlayback && s.recipe == AudioRecipe::SoftGlow);
         assert_eq!(s.brightness.0.text, "not a number");
-        assert_eq!(
-            s.display_draft
-                .preferences(s.wallpaper_reference())
-                .unwrap()
-                .fps_cap,
-            Some(24)
-        );
+        assert_eq!(s.display_draft.preferences().unwrap(), prefs);
     }
 
     #[test]
@@ -2030,10 +2024,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::load(&dir.path().join("private"));
         let defaults = papertoy_profile_store::RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([640, 480]),
             fps_cap: Some(30),
         };
         let effective = papertoy_profile_store::RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([320, 240]),
             fps_cap: Some(24),
         };
@@ -2060,22 +2056,12 @@ mod tests {
             ..Default::default()
         };
         s.report(report());
-        assert_eq!(
-            s.display_draft
-                .preferences(s.wallpaper_reference())
-                .unwrap(),
-            defaults
-        );
+        assert_eq!(s.display_draft.preferences().unwrap(), defaults);
         s.render_policy = Policy::Override;
         s.display_draft = Default::default();
         s.edit_preference(Preference::Render);
         s.report(report());
-        assert_eq!(
-            s.display_draft
-                .preferences(s.wallpaper_reference())
-                .unwrap(),
-            Default::default()
-        );
+        assert_eq!(s.display_draft.preferences().unwrap(), Default::default());
         assert_eq!(s.render_policy, Policy::Override);
         assert_eq!(s.render_preferences.wallpaper().unwrap().defaults, defaults);
     }
@@ -2118,6 +2104,39 @@ mod tests {
     }
 
     #[test]
+    fn all_displays_keeps_percentages_on_mixed_outputs() {
+        use crate::render_preferences::Quality;
+        for (quality, percent) in [(Quality::Balanced, 75), (Quality::Economy, 50)] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let tmp = tempfile::tempdir().unwrap();
+            let mut s = Settings {
+                worker: Some(tx),
+                generation: 1,
+                output: Some(DisplayTarget::All),
+                outputs: vec!["DP-1".into(), "DP-2".into()],
+                output_sizes: [("DP-1".into(), [1920, 1080]), ("DP-2".into(), [3840, 2160])].into(),
+                confirmed_shader: Some(tmp.path().join("example.glsl")),
+                render_preferences: Store::load(&tmp.path().join("private")),
+                ..Default::default()
+            };
+            s.display_draft.quality = quality;
+            s.override_drafts
+                .entry("disconnected".into())
+                .or_default()
+                .quality = Quality::Economy;
+            s.apply(&mut Tx::default());
+            let Job(_, Action::Apply(_, DisplayTarget::All, global, _, _, overrides, _), _) =
+                rx.try_recv().unwrap()
+            else {
+                panic!("expected Apply on All Displays")
+            };
+            assert_eq!(global.render_scale_percent, Some(percent));
+            assert_eq!(global.resolution, None);
+            assert_eq!(overrides["disconnected"].render_scale_percent, Some(50));
+        }
+    }
+
+    #[test]
     fn apply_resolves_presets_before_shader_and_connector_precedence() {
         use crate::render_preferences::Quality;
         use papertoy_profile_store::RenderPreferences;
@@ -2137,6 +2156,7 @@ mod tests {
             .save_recommendation(
                 &shader,
                 RenderPreferences {
+                    render_scale_percent: None,
                     resolution: Some([640, 480]),
                     fps_cap: Some(24),
                 },
@@ -2146,10 +2166,6 @@ mod tests {
         s.override_drafts.entry("DP-1".into()).or_default().quality = Quality::Economy;
         s.override_drafts.entry("DP-2".into()).or_default();
         s.apply(&mut Tx::default());
-        assert!(rx.try_recv().is_err());
-        assert!(s.render_preferences.wallpaper().is_none());
-        s.output_sizes.insert("DP-1".into(), [1920, 1080]);
-        s.apply(&mut Tx::default());
         let Job(_, Action::Apply(_, _, effective, _, _, overrides, _), _) = rx.try_recv().unwrap()
         else {
             panic!("expected Apply")
@@ -2157,15 +2173,16 @@ mod tests {
         assert_eq!(
             effective,
             RenderPreferences {
-                resolution: Some([960, 540]),
+                render_scale_percent: Some(50),
+                resolution: None,
                 fps_cap: Some(24)
             }
         );
         assert_eq!(overrides.len(), 1);
-        assert_eq!(overrides["DP-1"].resolution, Some([960, 540]));
+        assert_eq!(overrides["DP-1"].render_scale_percent, Some(50));
         assert_eq!(overrides["DP-1"].fps_cap, None);
         let raw = s.render_preferences.wallpaper().unwrap().defaults;
-        assert_eq!(raw.resolution, Some([1440, 810]));
+        assert_eq!(raw.render_scale_percent, Some(75));
         assert_eq!(raw.fps_cap, None);
     }
 

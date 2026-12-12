@@ -259,12 +259,11 @@ fn renderer_args(
     shader: &OsStr,
 ) -> Vec<OsString> {
     let mut args = vec!["--screensaver".into(), "--no-audio".into()];
-    if let Some([w, h]) = render.resolution {
-        args.extend(["--resolution".into(), format!("{w}x{h}").into()]);
-    }
-    if let Some(fps) = render.fps_cap {
-        args.extend(["--frame-rate".into(), fps.to_string().into()]);
-    }
+    args.extend(
+        crate::wire::render_args(render)
+            .into_iter()
+            .map(OsString::from),
+    );
     for connector in outputs {
         args.extend([
             "--output".into(),
@@ -493,10 +492,38 @@ mod tests {
     }
 
     #[test]
+    fn relative_and_native_screensaver_arguments() {
+        for (percent, expected) in [(75, Some("0.75")), (50, Some("0.5")), (100, None)] {
+            let args = renderer_args(
+                ["HEADLESS-1".into()].into(),
+                RenderPreferences {
+                    render_scale_percent: Some(percent),
+                    fps_cap: Some(30),
+                    resolution: None,
+                },
+                OsStr::new("shader.glsl"),
+            );
+            let mut want = vec!["--screensaver", "--no-audio"];
+            if let Some(value) = expected {
+                want.extend(["--render-scale", value]);
+            }
+            want.extend([
+                "--frame-rate",
+                "30",
+                "--output",
+                "id=HEADLESS-1,layer=overlay",
+                "shader.glsl",
+            ]);
+            assert_eq!(args, want);
+        }
+    }
+
+    #[test]
     fn renderer_arguments_are_literal_silent_and_output_scoped() {
         let args = renderer_args(
             ["DP-7".into(), "DP-8".into()].into(),
             RenderPreferences {
+                render_scale_percent: None,
                 resolution: Some([1280, 720]),
                 fps_cap: Some(17),
             },
@@ -543,6 +570,7 @@ mod tests {
             .save_screensaver(crate::render_preferences::Mode {
                 policy: crate::render_preferences::Policy::Override,
                 defaults: RenderPreferences {
+                    render_scale_percent: None,
                     fps_cap: Some(12),
                     resolution: None,
                 },

@@ -9,58 +9,56 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Draft only. Version 1 stores the resulting pixels, never a scale factor.
+/// Keep other valid percentages from hand-edited v1 files intact on save.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
     #[default]
     Native,
     Balanced,
     Economy,
+    Relative(u8),
     Custom,
 }
 
-pub fn scaled_resolution(native: [u32; 2], percent: u32) -> Option<[u32; 2]> {
-    let [w, h] = native.map(|n| u32::try_from(2 * ((u64::from(n) * u64::from(percent)) / 200)));
-    let resolution = Some([w.ok()?, h.ok()?]);
-    RenderPreferences {
-        resolution,
-        fps_cap: None,
-    }
-    .validate()
-    .ok()?;
-    resolution
+/// Preview only. Match PaperToy's renderDimension, not the fixed-size limits.
+pub fn scaled_resolution(native: [u32; 2], percent: u8) -> [u32; 2] {
+    native.map(|n| {
+        if n <= 1 || percent == 100 {
+            return n;
+        }
+        let pairs = u64::from(n) * u64::from(percent) / 200;
+        (pairs * 2).clamp(2, u64::from(n)) as u32
+    })
 }
 
 impl Quality {
-    pub fn loaded(resolution: Option<[u32; 2]>) -> Self {
-        if resolution.is_some() {
-            Self::Custom
-        } else {
-            Self::Native
+    pub fn loaded(prefs: RenderPreferences) -> Self {
+        match (prefs.resolution, prefs.render_scale_percent) {
+            (Some(_), _) => Self::Custom,
+            (_, None) => Self::Native,
+            (_, Some(75)) => Self::Balanced,
+            (_, Some(50)) => Self::Economy,
+            (_, Some(p)) => Self::Relative(p),
         }
     }
 
-    pub fn percent(self) -> Option<u32> {
+    pub fn percent(self) -> Option<u8> {
         match self {
             Self::Balanced => Some(75),
             Self::Economy => Some(50),
+            Self::Relative(p) => Some(p),
             _ => None,
         }
     }
 
     pub fn resolve(
         self,
-        native: Result<[u32; 2], &'static str>,
         size: &str,
         rate: Option<&str>,
     ) -> Result<RenderPreferences, &'static str> {
         let mut prefs = parse((self == Self::Custom).then_some(size), rate)?;
-        if let Some(percent) = self.percent() {
-            prefs.resolution = Some(
-                scaled_resolution(native?, percent)
-                    .ok_or("This preset exceeds the supported render size range.")?,
-            );
-        }
+        prefs.render_scale_percent = self.percent();
+        prefs.validate()?;
         Ok(prefs)
     }
 }
@@ -91,9 +89,15 @@ impl Policy {
 /// Put explicit fields on top of a lower-precedence set without touching
 /// fields the higher layer leaves unset.
 pub fn layer(base: RenderPreferences, explicit: RenderPreferences) -> RenderPreferences {
+    // Fixed pixels and a scale are two representations of one size choice.
+    let size = if explicit.resolution.is_some() || explicit.render_scale_percent.is_some() {
+        explicit
+    } else {
+        base
+    };
     RenderPreferences {
-        resolution: explicit.resolution.or(base.resolution),
         fps_cap: explicit.fps_cap.or(base.fps_cap),
+        ..size
     }
 }
 
@@ -119,6 +123,7 @@ pub fn parse(size: Option<&str>, rate: Option<&str>) -> Result<RenderPreferences
     };
     let prefs = RenderPreferences {
         resolution,
+        render_scale_percent: None,
         fps_cap,
     };
     prefs.validate()?;
@@ -138,6 +143,7 @@ impl Mode {
     pub const SCREENSAVER_DEFAULT: Self = Self {
         policy: Policy::UseShader,
         defaults: RenderPreferences {
+            render_scale_percent: None,
             resolution: None,
             fps_cap: Some(30),
         },
@@ -409,49 +415,103 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn presets_round_down_to_even_pixels_and_validate_before_narrowing() {
-        assert_eq!(scaled_resolution([1920, 1080], 75), Some([1440, 810]));
-        assert_eq!(scaled_resolution([1366, 769], 50), Some([682, 384]));
-        assert_eq!(scaled_resolution([1366, 769], 75), Some([1024, 576]));
-        for (size, percent) in [
-            ([0, 1080], 75),
-            ([1920, 1], 50),
-            ([1920, 1080], 0),
-            ([16384, 16384], 50),
-            ([20000, 800], 50),
-            ([u32::MAX; 2], u32::MAX),
-            ([2_147_483_650; 2], 200),
-        ] {
-            assert_eq!(scaled_resolution(size, percent), None);
-        }
+    fn preview_matches_renderer_even_rounding_and_minimum() {
+        assert_eq!(scaled_resolution([1920, 1080], 75), [1440, 810]);
+        assert_eq!(scaled_resolution([1366, 769], 50), [682, 384]);
+        assert_eq!(scaled_resolution([1366, 769], 75), [1024, 576]);
+        assert_eq!(scaled_resolution([1, 3], 25), [1, 2]);
+        assert_eq!(scaled_resolution([1365, 769], 100), [1365, 769]);
     }
 
     #[test]
     fn v1_round_trip_keeps_explicit_pixels_and_omits_native() {
         let old = "version = 1\n[wallpaper]\npolicy = 'use-shader'\n[wallpaper.defaults]\nresolution = [1440, 810]\n";
         let mut doc: Document = toml::from_str(old).unwrap();
+        assert_eq!(doc.wallpaper.unwrap().defaults.render_scale_percent, None);
         assert_eq!(
-            Quality::loaded(doc.wallpaper.unwrap().defaults.resolution),
+            Quality::loaded(doc.wallpaper.unwrap().defaults),
             Quality::Custom
         );
         doc.screensaver = Some(Mode::SCREENSAVER_DEFAULT);
         let raw = toml::to_string(&doc).unwrap();
         assert!(!raw.contains("quality"));
+        assert!(!raw.contains("render_scale_percent"));
         assert_eq!(raw.matches("resolution").count(), 1);
         assert!(toml::from_str::<Document>(&raw).unwrap() == doc);
     }
 
     #[test]
+    fn scale_and_pixels_replace_one_another_at_each_layer() {
+        let fixed = parse(Some("640x480"), None).unwrap();
+        let scale = Quality::Balanced.resolve("", None).unwrap();
+        for (base, higher) in [(scale, fixed), (fixed, scale)] {
+            assert_eq!(Policy::UseShader.resolve(base, higher), higher);
+            assert_eq!(Policy::Override.resolve(base, higher), base);
+            assert_eq!(layer(base, higher), higher);
+            assert_eq!(
+                layer(base, parse(None, Some("30")).unwrap()),
+                RenderPreferences {
+                    fps_cap: Some(30),
+                    ..base
+                }
+            );
+        }
+        let full = RenderPreferences {
+            render_scale_percent: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(Quality::loaded(full), Quality::Relative(100));
+        assert_eq!(layer(scale, full), full);
+        assert_eq!(layer(fixed, full), full);
+        let other = RenderPreferences {
+            render_scale_percent: Some(63),
+            ..Default::default()
+        };
+        assert_eq!(Quality::loaded(other).resolve("", None).unwrap(), other);
+    }
+
+    #[test]
+    fn explicit_native_round_trips_through_a_shader_draft_and_unknown_keys_fail() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(FILENAME);
+        let doc = "version = 1\n[shaders.'/shader']\nrender_scale_percent = 100\n";
+        fs::write(&path, doc).unwrap();
+        let mut prefs = read(&path).unwrap();
+        let saved = prefs.shaders.get_mut("/shader").unwrap();
+        *saved = Quality::loaded(*saved).resolve("", None).unwrap();
+        fs::write(&path, toml::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(
+            read(&path).unwrap().shaders["/shader"].render_scale_percent,
+            Some(100)
+        );
+        fs::write(&path, format!("{doc}unknown_scale = 75\n")).unwrap();
+        assert!(read(&path).is_err());
+    }
+
+    #[test]
+    fn invalid_scale_blocks_preferences_load() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(FILENAME);
+        for value in ["24", "101", "75\nresolution = [640, 360]"] {
+            fs::write(&path, format!("version = 1\n[wallpaper]\npolicy = 'use-shader'\n[wallpaper.defaults]\nrender_scale_percent = {value}\n")).unwrap();
+            assert!(read(&path).is_err());
+        }
+    }
+
+    #[test]
     fn layers_only_override_explicit_fields() {
         let defaults = RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([640, 480]),
             fps_cap: Some(30),
         };
         let size = RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([320, 240]),
             fps_cap: None,
         };
         let rate = RenderPreferences {
+            render_scale_percent: None,
             resolution: None,
             fps_cap: Some(60),
         };
@@ -468,6 +528,7 @@ mod tests {
         assert_eq!(
             Policy::UseShader.resolve(defaults, rate),
             RenderPreferences {
+                render_scale_percent: None,
                 resolution: defaults.resolution,
                 fps_cap: rate.fps_cap
             }
@@ -476,6 +537,7 @@ mod tests {
         assert_eq!(
             layer(Policy::UseShader.resolve(defaults, rate), size),
             RenderPreferences {
+                render_scale_percent: None,
                 resolution: size.resolution,
                 fps_cap: rate.fps_cap
             }
@@ -492,6 +554,7 @@ mod tests {
         let wallpaper = Mode {
             policy: Policy::UseShader,
             defaults: RenderPreferences {
+                render_scale_percent: None,
                 resolution: Some([640, 480]),
                 fps_cap: Some(20),
             },
@@ -499,6 +562,7 @@ mod tests {
         let screensaver = Mode {
             policy: Policy::Override,
             defaults: RenderPreferences {
+                render_scale_percent: None,
                 resolution: Some([321, 181]),
                 fps_cap: Some(12),
             },
@@ -525,10 +589,12 @@ mod tests {
             fs::write(path, "original shader").unwrap();
         }
         let size = RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([320, 240]),
             fps_cap: None,
         };
         let rate = RenderPreferences {
+            render_scale_percent: None,
             resolution: None,
             fps_cap: Some(60),
         };
@@ -572,6 +638,7 @@ mod tests {
         let path = dir.join(FILENAME);
         let shader = Path::new("/library/A.glsl");
         let prefs = RenderPreferences {
+            render_scale_percent: None,
             resolution: None,
             fps_cap: Some(60),
         };
@@ -616,10 +683,12 @@ mod tests {
         let mut store = Store::load(&dir);
         let shader = Path::new("/library/A.glsl");
         let original = RenderPreferences {
+            render_scale_percent: None,
             resolution: None,
             fps_cap: Some(60),
         };
         let updated = RenderPreferences {
+            render_scale_percent: None,
             resolution: None,
             fps_cap: Some(30),
         };

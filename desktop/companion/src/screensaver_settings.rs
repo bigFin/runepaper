@@ -29,7 +29,7 @@ impl From<Mode> for Draft {
         Self {
             open: false,
             policy: mode.policy,
-            quality: Quality::loaded(mode.defaults.resolution),
+            quality: Quality::loaded(mode.defaults),
             size: TextEdit::new(
                 mode.defaults
                     .resolution
@@ -46,20 +46,19 @@ impl From<Mode> for Draft {
 }
 
 impl Draft {
-    fn preferences(&self, native: Result<[u32; 2], &'static str>) -> Result<Mode, &'static str> {
+    fn preferences(&self) -> Result<Mode, &'static str> {
         let (size, rate) = (self.size.text.trim(), self.rate.text.trim());
         Ok(Mode {
             policy: self.policy,
             defaults: self
                 .quality
-                .resolve(native, size, (!rate.is_empty()).then_some(rate))?,
+                .resolve(size, (!rate.is_empty()).then_some(rate))?,
         })
     }
 }
 
 fn save(s: &mut Settings) {
-    let native = s.reference_display().map(|(_, size)| size);
-    s.screensaver_settings.notice = match s.screensaver_settings.preferences(native) {
+    s.screensaver_settings.notice = match s.screensaver_settings.preferences() {
         Ok(mode) => match s.render_preferences.save_screensaver(mode) {
             Ok(()) => "Screensaver defaults saved. Wallpaper unchanged.".into(),
             Err(message) => message,
@@ -126,7 +125,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             ),
         )
         .child(caption(
-            "Used the next time the screensaver starts. Presets save a fixed size. Blank FPS uses the display rate.",
+            "Used the next time the screensaver starts. Presets save a percentage of each display's native size. Blank FPS uses the display rate.",
         ))
         .child(
             row()
@@ -201,7 +200,7 @@ mod tests {
     use crate::render_preferences::Store;
 
     #[test]
-    fn presets_require_geometry_only_at_save_and_leave_policy_and_fps_independent() {
+    fn presets_save_without_geometry_and_leave_policy_and_fps_independent() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("private");
         let mut s = Settings {
@@ -219,14 +218,16 @@ mod tests {
         save(&mut s);
         let saved = Store::load(&dir).screensaver();
         assert_eq!(saved.policy, Policy::Override);
-        assert_eq!(saved.defaults.resolution, Some([1920, 1080]));
+        assert_eq!(saved.defaults.resolution, None);
+        assert_eq!(saved.defaults.render_scale_percent, Some(75));
         assert_eq!(saved.defaults.fps_cap, Some(30));
-        assert_eq!(Draft::from(saved).quality, Quality::Custom);
+        assert_eq!(Draft::from(saved).quality, Quality::Balanced);
         s.output_sizes.clear();
         s.screensaver_settings.rate = TextEdit::new("");
         save(&mut s);
-        assert!(s.screensaver_settings.notice.contains("connected display"));
-        assert_eq!(Store::load(&dir).screensaver(), saved);
+        let uncapped = Store::load(&dir).screensaver();
+        assert_eq!(uncapped.defaults.render_scale_percent, Some(75));
+        assert_eq!(uncapped.defaults.fps_cap, None);
         s.screensaver_settings.quality = Quality::Native;
         save(&mut s);
         assert_eq!(Store::load(&dir).screensaver().defaults, Default::default());

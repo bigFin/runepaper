@@ -20,7 +20,7 @@ struct Draft {
 impl From<RenderPreferences> for Draft {
     fn from(prefs: RenderPreferences) -> Self {
         Self {
-            quality: Quality::loaded(prefs.resolution),
+            quality: Quality::loaded(prefs),
             size: TextEdit::new(
                 prefs
                     .resolution
@@ -37,13 +37,10 @@ impl From<RenderPreferences> for Draft {
 }
 
 impl Draft {
-    fn preferences(
-        &self,
-        native: Result<[u32; 2], &'static str>,
-    ) -> Result<RenderPreferences, &'static str> {
+    fn preferences(&self) -> Result<RenderPreferences, &'static str> {
         let (size, rate) = (self.size.text.trim(), self.rate.text.trim());
         self.quality
-            .resolve(native, size, (!rate.is_empty()).then_some(rate))
+            .resolve(size, (!rate.is_empty()).then_some(rate))
     }
 }
 
@@ -70,7 +67,6 @@ fn save(s: &mut Settings, key: &str, clear: bool) {
     if s.available().and_then(|path| source_key(path)) != Some(key) {
         return;
     }
-    let native = s.reference_display().map(|(_, size)| size);
     let draft = s
         .shader_preferences
         .drafts
@@ -79,7 +75,7 @@ fn save(s: &mut Settings, key: &str, clear: bool) {
     let prefs = if clear {
         RenderPreferences::default()
     } else {
-        match draft.preferences(native) {
+        match draft.preferences() {
             Ok(prefs) => prefs,
             Err(message) => {
                 draft.notice = message.into();
@@ -143,7 +139,7 @@ pub fn view(s: &Settings, k: &Kit) -> Option<El> {
     let clear_key = key.clone();
     panel = panel
         .child(caption(
-            "Inherit size uses the wallpaper default, or the screensaver default during idle playback. Blank FPS uses the mode default. Presets save a fixed size.",
+            "Inherit size uses the wallpaper default, or the screensaver default during idle playback. Blank FPS uses the mode default. Presets save a percentage of each display's native size.",
         ))
         .child(quality_selector(
             k,
@@ -275,6 +271,7 @@ mod tests {
             .save_recommendation(
                 path,
                 RenderPreferences {
+                    render_scale_percent: None,
                     resolution: Some([640, 360]),
                     fps_cap: Some(24),
                 },
@@ -290,6 +287,7 @@ mod tests {
         let saved = Store::load(&dir).recommendation(path);
         assert_eq!(saved.resolution, None);
         let defaults = RenderPreferences {
+            render_scale_percent: None,
             resolution: Some([1440, 810]),
             fps_cap: Some(60),
         };
@@ -299,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_save_freezes_pixels_and_clear_works_after_disconnect() {
+    fn preset_save_stays_relative_and_clear_works_after_disconnect() {
         let tmp = tempfile::tempdir().unwrap();
         let key = "/one/Shader.glsl";
         let path = Path::new(key);
@@ -327,17 +325,18 @@ mod tests {
         assert_eq!(
             saved,
             RenderPreferences {
-                resolution: Some([960, 540]),
+                render_scale_percent: Some(50),
+                resolution: None,
                 fps_cap: Some(24)
             }
         );
-        assert_eq!(Draft::from(saved).quality, Quality::Custom);
+        assert_eq!(Draft::from(saved).quality, Quality::Economy);
         s.output_sizes.clear();
         save(&mut s, key, false);
         assert!(
             s.shader_preferences.drafts[key]
                 .notice
-                .contains("connected display")
+                .contains("Preferences saved")
         );
         assert_eq!(s.render_preferences.recommendation(path), saved);
         save(&mut s, key, true);

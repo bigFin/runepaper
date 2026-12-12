@@ -29,12 +29,16 @@ pub fn validate_brightness(value: u8) -> Result<(), &'static str> {
     }
 }
 
-/// None delegates that setting to the compositor. These are launcher limits,
+/// Unset preferences inherit from lower layers. These are launcher limits,
 /// not a claim about every GPU's allocation capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderPreferences {
     pub resolution: Option<[u32; 2]>,
+    /// Whole percent of each output's native dimensions. With no fixed size,
+    /// None inherits (native at base scope); Some(100) explicitly selects native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_scale_percent: Option<u8>,
     pub fps_cap: Option<u32>,
 }
 /// Sparse assignments keyed by literal Wayland output name. An absent field
@@ -43,6 +47,13 @@ pub type OutputOverrides = std::collections::BTreeMap<String, RenderPreferences>
 
 pub fn validate_overrides(overrides: &OutputOverrides) -> Result<(), &'static str> {
     for (name, prefs) in overrides {
+        prefs.validate_override(name)?;
+    }
+    Ok(())
+}
+
+impl RenderPreferences {
+    pub fn validate_override(&self, name: &str) -> Result<(), &'static str> {
         if name.trim().is_empty()
             || name.len() > MAX_IDENTIFIER_BYTES
             || name.chars().any(char::is_control)
@@ -51,19 +62,24 @@ pub fn validate_overrides(overrides: &OutputOverrides) -> Result<(), &'static st
                 "A render override requires a literal output name without control characters.",
             );
         }
-        if prefs.is_default() {
+        if self.is_default() {
             return Err("An override needs a render size or FPS cap.");
         }
-        prefs.validate()?;
+        self.validate()
     }
-    Ok(())
-}
 
-impl RenderPreferences {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(percent) = self.render_scale_percent {
+            if self.resolution.is_some() {
+                return Err("Choose either a fixed render size or a render scale.");
+            }
+            if !(25..=100).contains(&percent) {
+                return Err("Render scale must be a whole percentage from 25 to 100.");
+            }
+        }
         if let Some([w, h]) = self.resolution
             && (!(1..=8192).contains(&w) || !(1..=8192).contains(&h) || w * h > 33_177_600)
         {
