@@ -159,26 +159,28 @@ fn strength(percent: u16) -> String {
         .into()
 }
 
-pub(super) const UNSUPPORTED: &str = "This companion supports GLSL with audio off or system playback only. Bundles, microphone audio and 3D Pipes are not supported in this version.";
+pub(super) const UNSUPPORTED: &str = "This companion supports standalone GLSL only. Bundles and 3D Pipes are not supported in this version.";
 pub(super) fn glsl(
     profile: &ConfirmedProfile,
 ) -> Result<papertoy_profile_store::LegacyGlsl<'_>, &'static str> {
-    profile.legacy_glsl().ok_or(UNSUPPORTED)
+    profile.glsl().ok_or(UNSUPPORTED)
 }
 
 pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> {
     let shader = glsl(source).map_err(io::Error::other)?;
     let mut args = managed_args(&source.selected_output, source.render, &source.overrides)?;
-    let audio = match shader.audio {
-        AudioMode::Off => "--no-audio",
-        AudioMode::SystemPlayback => "--audio-reactive",
-        _ => return Err(io::Error::other(UNSUPPORTED)),
+    let audio: &[&str] = match shader.audio {
+        AudioMode::Off => &["--no-audio"],
+        AudioMode::SystemPlayback => &["--audio-reactive"],
+        AudioMode::Microphone => &["--audio-reactive", "--audio-capture", "source"],
+        AudioMode::SystemAndMicrophone => &["--audio-reactive", "--audio-capture", "both"],
     };
-    match source.selected_output {
-        DisplayTarget::Named(_) => args.insert(0, audio.into()),
-        DisplayTarget::All => args.push(audio.into()),
-    }
-    if shader.audio == AudioMode::SystemPlayback {
+    let at = match source.selected_output {
+        DisplayTarget::Named(_) => 0,
+        DisplayTarget::All => args.len(),
+    };
+    args.splice(at..at, audio.iter().copied().map(String::from));
+    if shader.audio != AudioMode::Off {
         let c = shader.audio_controls;
         if c.time_reactive {
             args.extend([
@@ -443,7 +445,7 @@ impl Drop for Renderer {
         // Bound that courtesy period: a wedged helper/renderer must not keep
         // capturing after Quit, an audio-mode change, or a failed Apply.
         self.tx.take();
-        if self.audio == AudioMode::SystemPlayback {
+        if self.audio != AudioMode::Off {
             let deadline = Instant::now() + Duration::from_millis(300);
             while Instant::now() < deadline && matches!(self.exit_info(), Ok(None)) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -524,33 +526,73 @@ mod tests {
             audio
         }
         assert_eq!(launch_args(&p).unwrap(), ["--all-displays", "--no-audio"]);
-        audio(&mut p).mode = AudioMode::SystemPlayback;
-        for time in [false, true] {
-            for visual in [false, true] {
-                for glow in [false, true] {
-                    audio(&mut p).controls.time_reactive = time;
-                    audio(&mut p).controls.visual_reactive = visual;
-                    audio(&mut p).recipe = if glow {
-                        AudioRecipe::SoftGlow
-                    } else {
-                        AudioRecipe::ShaderOnly
-                    };
-                    let mut want = vec!["--all-displays", "--audio-reactive"];
-                    if time {
-                        want.extend(["--audio-time-reactive", "--audio-time-strength", "1.35"]);
+        for named in [false, true] {
+            p.selected_output = if named {
+                DisplayTarget::Named("DP-1".into())
+            } else {
+                DisplayTarget::All
+            };
+            for (mode, capture) in [
+                (AudioMode::Off, None),
+                (AudioMode::Microphone, Some("source")),
+                (AudioMode::SystemAndMicrophone, Some("both")),
+                (AudioMode::SystemPlayback, None),
+            ] {
+                audio(&mut p).mode = mode;
+                for time in [false, true] {
+                    for visual in [false, true] {
+                        for glow in [false, true] {
+                            audio(&mut p).controls.time_reactive = time;
+                            audio(&mut p).controls.visual_reactive = visual;
+                            audio(&mut p).recipe = if glow {
+                                AudioRecipe::SoftGlow
+                            } else {
+                                AudioRecipe::ShaderOnly
+                            };
+                            let mut want = Vec::new();
+                            if !named {
+                                want.push("--all-displays");
+                            }
+                            want.push(if mode == AudioMode::Off {
+                                "--no-audio"
+                            } else {
+                                "--audio-reactive"
+                            });
+                            if let Some(value) = capture {
+                                want.extend(["--audio-capture", value]);
+                            }
+                            if named {
+                                want.extend(["--output", "DP-1"]);
+                            }
+                            if mode == AudioMode::Off {
+                                assert_eq!(launch_args(&p).unwrap(), want);
+                                continue;
+                            }
+                            if time {
+                                want.extend([
+                                    "--audio-time-reactive",
+                                    "--audio-time-strength",
+                                    "1.35",
+                                ]);
+                            }
+                            if visual {
+                                want.extend([
+                                    "--audio-visual-reactive",
+                                    "--audio-visual-strength",
+                                    "2.05",
+                                ]);
+                            }
+                            if glow {
+                                want.extend([
+                                    "--audio-recipe",
+                                    "soft-glow",
+                                    "--audio-recipe-strength",
+                                    "0.45",
+                                ]);
+                            }
+                            assert_eq!(launch_args(&p).unwrap(), want);
+                        }
                     }
-                    if visual {
-                        want.extend(["--audio-visual-reactive", "--audio-visual-strength", "2.05"]);
-                    }
-                    if glow {
-                        want.extend([
-                            "--audio-recipe",
-                            "soft-glow",
-                            "--audio-recipe-strength",
-                            "0.45",
-                        ]);
-                    }
-                    assert_eq!(launch_args(&p).unwrap(), want);
                 }
             }
         }

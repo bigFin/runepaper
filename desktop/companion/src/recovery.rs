@@ -400,8 +400,8 @@ mod tests {
         }
     }
     #[test]
-    fn unsupported_engines_and_capture_never_reach_renderer() {
-        for p in modern() {
+    fn unsupported_engines_never_reach_renderer() {
+        for p in modern().into_iter().filter(|p| p.glsl().is_none()) {
             assert_eq!(
                 crate::wire::launch_args(&p).unwrap_err().to_string(),
                 crate::wire::UNSUPPORTED

@@ -96,6 +96,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
         let path = dir.path().join("Original.glsl");
+        let mut audio = crate::audio_preferences::Store::load(&dir.path().join("profile"));
+        audio
+            .save_with_item(
+                crate::audio_preferences::Global {
+                    audio: papertoy_profile_store::AudioMode::SystemAndMicrophone,
+                    ..Default::default()
+                },
+                &path,
+                crate::audio_preferences::Override {
+                    audio: Some(papertoy_profile_store::AudioMode::Microphone),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let good = "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }\n";
         fs::write(&path, "original on disk").unwrap();
         fs::write(dir.path().join("expected"), good).unwrap();
@@ -118,6 +132,7 @@ mod tests {
                 std::str::from_utf8(&python.stdout).unwrap().trim(),
                 "import pathlib, sys
 root = pathlib.Path(__file__).parent
+assert sys.argv[1:] == ['--preview-live-auto-glsl']
 if sys.stdin.buffer.read() != (root / 'expected').read_bytes():
     sys.exit(1)
 sys.stdout.buffer.write((root / 'frame').read_bytes())

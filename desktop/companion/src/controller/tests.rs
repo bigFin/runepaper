@@ -31,6 +31,309 @@ fn quiet_fixture(root: &Path) -> Controller {
     Controller::new(bin, root.into(), root.join("config"), Default::default())
 }
 
+fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
+    let path = root.join("music.glsl");
+    fs::write(&path, "music").unwrap();
+    Action::Apply(
+        ShaderSource::Library(path),
+        DisplayTarget::All,
+        Default::default(),
+        mode,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        Default::default(),
+        brightness,
+    )
+}
+
+#[test]
+fn late_stop_after_writer_settles_uses_the_normal_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = quiet_fixture(tmp.path());
+    let (worker, jobs) = mpsc::sync_channel(1);
+    let mut s = crate::settings::Settings {
+        worker: Some(worker),
+        ..Default::default()
+    };
+    s.send(audio_apply(tmp.path(), AudioMode::Microphone, 100));
+    let prompt = c.work(jobs.try_recv().unwrap()).unwrap_err();
+    s.report(c.report(1, prompt, false));
+    s.send(Action::ConfirmMicrophone(1));
+    let mut ready = None;
+    let text = c
+        .work_reporting(jobs.try_recv().unwrap(), &mut |r| ready = Some(r))
+        .unwrap();
+    // Simulate a slow UI: READY is visible but the final reply is still queued.
+    s.report(ready.unwrap());
+    s.send(Action::Pause);
+    s.report(c.report(2, text, false));
+    let pause = jobs.try_recv().unwrap();
+    assert!(matches!(pause, Job(3, Action::Pause, 0)));
+    let text = c.work(pause).unwrap();
+    s.report(c.report(3, text, false));
+    assert!(s.playback == Playback::Paused && s.live_microphone().is_none());
+    assert!(c.renderer.is_none());
+}
+
+#[test]
+fn settings_and_tray_can_stop_microphone_while_profile_writer_is_blocked() {
+    use crate::settings::{Page, Settings, view};
+    use rune::{Env, Key, KeyEvent, Runtime, TrayItem};
+    for (tray, quiet) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("mock-recorder"), "").unwrap();
+        let c = quiet_fixture(root);
+        let dir = c.dir.clone();
+        private_dir(&dir).unwrap();
+        let (jobs, rx) = mpsc::sync_channel(1);
+        let (reports, responses) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            c.run(rx, |r| {
+                let _ = reports.send(r);
+            })
+        });
+        let mut s = Settings {
+            worker: Some(jobs),
+            page: Page::Settings,
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(5);
+        let receive = || responses.recv_timeout(timeout).expect("controller report");
+        s.send(audio_apply(root, AudioMode::Microphone, 100));
+        s.report(receive());
+        let (token, _, identity) = s.microphone_prompt.as_ref().unwrap();
+        assert!(identity.contains(root.join("music.glsl").to_str().unwrap()));
+        let (entered, held) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let _hook = store::test_hooks::before_next_replace(&dir, move || {
+            entered.send(()).map_err(io::Error::other)?;
+            blocked
+                .recv_timeout(Duration::from_secs(15))
+                .map_err(io::Error::other)
+        });
+        s.send(Action::ConfirmMicrophone(*token));
+        held.recv_timeout(timeout).unwrap();
+        s.report(receive());
+        assert_eq!(s.live_microphone(), Some(AudioMode::Microphone));
+        assert!(
+            s.playback_switch_disabled(),
+            "ordinary jobs must stay serialized"
+        );
+        assert!(s.tray_menu().contains(&TrayItem::action(
+            "pause",
+            "Stop microphone & pause wallpaper"
+        )));
+        assert!(
+            s.tray_menu()
+                .contains(&TrayItem::action("quiet", Quiet::Off.toggle_label()))
+        );
+        let processes = ["pid", "recorder-pid"]
+            .map(|file| Path::new("/proc").join(fs::read_to_string(root.join(file)).unwrap()));
+        assert!(processes.iter().all(|p| p.exists()));
+        let mut rt = Runtime::new(s, view, (1100., 950.), Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| {
+            n.label().is_some_and(|label| {
+                label.contains("Microphone capture requested. Stop microphone")
+            })
+        }));
+        if tray {
+            if quiet {
+                rt.state.toggle_quiet()
+            } else {
+                crate::tray::pause(&mut rt.state)
+            }
+        } else {
+            let key = if quiet { "quiet-mode" } else { "playback" };
+            for _ in 0..80 {
+                if rt.presented_focus_key() == Some(key) {
+                    break;
+                }
+                rt.key(KeyEvent {
+                    key: Key::Tab,
+                    mods: Default::default(),
+                });
+                rt.frame(0.);
+            }
+            assert_eq!(rt.presented_focus_key(), Some(key));
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+        }
+        rt.state.report(
+            responses
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stop while writer held"),
+        );
+        assert!(processes.iter().all(|p| !p.exists()));
+        assert!(rt.state.playback == Playback::Paused && rt.state.live_microphone().is_none());
+        if quiet {
+            rt.state.report(receive());
+            assert_eq!(rt.state.quiet, Quiet::On);
+            assert!(crate::quiet::enabled(&dir).unwrap());
+        }
+        assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+        release.send(()).unwrap();
+        let settled = receive();
+        assert!(settled.running_audio.is_none() && settled.confirmed_apply.is_none());
+        rt.state.report(settled);
+        assert!(rt.state.save_stop.is_none());
+        drop(rt);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn microphone_is_one_start_only_even_across_resume_quiet_exit_and_login() {
+    for (mode, flag) in [
+        (AudioMode::Microphone, "source"),
+        (AudioMode::SystemAndMicrophone, "both"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = quiet_fixture(root);
+        c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+        assert!(
+            c.work(Job(2, audio_apply(root, mode, 100), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        assert!(!root.join("pid").exists());
+        assert_eq!(
+            c.report(2, String::new(), false)
+                .microphone_prompt
+                .unwrap()
+                .1,
+            mode
+        );
+        c.work(Job(3, Action::ConfirmMicrophone(2), 0)).unwrap();
+        let r = c.report(3, String::new(), false);
+        assert_eq!(r.running_audio, Some(mode));
+        assert_eq!(r.confirmed_apply, Some(2));
+        assert!(r.microphone_prompt.is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("argv")).unwrap(),
+            format!("--all-displays\n--audio-reactive\n--audio-capture\n{flag}")
+        );
+        assert!(
+            fs::read_to_string(c.dir.join(store::PROFILE_FILENAME))
+                .unwrap()
+                .contains("version = 2")
+        );
+        assert_eq!(
+            store::load(&c.dir)
+                .unwrap()
+                .unwrap()
+                .profile
+                .glsl()
+                .unwrap()
+                .audio,
+            mode
+        );
+        c.work(Job(4, Action::Pause, 0)).unwrap();
+        assert!(c.work(Job(5, Action::ConfirmMicrophone(2), 0)).is_err());
+        assert!(c.work(Job(6, Action::Resume, 0)).is_err());
+        assert!(c.renderer.is_none());
+        c.work(Job(7, Action::ConfirmMicrophone(6), 0)).unwrap();
+        let pid = fs::read_to_string(root.join("pid")).unwrap();
+        c.work(Job(8, Action::SetQuiet(true), 0)).unwrap();
+        assert!(c.renderer.is_none() && !Path::new("/proc").join(pid).exists());
+        c.work(Job(9, Action::SetQuiet(false), c.quiet.epoch))
+            .unwrap();
+        assert!(c.renderer.is_none());
+        let epoch = c.quiet.epoch;
+        assert!(c.work(Job(10, Action::Resume, epoch)).is_err());
+        assert!(c.renderer.is_none());
+        c.work(Job(11, Action::ConfirmMicrophone(10), epoch))
+            .unwrap();
+        c.lost("exit");
+        assert!(c.work(Job(12, Action::Retry, epoch)).is_err());
+        assert!(c.renderer.is_none());
+        drop(c);
+        fs::remove_file(root.join("pid")).unwrap();
+        for action in [Action::LoadDraft, Action::Restore, Action::LoginRestore] {
+            let mut c = quiet_fixture(root);
+            let status = c.work(Job(1, action, 0)).unwrap_or_else(|e| e);
+            assert!(status.contains("confirm"));
+            let r = c.report(1, status, false);
+            assert_eq!(r.restored.unwrap().2, mode);
+            assert!(r.playback == Playback::Idle && r.running_audio.is_none());
+            assert!(!root.join("pid").exists());
+        }
+    }
+}
+
+#[test]
+fn microphone_prompt_preserves_running_child_and_cannot_be_reused_for_another_intent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    assert!(
+        c.work(Job(2, audio_apply(root, AudioMode::Microphone, 100), 0))
+            .is_err()
+    );
+    c.work(Job(3, Action::CancelMicrophone, 0)).unwrap();
+    assert!(c.work(Job(4, Action::ConfirmMicrophone(2), 0)).is_err());
+    assert!(
+        c.work(Job(5, audio_apply(root, AudioMode::Microphone, 100), 0))
+            .is_err()
+    );
+    assert!(
+        c.work(Job(
+            6,
+            audio_apply(root, AudioMode::SystemAndMicrophone, 100),
+            0
+        ))
+        .is_err()
+    );
+    assert!(c.work(Job(7, Action::ConfirmMicrophone(5), 0)).is_err());
+    assert_eq!(c.renderer.as_ref().unwrap().audio, AudioMode::Off);
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert!(Path::new("/proc").join(pid).exists());
+}
+
+#[test]
+fn parked_microphone_and_failed_gain_fallback_each_require_a_new_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    fs::write(root.join("absent"), "").unwrap();
+    assert!(
+        c.work(Job(1, audio_apply(root, AudioMode::Microphone, 100), 0))
+            .is_err()
+    );
+    c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+    assert!(c.waiting.is_some());
+    fs::remove_file(root.join("absent")).unwrap();
+    fs::remove_file(root.join("pid")).unwrap();
+    assert!(c.work(Job(3, Action::Retry, 0)).is_err());
+    assert!(!root.join("pid").exists());
+    c.work(Job(4, Action::ConfirmMicrophone(3), 0)).unwrap();
+    assert!(c.renderer.is_some());
+    // Fail only the replacement. An ungated fallback would spawn the mock again.
+    fs::write(
+        &c.bin,
+        include_str!("mock_renderer.py").replace(
+            "previous = root",
+            "if '--no-audio' in sys.argv: sys.exit(1)\nprevious = root",
+        ),
+    )
+    .unwrap();
+    fs::remove_file(root.join("pid")).unwrap();
+    let error = c
+        .work(Job(5, audio_apply(root, AudioMode::Off, 50), 0))
+        .unwrap_err();
+    assert!(error.contains("confirm microphone"), "{error}");
+    assert!(c.renderer.is_none() && !root.join("pid").exists());
+    assert!(c.work(Job(6, Action::ConfirmMicrophone(3), 0)).is_err());
+}
+
 #[test]
 fn imported_bytes_are_checked_once_then_restore_and_retry_are_offline() {
     let tmp = tempfile::tempdir().unwrap();

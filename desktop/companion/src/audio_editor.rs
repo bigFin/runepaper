@@ -92,7 +92,7 @@ impl Draft {
         // on an unfinished edit that is hidden after switching a response off.
         let value = |field, max, enabled, fallback| {
             let parsed = percent(field, max);
-            if audio == AudioMode::SystemPlayback && enabled {
+            if audio != AudioMode::Off && enabled {
                 parsed?.ok_or("Enter a whole percentage for each enabled audio strength.")
             } else {
                 Ok(parsed.ok().flatten().unwrap_or(fallback))
@@ -173,6 +173,7 @@ impl Settings {
 
 fn edit<'a>(s: &'a mut Settings, key: Option<&str>) -> &'a mut Draft {
     if let Some(key) = key {
+        s.invalidate_microphone_prompt();
         let draft = s
             .audio_editor
             .drafts
@@ -186,12 +187,12 @@ fn edit<'a>(s: &'a mut Settings, key: Option<&str>) -> &'a mut Draft {
     }
 }
 
-fn options<T: Copy + Eq + 'static>(
+fn options<T: Copy + Eq + 'static, const N: usize>(
     k: &Kit,
     key: Option<&str>,
     label: &'static str,
     current: Option<T>,
-    values: [(&'static str, T); 2],
+    values: [(&'static str, T); N],
     set: fn(&mut Override, Option<T>),
 ) -> El {
     let mut buttons = row().flex_wrap().gap(space::S1);
@@ -315,6 +316,9 @@ fn save(s: &mut Settings, key: &str, reset: bool) {
     if s.selected_audio_key() != Some(key) {
         return;
     }
+    if reset {
+        s.invalidate_microphone_prompt();
+    }
     let draft = s.audio_editor.drafts.get_mut(key).unwrap();
     let item = if reset {
         Ok(Override::default())
@@ -371,10 +375,7 @@ pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
             Some(key),
             "Mode",
             draft.choices.audio,
-            [
-                ("Off", AudioMode::Off),
-                ("System playback", AudioMode::SystemPlayback),
-            ],
+            crate::audio_preferences::MODES,
             |c, v| c.audio = v,
         ))
         .child(options(
@@ -653,6 +654,17 @@ mod tests {
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.audio_editor.expanded.as_deref(), Some(A));
         let tree = rt.accessibility_tree();
+        for option in [
+            "Inherit",
+            "Off",
+            "System playback",
+            "Microphone",
+            "System + Microphone",
+        ] {
+            let name = format!("Mode: {option}");
+            assert!(rt.find(&format!("audio-Mode:{option}")).is_some());
+            assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(&name)));
+        }
         for response in ["Time response", "Visual response"] {
             for option in ["Inherit", "Off", "On"] {
                 let name = format!("{response}: {option}");

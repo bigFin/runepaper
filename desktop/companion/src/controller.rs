@@ -17,7 +17,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc::{Receiver, RecvTimeoutError},
 };
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ pub enum Action {
     #[cfg(test)]
     LoginRestore,
     LoadDraft,
+    ConfirmMicrophone(u64),
+    CancelMicrophone,
     Pause,
     Resume,
     SetQuiet(bool),
@@ -166,6 +168,10 @@ type RestoredDraft = (
 );
 #[derive(Default)]
 pub struct Report {
+    pub save_progress: bool,
+    pub save_stop: Option<SaveStop>,
+    pub microphone_prompt: Option<(u64, AudioMode, String)>,
+    pub running_audio: Option<AudioMode>,
     pub id: u64,
     pub text: String,
     pub screensaver: bool,
@@ -180,6 +186,38 @@ pub struct Report {
     pub quiet_epoch: u64,
     pub quiet_event: bool,
 }
+
+// A single-use interruption slot belongs to exactly one save. Closing it and
+// reading the last request is atomic: a late click must use the normal inbox.
+#[derive(Clone, Default)]
+pub struct SaveStop(Arc<AtomicU8>);
+impl SaveStop {
+    const OPEN: u8 = 0;
+    const PAUSE: u8 = 1;
+    const QUIET: u8 = 2;
+    const CLOSED: u8 = 3;
+
+    pub fn request(&self, quiet: bool) -> bool {
+        self.0
+            .compare_exchange(
+                Self::OPEN,
+                if quiet { Self::QUIET } else { Self::PAUSE },
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    fn take(&self, closing: bool) -> Option<bool> {
+        if !closing && self.0.load(Ordering::Acquire) == Self::OPEN {
+            return None;
+        }
+        match self.0.swap(Self::CLOSED, Ordering::AcqRel) {
+            Self::PAUSE => Some(false),
+            Self::QUIET => Some(true),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone)]
 struct Candidate {
     profile: ConfirmedProfile,
@@ -187,6 +225,12 @@ struct Candidate {
     restore: bool,
     initialize_draft: bool,
     apply_id: Option<u64>,
+}
+// Only a reply to the current prompt may enter the confirmed branch.
+// Neither a parked candidate nor a profile can carry authorization.
+enum Submission {
+    Request(Candidate),
+    Confirmed(Candidate),
 }
 type SaveResult = Result<i64, StoreError>;
 
@@ -214,6 +258,7 @@ pub struct Controller {
     restored_brightness: Option<u8>,
     confirmed_apply: Option<u64>,
     waiting: Option<Candidate>,
+    microphone_prompt: Option<(u64, Candidate)>,
     recovery: bool,
     retry: bool,
     paused: bool,
@@ -324,6 +369,7 @@ impl Controller {
             restored_brightness: None,
             confirmed_apply: None,
             waiting: None,
+            microphone_prompt: None,
             recovery: false,
             retry: false,
             paused: false,
@@ -453,6 +499,12 @@ impl Controller {
             Ok(self.quiet().status().into())
         } else if self.renderer.is_some() {
             Ok("Saved wallpaper inspected. Running wallpaper is unchanged.".into())
+        } else if self
+            .restored
+            .as_ref()
+            .is_some_and(|draft| draft.2.uses_microphone())
+        {
+            Ok("Saved wallpaper requests microphone capture. Open Settings and confirm before starting playback.".into())
         } else if self.paused && saved.is_some() {
             Ok("Paused. Use Resume wallpaper to start the saved wallpaper.".into())
         } else if saved.is_some() {
@@ -466,6 +518,7 @@ impl Controller {
             return None;
         }
         self.quiet_applied_epoch = self.quiet.epoch;
+        self.microphone_prompt = None;
         // A different Off record can mean we missed a whole On/Off cycle.
         // Don't keep an old renderer or allow Retry to replay anything parked.
         if self.renderer.take().is_some() && self.saved.is_some() {
@@ -519,11 +572,11 @@ impl Controller {
         initialize_draft: bool,
     ) -> Result<String, String> {
         let saved = self.load()?;
-        self.paused = false;
-        self.renderer.take();
         self.waiting = None;
         self.retry = false;
         let Some(saved) = saved else {
+            self.paused = false;
+            self.renderer.take();
             if required {
                 return Err(
                     "No saved wallpaper. Choose a shader and Apply wallpaper first.".into(),
@@ -539,13 +592,13 @@ impl Controller {
         self.submit(
             gate,
             id,
-            Candidate {
+            Submission::Request(Candidate {
                 expected: Some(saved.clone()),
                 profile: saved.profile,
                 restore: true,
                 initialize_draft,
                 apply_id: None,
-            },
+            }),
             &mut |_| {},
         )
     }
@@ -568,6 +621,7 @@ impl Controller {
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
         self.refresh_quiet();
+        let prompt = self.microphone_prompt.take();
         let stale = quiet_epoch != self.quiet.epoch;
         if self.quiet().blocks_playback() || stale {
             match action {
@@ -576,7 +630,10 @@ impl Controller {
                     self.defer_restore = true;
                     return self.load_draft();
                 }
-                Action::Apply(..) | Action::Resume | Action::Retry => {
+                Action::Apply(..)
+                | Action::Resume
+                | Action::Retry
+                | Action::ConfirmMicrophone(_) => {
                     return Err(match self.quiet() {
                         Quiet::Off => "Quiet mode changed. Start wallpaper again when ready.",
                         Quiet::Unavailable => {
@@ -603,6 +660,27 @@ impl Controller {
             Action::LoadDraft => {
                 self.defer_restore = true;
                 self.load_draft()
+            }
+            Action::CancelMicrophone => {
+                // Let a paused user apply a silent draft instead of forcing
+                // them to resume the saved microphone wallpaper first.
+                if prompt.is_some() && self.renderer.is_none() {
+                    self.paused = false;
+                }
+                Ok("Microphone request cancelled. Playback unchanged.".into())
+            }
+            Action::ConfirmMicrophone(request) => {
+                let (_, candidate) = prompt
+                    .filter(|(token, _)| *token == request)
+                    .ok_or("Microphone confirmation expired. Start again.")?;
+                let gate = self.playback_gate()?;
+                let witness = self.read_witness(gate.directory())?;
+                if self.read_checked_profile(witness)? != candidate.expected {
+                    return Err(self.needs_inspection(
+                        "Saved wallpaper changed before microphone confirmation",
+                    ));
+                }
+                self.submit(&gate, id, Submission::Confirmed(candidate), emit)
             }
             Action::Pause => {
                 if self.renderer.take().is_none() {
@@ -636,7 +714,9 @@ impl Controller {
                         self.read_profile()
                     };
                     match actual {
-                        Ok(actual) if actual == c.expected => self.submit(&gate, id, c, emit),
+                        Ok(actual) if actual == c.expected => {
+                            self.submit(&gate, id, Submission::Request(c), emit)
+                        }
                         Ok(_) if witness.is_some() => Err(self.needs_inspection(
                             "The saved wallpaper changed. Pending wallpaper was discarded",
                         )),
@@ -752,19 +832,20 @@ impl Controller {
                 self.submit(
                     &gate,
                     id,
-                    Candidate {
+                    Submission::Request(Candidate {
                         profile,
                         expected: self.saved.clone(),
                         restore: false,
                         initialize_draft: false,
                         apply_id: Some(id),
-                    },
+                    }),
                     emit,
                 )
             }
         }
     }
     fn lost(&mut self, why: impl std::fmt::Display) -> String {
+        self.microphone_prompt = None;
         self.renderer.take();
         self.retry = true;
         format!("Renderer stopped: {why}.")
@@ -778,6 +859,7 @@ impl Controller {
         }
     }
     fn output_lost(&mut self) -> String {
+        self.microphone_prompt = None;
         let r = self.renderer.take().expect("owned renderer reported loss");
         // Never replay an interrupted trial. Retry reads whichever revision
         // actually made it to disk, even if loss interrupted FINALIZE.
@@ -810,9 +892,12 @@ impl Controller {
         &mut self,
         gate: &Arc<PlaybackGate>,
         id: u64,
-        c: Candidate,
+        submission: Submission,
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
+        let c = match &submission {
+            Submission::Request(c) | Submission::Confirmed(c) => c,
+        };
         // A gain change used to be shader-only: even an invalid shader left the
         // confirmed wallpaper running. Keep that guarantee across replacement
         // by relaunching the saved snapshot, never the failed draft or origin.
@@ -824,7 +909,7 @@ impl Controller {
             .as_ref()
             .is_some_and(|r| r.brightness != brightness);
         let mut may_restore = true;
-        match self.submit_once(gate, id, c, emit, &mut may_restore) {
+        match self.submit_once(gate, id, submission, emit, &mut may_restore) {
             Err(why)
                 if changed_gain
                     && may_restore
@@ -860,6 +945,23 @@ impl Controller {
         id: u64,
         emit: &mut dyn FnMut(Report),
     ) -> Result<SaveSettlement, String> {
+        // Advertise READY before the writer can enter a blocking store call.
+        // This is a progress update, not a confirmation of the saved profile.
+        let stop_capture = self
+            .renderer
+            .as_ref()
+            .filter(|r| r.audio.uses_microphone())
+            .map(|_| SaveStop::default());
+        if let Some(stop) = &stop_capture {
+            let mut progress = self.report(
+                id,
+                "Microphone capture requested. Saving wallpaper…".into(),
+                false,
+            );
+            progress.save_progress = true;
+            progress.save_stop = Some(stop.clone());
+            emit(progress);
+        }
         let dir = self.dir.clone();
         let candidate = c.clone();
         let gate = Arc::clone(gate);
@@ -872,25 +974,34 @@ impl Controller {
                 drop(gate);
                 result
             });
-        let writer = match writer {
-            Ok(writer) => writer,
-            Err(e) => {
-                return Ok(SaveSettlement {
-                    result: Ok(Err(e.into())),
-                    revoked: None,
-                });
-            }
-        };
         // Keep the inbox serialized until this save settles. Only this thread
         // owns the renderer; the writer cannot start, finalize or restore it.
         let mut revoked = None;
-        let mut observe = || -> Result<(), String> {
+        let mut observe = |closing: bool| -> Result<(), String> {
             if self.stop.load(Ordering::Acquire) {
                 self.renderer.take();
                 // A blocked fsync cannot be cancelled by a thread. On shutdown
                 // only, leave it to settle or die with the process. No more jobs
                 // run here; the writer still holds the playback gate.
                 return Err("Quitting; playback stopped.".into());
+            }
+            if let Some(quiet) = stop_capture.as_ref().and_then(|stop| stop.take(closing)) {
+                // Stop and reap before touching the filesystem, even if
+                // publishing Quiet itself will fail or block.
+                self.renderer.take();
+                self.paused = true;
+                self.defer_restore = true;
+                let text = "Paused. Microphone capture stopped. Waiting for the save to finish."
+                    .to_string();
+                revoked = Some(text.clone());
+                let mut progress = self.report(id, text, false);
+                progress.save_progress = true;
+                emit(progress);
+                if quiet {
+                    let text = self.set_quiet(true).unwrap_or_else(|e| e);
+                    revoked = Some(text.clone());
+                    emit(self.report(id, text, true));
+                }
             }
             let quiet = self.refresh_quiet();
             let loss = if quiet.is_none() && revoked.is_none() {
@@ -909,17 +1020,29 @@ impl Controller {
                     Some(Err(e)) => Some(self.lost(e)),
                     _ => None,
                 };
+                if stop_capture.is_some()
+                    && let Some(text) = &revoked
+                {
+                    let mut progress = self.report(id, text.clone(), false);
+                    progress.save_progress = true;
+                    emit(progress);
+                }
             }
             Ok(())
         };
-        while !writer.is_finished() {
-            observe()?;
-            std::thread::sleep(SAVE_POLL);
-        }
-        let result = writer.join();
+        let result = match writer {
+            Ok(writer) => {
+                while !writer.is_finished() {
+                    observe(false)?;
+                    std::thread::sleep(SAVE_POLL);
+                }
+                writer.join()
+            }
+            Err(e) => Ok(Err(e.into())),
+        };
         // Check policy and renderer again after observing settlement,
         // including for a replacement that has no FINALIZE exchange.
-        observe()?;
+        observe(true)?;
         Ok(SaveSettlement { result, revoked })
     }
 
@@ -970,11 +1093,22 @@ impl Controller {
         &mut self,
         gate: &Arc<PlaybackGate>,
         id: u64,
-        c: Candidate,
+        submission: Submission,
         emit: &mut dyn FnMut(Report),
         may_restore: &mut bool,
     ) -> Result<String, String> {
         self.check_quiet_transaction()?;
+        // Gate every renderer start, including automatic gain recovery, before
+        // replacing a running child. Only the bare candidate can be parked.
+        let c = match submission {
+            Submission::Request(c) if wire::glsl(&c.profile)?.audio.uses_microphone() => {
+                self.microphone_prompt = Some((id, c));
+                return Err(
+                    "Open Settings to confirm microphone capture for this wallpaper.".into(),
+                );
+            }
+            Submission::Request(c) | Submission::Confirmed(c) => c,
+        };
         // Draft-only inspection does not hold this gate. Always inspect the
         // current witness under it again before giving a renderer any input.
         let previous_intent = self.read_witness(gate.directory())?;
@@ -993,16 +1127,17 @@ impl Controller {
         let title = name(Path::new(shader.shader_path));
         // Display and audio preferences are startup-only. Stop and reap our
         // previous child before launching its replacement, not two surfaces.
-        let restart = self.renderer.as_ref().is_some_and(|r| {
-            r.output != c.profile.selected_output
-                || r.brightness != shader.brightness
-                || r.render != c.profile.render
-                || (c.profile.selected_output == DisplayTarget::All
-                    && r.overrides != c.profile.overrides)
-                || r.audio != shader.audio
-                || r.recipe != shader.recipe
-                || r.audio_controls != shader.audio_controls
-        });
+        let restart = c.restore
+            || self.renderer.as_ref().is_some_and(|r| {
+                r.output != c.profile.selected_output
+                    || r.brightness != shader.brightness
+                    || r.render != c.profile.render
+                    || (c.profile.selected_output == DisplayTarget::All
+                        && r.overrides != c.profile.overrides)
+                    || r.audio != shader.audio
+                    || r.recipe != shader.recipe
+                    || r.audio_controls != shader.audio_controls
+            });
         if restart {
             self.renderer.take();
         }
@@ -1135,13 +1270,29 @@ impl Controller {
         }
     }
     fn report(&mut self, id: u64, text: String, quiet_event: bool) -> Report {
+        let microphone_prompt = self.microphone_prompt.as_ref().and_then(|(token, c)| {
+            let g = wire::glsl(&c.profile).ok()?;
+            Some((
+                *token,
+                g.audio,
+                format!("{} on {}", g.shader_path, c.profile.selected_output.label()),
+            ))
+        });
         Report {
+            save_progress: false,
+            save_stop: None,
+            microphone_prompt,
+            running_audio: self.renderer.as_ref().map(|r| r.audio),
             id,
             text,
             restored: self.restored.take(),
             restored_brightness: self.restored_brightness.take(),
             confirmed_apply: self.confirmed_apply.take(),
-            waiting_apply: self.waiting.as_ref().and_then(|c| c.apply_id),
+            waiting_apply: self
+                .waiting
+                .as_ref()
+                .or_else(|| self.microphone_prompt.as_ref().map(|(_, c)| c))
+                .and_then(|c| c.apply_id),
             retry: self.retry,
             playback: if self.renderer.is_some() {
                 Playback::Running

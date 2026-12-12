@@ -108,6 +108,9 @@ pub enum AudioMode {
     SystemAndMicrophone,
 }
 impl AudioMode {
+    pub fn uses_microphone(self) -> bool {
+        matches!(self, Self::Microphone | Self::SystemAndMicrophone)
+    }
     fn is_off(&self) -> bool {
         *self == Self::Off
     }
@@ -399,6 +402,10 @@ pub struct LegacyGlsl<'a> {
 }
 impl ConfirmedProfile {
     pub fn legacy_glsl(&self) -> Option<LegacyGlsl<'_>> {
+        self.glsl().filter(|g| !g.audio.uses_microphone())
+    }
+    /// Borrow standalone GLSL, including v2 capture intent.
+    pub fn glsl(&self) -> Option<LegacyGlsl<'_>> {
         let Engine::PaperToy {
             content:
                 PaperToyContent::Glsl {
@@ -411,9 +418,6 @@ impl ConfirmedProfile {
         else {
             return None;
         };
-        if !matches!(audio.mode, AudioMode::Off | AudioMode::SystemPlayback) {
-            return None;
-        }
         Some(LegacyGlsl {
             shader_path,
             shader_source,

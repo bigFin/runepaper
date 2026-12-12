@@ -672,7 +672,7 @@ mod tests {
         let mut audio = crate::audio_preferences::Store::load(&profile);
         audio
             .save_global(crate::audio_preferences::Global {
-                audio: papertoy_profile_store::AudioMode::SystemPlayback,
+                audio: papertoy_profile_store::AudioMode::Microphone,
                 recipe: papertoy_profile_store::AudioRecipe::SoftGlow,
                 ..Default::default()
             })
@@ -681,6 +681,7 @@ mod tests {
             .save_item(
                 &fallback,
                 crate::audio_preferences::Override {
+                    audio: Some(papertoy_profile_store::AudioMode::SystemAndMicrophone),
                     time_reactive: Some(true),
                     visual_reactive: Some(true),
                     recipe_strength_percent: Some(45),

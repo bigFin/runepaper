@@ -160,6 +160,10 @@ pub struct Settings {
     pub generation: u64,
     pub retry: bool,
     pub playback: Playback,
+    pub running_audio: Option<AudioMode>,
+    pub microphone_prompt: Option<(u64, AudioMode, String)>,
+    pub(super) save_stop: Option<crate::controller::SaveStop>,
+    pub(super) invalidated_prompt: Option<u64>,
     pub quiet: Quiet,
     pub screensaver_enabled: ScreensaverState,
     pub(super) quiet_epoch: u64,
@@ -168,7 +172,18 @@ pub struct Settings {
     pub login_notice: String,
 }
 impl Settings {
+    pub(super) fn invalidate_microphone_prompt(&mut self) {
+        if self.status_kind.pending() {
+            self.invalidated_prompt = Some(self.generation);
+        }
+        if self.microphone_prompt.take().is_some() {
+            self.send(Action::CancelMicrophone);
+        }
+    }
     pub(super) fn edit_preference(&mut self, field: Preference) {
+        if matches!(field, Preference::Audio) {
+            self.invalidate_microphone_prompt();
+        }
         let edit = &mut self.preference_draft.current[field as usize];
         *edit = edit.wrapping_add(1);
     }
@@ -209,6 +224,9 @@ impl Settings {
         self.preview_notice.clear();
     }
     pub fn preview_window_closed(&mut self) {
+        if self.microphone_prompt.is_some() {
+            self.send(Action::CancelMicrophone);
+        }
         self.shadertoy.leave();
         self.window_open = false;
         self.copy_request = None;
@@ -254,6 +272,7 @@ impl Settings {
         }
     }
     pub(super) fn choose_shader(&mut self, path: PathBuf) {
+        self.invalidate_microphone_prompt();
         self.copy_request = None;
         self.copy_notice.clear();
         self.reset_preview();
@@ -265,6 +284,7 @@ impl Settings {
         self.request_preview();
     }
     pub(super) fn mark_shader_saved(&mut self, path: PathBuf) {
+        self.invalidate_microphone_prompt();
         self.saved_shader_notice = format!(
             "Saved {}. Wallpaper unchanged.",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -536,17 +556,26 @@ impl Settings {
             } else {
                 format!("Papertoy: {quiet} {}", self.status)
             };
-            tray.set_tooltip(tooltip);
+            tray.set_tooltip(crate::tray::tooltip(tooltip, self.live_microphone()));
             tray.set_menu(self.tray_menu());
             tray.set_spinning(self.playback == Playback::Running && !self.quiet.blocks_playback());
         }
     }
-    fn tray_menu(&self) -> Vec<rune::TrayItem> {
-        crate::tray::menu(
+    pub(super) fn live_microphone(&self) -> Option<AudioMode> {
+        self.running_audio.filter(|m| {
+            m.uses_microphone()
+                && self.playback == Playback::Running
+                && !self.quiet.blocks_playback()
+        })
+    }
+    pub(super) fn tray_menu(&self) -> Vec<rune::TrayItem> {
+        crate::tray::audio_menu(
             self.playback,
             self.quiet,
             self.screensaver_enabled,
             self.playback_switch_disabled(),
+            self.live_microphone().is_some(),
+            self.save_stop.is_some(),
         )
     }
     fn pending(&self) -> bool {
@@ -558,7 +587,7 @@ impl Settings {
         self.generation == 0 || self.pending()
     }
     pub fn toggle_quiet(&mut self) {
-        if !self.playback_switch_disabled() {
+        if !self.playback_switch_disabled() || self.save_stop.is_some() {
             self.send(Action::SetQuiet(self.quiet != Quiet::On));
         }
     }
@@ -570,9 +599,39 @@ impl Settings {
         }
     }
     pub fn send(&mut self, action: Action) {
-        if self.pending()
+        if let Action::ConfirmMicrophone(token) = &action
+            && self
+                .microphone_prompt
+                .as_ref()
+                .is_none_or(|p| p.0 != *token)
+        {
+            return;
+        }
+        let mut late_stop = false;
+        if matches!(action, Action::Pause | Action::SetQuiet(true))
+            && let Some(stop) = self.save_stop.take()
+        {
+            let quiet = matches!(action, Action::SetQuiet(true));
+            if stop.request(quiet) {
+                if quiet {
+                    self.quiet_starting = true;
+                    self.suspend_previews();
+                }
+                self.set_status(StatusKind::Pending, "Stopping microphone capture…".into());
+                return;
+            }
+            // The writer already settled. Queue the click behind its reply.
+            late_stop = true;
+        }
+        if (self.pending() && !late_stop)
             || (self.quiet.blocks_playback()
-                && matches!(action, Action::Apply(..) | Action::Resume | Action::Retry))
+                && matches!(
+                    action,
+                    Action::Apply(..)
+                        | Action::Resume
+                        | Action::Retry
+                        | Action::ConfirmMicrophone(_)
+                ))
         {
             return;
         }
@@ -594,6 +653,7 @@ impl Settings {
             Action::SetQuiet(true) => "Turning on Quiet mode…",
             Action::SetQuiet(false) => "Turning off Quiet mode…",
             Action::Retry => "Retrying…",
+            Action::ConfirmMicrophone(_) => "Microphone capture requested. Waiting for renderer…",
             _ => "Waiting for renderer…",
         };
         if worker.try_send(Job(id, action, self.quiet_epoch)).is_err() {
@@ -621,6 +681,7 @@ impl Settings {
             }
             self.refresh_tray();
         } else {
+            self.microphone_prompt = None;
             if starting_quiet {
                 self.quiet_starting = true;
                 self.suspend_previews();
@@ -654,11 +715,18 @@ impl Settings {
         let quiet_changed = self.quiet_epoch != r.quiet_epoch;
         self.retry = r.retry;
         self.playback = r.playback;
+        self.running_audio = r.running_audio;
+        self.save_stop = r.save_stop;
+        self.microphone_prompt = r.microphone_prompt;
         self.quiet = r.quiet;
         self.quiet_epoch = r.quiet_epoch;
         if self.quiet.blocks_playback() || quiet_changed {
             self.preview_needs_choice = true;
             self.suspend_previews();
+        }
+        if r.save_progress {
+            self.set_status(StatusKind::Pending, r.text);
+            return;
         }
         if r.quiet_event {
             // A profile notification can arrive while a UI request is queued.
@@ -729,6 +797,9 @@ impl Settings {
         self.sync_editor(false);
         self.sync_live_preview();
         self.set_status(kind, r.text);
+        if self.invalidated_prompt.take() == Some(r.id) && self.microphone_prompt.is_some() {
+            self.invalidate_microphone_prompt();
+        }
     }
     fn screensaver_status(&mut self, message: String) {
         eprintln!("Papertoy: {message}");
@@ -911,10 +982,7 @@ pub(super) fn window_actions(k: &Kit) -> El {
 }
 fn audio_controls(s: &Settings, k: &Kit) -> El {
     let mut modes = row().flex_wrap().gap(space::S2);
-    for (label, mode) in [
-        ("Off", AudioMode::Off),
-        ("System playback", AudioMode::SystemPlayback),
-    ] {
+    for (label, mode) in crate::audio_preferences::MODES {
         modes = modes.child(
             crate::displays::choice(k, label, s.audio == mode, move |s| {
                 if s.audio == mode {
@@ -1020,6 +1088,9 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         .flex_wrap()
         .key("wallpaper-toolbar");
     if let Some(label) = match s.playback {
+        Playback::Running if s.live_microphone().is_some() => {
+            Some("Stop microphone & pause wallpaper")
+        }
         Playback::Running => Some("Pause wallpaper"),
         Playback::Paused => Some("Resume wallpaper"),
         Playback::Idle => None,
@@ -1038,7 +1109,12 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
                 s.status_kind = StatusKind::Notice;
             }
         });
-        actions = actions.child(if s.status_kind.describes_playback() {
+        actions = actions.child(if let Some(mode) = s.live_microphone() {
+            control.label(format!(
+                "{} capture requested. {label}",
+                crate::audio_preferences::label(mode)
+            ))
+        } else if s.status_kind.describes_playback() {
             // Keep the action and result in one utterance for screen readers.
             control
                 .busy(s.status_kind.pending())
@@ -1107,6 +1183,42 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     } else {
         space::S3
     };
+    if let Some((token, mode, wallpaper)) = &s.microphone_prompt {
+        let token = *token;
+        let mut prompt = col().w_full().px(gutter).py(space::S6).gap(space::S3)
+            .child(heading("Allow microphone capture for this wallpaper?").wrap().live_region(LiveRegion::Polite))
+            .child(caption(&format!("{} · {wallpaper}",crate::audio_preferences::label(*mode))))
+            .child(caption("This permission lasts for one start only. Pause or turn on Quiet mode to stop capture."));
+        if let Some(mode) = s.live_microphone() {
+            prompt = prompt.child(
+                heading(&format!(
+                    "Running: {} capture requested",
+                    crate::audio_preferences::label(mode)
+                ))
+                .wrap(),
+            );
+        }
+        return prompt
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(space::S2)
+                    .child(button(k, "Cancel", ButtonVariant::Neutral, |s, _| {
+                        s.send(Action::CancelMicrophone)
+                    }))
+                    .child(
+                        Button::new("Confirm microphone & Apply")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press_tx(move |s: &mut Settings, _| {
+                                s.send(Action::ConfirmMicrophone(token))
+                            })
+                            .build(k)
+                            .key(format!("confirm-microphone:{token}"))
+                            .press_on_return(),
+                    ),
+            )
+            .scroll(ScrollSpec::default());
+    }
     let window = shell(s, k, gutter, width, height);
     if s.page == Page::Library && s.folders.open {
         return window.child(
@@ -1503,7 +1615,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             Button::new(s.quiet.toggle_label())
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
-                .disabled(s.playback_switch_disabled())
+                .disabled(s.playback_switch_disabled() && s.save_stop.is_none())
                 .on_press(Settings::toggle_quiet)
                 .build(k)
                 .key("quiet-mode")
@@ -1522,7 +1634,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .child(crate::lock_export::settings(s, k))
         .child(brightness)
         .children(s.supports_wallpaper_audio.then(|| section().child(heading("Audio")).child(audio_controls(s, k))
-            .child(caption("These defaults apply unless a shader overrides them. System playback uses output audio, never a microphone. Capture may be unavailable."))))
+            .child(caption("System playback monitors output audio. Microphone and System + Microphone require explicit confirmation on each start or restore."))))
         .child(startup);
     let content = if s.page == Page::Library {
         library.w_full().min_w(0.).px(gutter).py(space::S3)
@@ -1539,15 +1651,12 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let target = s.output.as_ref().map_or("None", DisplayTarget::label);
     let audio_summary = if s.supports_wallpaper_audio {
-        match s.draft_audio_mode() {
-            AudioMode::Off => " · Audio: Off",
-            AudioMode::SystemPlayback => " · Audio: System playback",
-            AudioMode::Microphone | AudioMode::SystemAndMicrophone => {
-                " · Unsupported microphone mode"
-            }
-        }
+        format!(
+            " · Draft audio: {}",
+            crate::audio_preferences::label(s.draft_audio_mode())
+        )
     } else {
-        ""
+        String::new()
     };
     let mut draft = col()
         .gap(space::S1)
@@ -1574,15 +1683,25 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     }
     let current = col()
         .gap(space::S1)
-        .child(heading(if s.status_kind.pending() {
-            "Wallpaper status"
-        } else {
-            match s.playback {
-                Playback::Running => "Wallpaper running",
-                Playback::Paused => "Wallpaper paused",
-                Playback::Idle => "Wallpaper status",
-            }
-        }))
+        .child(
+            heading(if let Some(mode) = s.live_microphone() {
+                if mode == AudioMode::Microphone {
+                    "Running: Microphone capture requested"
+                } else {
+                    "Running: System + Microphone capture requested"
+                }
+            } else if s.status_kind.pending() {
+                "Wallpaper status"
+            } else {
+                match s.playback {
+                    Playback::Running => "Wallpaper running",
+                    Playback::Paused => "Wallpaper paused",
+                    Playback::Idle => "Wallpaper status",
+                }
+            })
+            .wrap()
+            .live_region(LiveRegion::Polite),
+        )
         .child(
             text(&s.status)
                 .key("renderer-status")
@@ -1639,6 +1758,193 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn microphone_stop_is_in_every_page_accessibility_tree() {
+        for (page, folders, online) in [
+            (Page::Library, false, false),
+            (Page::Library, true, false),
+            (Page::Library, false, true),
+            (Page::Settings, false, false),
+        ] {
+            let mut s = Settings {
+                page,
+                playback: Playback::Running,
+                running_audio: Some(AudioMode::SystemAndMicrophone),
+                ..Default::default()
+            };
+            s.folders.open = folders;
+            s.shadertoy.active = online;
+            let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.find("playback").is_some());
+            assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.label()
+                == Some(
+                    "System + Microphone capture requested. Stop microphone & pause wallpaper"
+                )));
+        }
+    }
+    #[test]
+    fn delayed_microphone_prompt_is_cancelled_on_audio_or_same_stem_shader_edit() {
+        for (audio, shader) in [(true, false), (false, true), (true, true)] {
+            let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+            let mut s = Settings {
+                worker: Some(worker),
+                audio: AudioMode::Microphone,
+                ..Default::default()
+            };
+            s.choose_shader("/one/music.glsl".into());
+            s.send(Action::Apply(
+                ShaderSource::Library("/one/music.glsl".into()),
+                DisplayTarget::All,
+                Default::default(),
+                AudioMode::Microphone,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                Default::default(),
+                100,
+            ));
+            let Job(id, _, _) = jobs.recv().unwrap();
+            if audio {
+                s.edit_preference(Preference::Audio);
+                s.audio = AudioMode::Off;
+            }
+            if shader {
+                s.choose_shader("/two/music.glsl".into());
+            }
+            s.report(Report {
+                id,
+                microphone_prompt: Some((
+                    id,
+                    AudioMode::Microphone,
+                    "/one/music.glsl on DP-1".into(),
+                )),
+                ..Default::default()
+            });
+            assert!(s.microphone_prompt.is_none());
+            assert!(matches!(
+                jobs.try_recv(),
+                Ok(Job(_, Action::CancelMicrophone, _))
+            ));
+            s.report(Report {
+                id: s.generation,
+                ..Default::default()
+            });
+            s.send(Action::ConfirmMicrophone(id));
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+    #[test]
+    fn microphone_prompt_requires_a_distinct_keyboard_action() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+        for confirm in [false, true] {
+            let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+            let s = Settings {
+                worker: Some(worker),
+                generation: 7,
+                microphone_prompt: Some((7, AudioMode::Microphone, "music on DP-1".into())),
+                ..Default::default()
+            };
+            let mut rt = Runtime::new(s, view, (760., 600.), Env::new(true, 1.));
+            rt.frame(0.);
+            let mut press = |key| {
+                rt.key(KeyEvent {
+                    key,
+                    mods: Default::default(),
+                });
+                rt.frame(0.);
+            };
+            press(Key::Tab);
+            if confirm {
+                press(Key::Tab);
+            }
+            assert!(jobs.try_recv().is_err());
+            press(Key::Enter);
+            let Job(8, action, 0) = jobs.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(match action {
+                Action::ConfirmMicrophone(7) => confirm,
+                Action::CancelMicrophone => !confirm,
+                _ => false,
+            });
+            assert!(rt.state.microphone_prompt.is_none());
+        }
+    }
+    #[test]
+    fn microphone_defaults_keep_response_and_recipe_choices() {
+        for mode in [AudioMode::Microphone, AudioMode::SystemAndMicrophone] {
+            let s = Settings {
+                audio: mode,
+                ..Default::default()
+            };
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| audio_controls(s, crate::appearance::kit(true, false)),
+                (800., 700.),
+                rune::Env::new(true, 1.),
+            );
+            rt.frame(0.);
+            for key in [
+                "audio-choice:Off",
+                "audio-choice:System playback",
+                "audio-choice:Microphone",
+                "audio-choice:System + Microphone",
+                "recipe-choice:Shader only",
+                "recipe-choice:Soft Glow",
+                "audio-Time response:On",
+                "audio-Visual response:On",
+            ] {
+                assert!(rt.find(key).is_some(), "{key}");
+            }
+        }
+    }
+    #[test]
+    fn tray_follows_running_microphone_not_draft_or_previous_capture() {
+        let mut s = Settings {
+            audio: AudioMode::Microphone,
+            ..Default::default()
+        };
+        for (playback, quiet, audio, active) in [
+            (Playback::Idle, Quiet::Off, None, false),
+            (
+                Playback::Running,
+                Quiet::Off,
+                Some(AudioMode::Microphone),
+                true,
+            ),
+            (Playback::Paused, Quiet::Off, None, false),
+            (
+                Playback::Running,
+                Quiet::Off,
+                Some(AudioMode::SystemAndMicrophone),
+                true,
+            ),
+            (Playback::Paused, Quiet::On, None, false),
+            (
+                Playback::Running,
+                Quiet::Off,
+                Some(AudioMode::SystemPlayback),
+                false,
+            ),
+            (Playback::Running, Quiet::Off, Some(AudioMode::Off), false),
+        ] {
+            s.report(Report {
+                playback,
+                quiet,
+                running_audio: audio,
+                ..Default::default()
+            });
+            let tooltip = crate::tray::tooltip("status".into(), s.live_microphone());
+            assert_eq!(tooltip.contains("Microphone capture requested"), active);
+            assert_eq!(
+                s.tray_menu().contains(
+                    &rune::TrayItem::action("pause", "Stop microphone & pause wallpaper")
+                        .enabled(!s.playback_switch_disabled())
+                ),
+                active
+            );
+        }
+    }
     #[test]
     fn engine_without_audio_ignores_saved_playback_overrides() {
         use crate::audio_preferences::{Override, Store};

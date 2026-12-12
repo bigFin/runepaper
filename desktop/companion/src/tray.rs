@@ -80,16 +80,40 @@ pub fn raise(app: &AppHandle<Settings>, token: Option<String>) {
         app.open();
     }
 }
-pub fn menu(
+pub fn tooltip(status: String, microphone: Option<papertoy_profile_store::AudioMode>) -> String {
+    match microphone {
+        Some(mode) => format!(
+            "RunePaper — {} capture requested · {status}",
+            crate::audio_preferences::label(mode)
+        ),
+        None => status,
+    }
+}
+fn menu(
     playback: Playback,
     quiet: Quiet,
     screensaver_enabled: ScreensaverState,
     pending: bool,
 ) -> Vec<TrayItem> {
+    audio_menu(playback, quiet, screensaver_enabled, pending, false, false)
+}
+pub fn audio_menu(
+    playback: Playback,
+    quiet: Quiet,
+    screensaver_enabled: ScreensaverState,
+    pending: bool,
+    microphone: bool,
+    can_interrupt: bool,
+) -> Vec<TrayItem> {
     let mut items = vec![TrayItem::action("open", "Open settings")];
     match playback {
         Playback::Running => {
-            items.push(TrayItem::action("pause", "Pause wallpaper").enabled(!pending))
+            let label = if microphone {
+                "Stop microphone & pause wallpaper"
+            } else {
+                "Pause wallpaper"
+            };
+            items.push(TrayItem::action("pause", label).enabled(!pending || can_interrupt))
         }
         Playback::Paused => items.push(
             TrayItem::action("resume", "Resume wallpaper")
@@ -99,11 +123,16 @@ pub fn menu(
     }
     items.extend([
         TrayItem::action("screensaver", screensaver_enabled.toggle_label()).enabled(!pending),
-        TrayItem::action("quiet", quiet.toggle_label()).enabled(!pending),
+        TrayItem::action("quiet", quiet.toggle_label()).enabled(!pending || can_interrupt),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Papertoy Desktop"),
     ]);
     items
+}
+pub(super) fn pause(s: &mut Settings) {
+    if s.playback == Playback::Running {
+        s.send(Action::Pause);
+    }
 }
 pub fn create(
     app: AppHandle<Settings>,
@@ -128,11 +157,7 @@ pub fn create(
         Tray::new(spec, move |evt| match evt {
             TrayEvent::Activate { token } => raise(&app, token),
             TrayEvent::Menu(id) if id == "open" => raise(&app, None),
-            TrayEvent::Menu(id) if id == "pause" => app.update(|s, _| {
-                if s.playback == Playback::Running {
-                    s.send(Action::Pause)
-                }
-            }),
+            TrayEvent::Menu(id) if id == "pause" => app.update(|s, _| pause(s)),
             TrayEvent::Menu(id) if id == "resume" => app.update(|s, _| {
                 if s.playback == Playback::Paused {
                     s.send(Action::Resume)

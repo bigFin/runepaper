@@ -5,6 +5,15 @@ use crate::{
     render_preferences::source_key,
 };
 use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe};
+pub const MODES: [(&str, AudioMode); 4] = [
+    ("Off", AudioMode::Off),
+    ("System playback", AudioMode::SystemPlayback),
+    ("Microphone", AudioMode::Microphone),
+    ("System + Microphone", AudioMode::SystemAndMicrophone),
+];
+pub fn label(mode: AudioMode) -> &'static str {
+    MODES.into_iter().find(|(_, m)| *m == mode).unwrap().0
+}
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -90,15 +99,6 @@ impl Preferences for Document {
     fn validate(&self) -> io::Result<()> {
         if self.version != 1 {
             return Err(io::Error::other("Unsupported audio preferences version."));
-        }
-        if self
-            .global
-            .map(|g| g.audio)
-            .into_iter()
-            .chain(self.shaders.values().filter_map(|item| item.audio))
-            .any(|mode| !matches!(mode, AudioMode::Off | AudioMode::SystemPlayback))
-        {
-            return Err(io::Error::other(crate::wire::UNSUPPORTED));
         }
         if let Some(global) = self.global {
             global
@@ -263,6 +263,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn all_modes_round_trip_as_intent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        let path = Path::new("/shader.glsl");
+        for ((_, audio), name) in MODES.into_iter().zip([
+            "off",
+            "system-playback",
+            "microphone",
+            "system-and-microphone",
+        ]) {
+            Store::load(&dir)
+                .save_with_item(
+                    Global {
+                        audio,
+                        ..Default::default()
+                    },
+                    path,
+                    Override {
+                        audio: Some(audio),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let store = Store::load(&dir);
+            assert_eq!(store.global().unwrap().audio, audio);
+            assert_eq!(store.item(path).audio, Some(audio));
+            assert_eq!(
+                fs::read_to_string(dir.join(Document::FILENAME))
+                    .unwrap()
+                    .matches(&format!("\"{name}\""))
+                    .count(),
+                2
+            );
+        }
+    }
     #[test]
     fn invalid_preferences_are_not_silently_overwritten() {
         let tmp = tempfile::tempdir().unwrap();

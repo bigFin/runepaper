@@ -167,6 +167,22 @@ def all_displays_audio(d, shader):
         print(f'PASS All Displays: two layers, renderer {proc.pid}, one recorder PID/serial {old} across Apply and Finalize', flush=True)
 
 
+def managed_microphone(d, shader):
+    # A capture selector alone is not an opt-in. Check the pinned renderer's
+    # managed argv against synthetic endpoints, never the desktop graph.
+    with watch(d, 'managed-source-rejected', silent=True):
+        rejected = sp.run([d.args.binary, '--output', OUTPUT, '--audio-capture', 'source', shader],
+                          cwd=d.cwd, env={**d.env, 'PAPERTOY_MANAGED': '1'}, capture_output=True, input=b'', timeout=5)
+        require(rejected.returncode == 1 and b'managed mode requires' in rejected.stderr,
+                'managed source without --audio-reactive was not rejected')
+    for mode, endpoints in [('source', [MIC + ':capture']), ('both', [MIC + ':capture', A + ':monitor'])]:
+        label = 'managed-' + mode
+        args = ['--audio-reactive', '--audio-capture', mode, shader]
+        with watch(d, label, endpoints), renderer(d, label, args, managed=True, all_displays=True):
+            for endpoint in endpoints:
+                linked(d, endpoint)
+
+
 def run(d):
     shader = d.root / 'quiet.glsl'
     shader.write_text('void mainImage(out vec4 c, in vec2 uv) { c=vec4(1,0,1,1); }\n')
@@ -190,11 +206,7 @@ def run(d):
         quiet('managed-default', [shader], managed=True)
         quiet('managed-off', ['--no-audio', *play, shader], managed=True)
         all_displays_audio(d, shader)
-        with watch(d, 'managed-source-rejected', silent=True):
-            rejected = sp.run([d.args.binary, '--output', OUTPUT, *play, '--audio-capture', 'source', shader],
-                              cwd=d.cwd, env={**d.env, 'PAPERTOY_MANAGED': '1'}, capture_output=True, input=b'', timeout=5)
-            require(rejected.returncode == 1 and b'managed mode requires' in rejected.stderr,
-                    'managed source was not rejected')
+        managed_microphone(d, shader)
         helpers = d.root / 'helpers'
         helpers.mkdir()
         (helpers / 'wpctl').symlink_to(shutil.which('wpctl'))

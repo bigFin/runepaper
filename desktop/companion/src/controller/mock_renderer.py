@@ -41,6 +41,12 @@ if (root / 'absent').exists():
     send(0x95, 0)
     sys.exit(3)
 gate('ready')
+recorder = None
+if '--audio-capture' in sys.argv and (root / 'mock-recorder').exists():
+    import subprocess
+    recorder = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                stdin=subprocess.PIPE)
+    (root / 'recorder-pid').write_text(str(recorder.pid))
 send(0x80, 0)
 while header := sys.stdin.buffer.read(wire.size):
     magic, version, op, request, size = wire.unpack(header)
@@ -66,3 +72,6 @@ while header := sys.stdin.buffer.read(wire.size):
         send(0x80 + op, request)
     else:
         raise ValueError(op)
+if recorder:
+    recorder.stdin.close()
+    recorder.wait()
