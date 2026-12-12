@@ -123,6 +123,8 @@ pub struct Settings {
     pub(super) brightness: BrightnessDraft,
     pub output: Option<DisplayTarget>,
     pub outputs: Vec<String>,
+    pub output_sizes: std::collections::BTreeMap<String, [u32; 2]>,
+    pub incomplete_outputs: bool,
     pub display_draft: crate::displays::Draft,
     pub render_preferences: Store,
     pub render_policy: Policy,
@@ -777,7 +779,7 @@ impl Settings {
             }
         };
         for (name, draft) in &self.override_drafts {
-            match draft.preferences() {
+            match draft.preferences(self.connector_reference(name)) {
                 Ok(p) if p != Default::default() => {
                     overrides.insert(name.clone(), p);
                 }
@@ -788,7 +790,7 @@ impl Settings {
                 }
             }
         }
-        let defaults = match self.display_draft.preferences() {
+        let defaults = match self.display_draft.preferences(self.wallpaper_reference()) {
             Ok(p) => p,
             Err(why) => {
                 self.status(why.into());
@@ -843,7 +845,7 @@ impl Settings {
         self.catalog_command(Command::Open);
         // Rune calls this again when a hidden window reopens. Startup loads
         // the draft once in App::init; reopening never starts playback.
-        self.outputs = crate::displays::names(&rune::displays());
+        crate::displays::discover(&rune::displays()).install(self);
         if self.output.is_none() {
             self.output = self.outputs.first().cloned().map(DisplayTarget::Named);
         }
@@ -1209,13 +1211,8 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     if s.listing.files.is_empty() {
         shader_list = shader_list.child(
             text(format!(
-                "Add .glsl files to {}. They will appear here.{}",
-                s.library.display(),
-                if crate::catalog::EXAMPLES.is_some() {
-                    " Or add the bundled shaders in Manage folders."
-                } else {
-                    ""
-                }
+                "Add .glsl files to {}. They will appear here.",
+                s.library.display()
             ))
             .wrap()
             .font(k.ty.body_medium)
@@ -2015,7 +2012,13 @@ mod tests {
         assert!(s.output == Some(DisplayTarget::All));
         assert!(s.audio == AudioMode::SystemPlayback && s.recipe == AudioRecipe::SoftGlow);
         assert_eq!(s.brightness.0.text, "not a number");
-        assert_eq!(s.display_draft.preferences().unwrap().fps_cap, Some(24));
+        assert_eq!(
+            s.display_draft
+                .preferences(s.wallpaper_reference())
+                .unwrap()
+                .fps_cap,
+            Some(24)
+        );
     }
 
     #[test]
@@ -2053,12 +2056,22 @@ mod tests {
             ..Default::default()
         };
         s.report(report());
-        assert_eq!(s.display_draft.preferences().unwrap(), defaults);
+        assert_eq!(
+            s.display_draft
+                .preferences(s.wallpaper_reference())
+                .unwrap(),
+            defaults
+        );
         s.render_policy = Policy::Override;
         s.display_draft = Default::default();
         s.edit_preference(Preference::Render);
         s.report(report());
-        assert_eq!(s.display_draft.preferences().unwrap(), Default::default());
+        assert_eq!(
+            s.display_draft
+                .preferences(s.wallpaper_reference())
+                .unwrap(),
+            Default::default()
+        );
         assert_eq!(s.render_policy, Policy::Override);
         assert_eq!(s.render_preferences.wallpaper().unwrap().defaults, defaults);
     }
@@ -2098,6 +2111,58 @@ mod tests {
         assert!(!s.preference_edited(Preference::Render));
         assert!(s.preference_edited(Preference::Brightness));
         assert!(s.preference_draft.submitted.is_empty());
+    }
+
+    #[test]
+    fn apply_resolves_presets_before_shader_and_connector_precedence() {
+        use crate::render_preferences::Quality;
+        use papertoy_profile_store::RenderPreferences;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let shader = tmp.path().join("example.glsl");
+        let mut s = Settings {
+            worker: Some(tx),
+            generation: 1,
+            output: Some(DisplayTarget::Named("DP-1".into())),
+            outputs: vec!["DP-1".into()],
+            confirmed_shader: Some(shader.clone()),
+            render_preferences: Store::load(&tmp.path().join("private")),
+            ..Default::default()
+        };
+        s.render_preferences
+            .save_recommendation(
+                &shader,
+                RenderPreferences {
+                    resolution: Some([640, 480]),
+                    fps_cap: Some(24),
+                },
+            )
+            .unwrap();
+        s.display_draft.quality = Quality::Balanced;
+        s.override_drafts.entry("DP-1".into()).or_default().quality = Quality::Economy;
+        s.override_drafts.entry("DP-2".into()).or_default();
+        s.apply(&mut Tx::default());
+        assert!(rx.try_recv().is_err());
+        assert!(s.render_preferences.wallpaper().is_none());
+        s.output_sizes.insert("DP-1".into(), [1920, 1080]);
+        s.apply(&mut Tx::default());
+        let Job(_, Action::Apply(_, _, effective, _, _, overrides, _), _) = rx.try_recv().unwrap()
+        else {
+            panic!("expected Apply")
+        };
+        assert_eq!(
+            effective,
+            RenderPreferences {
+                resolution: Some([960, 540]),
+                fps_cap: Some(24)
+            }
+        );
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides["DP-1"].resolution, Some([960, 540]));
+        assert_eq!(overrides["DP-1"].fps_cap, None);
+        let raw = s.render_preferences.wallpaper().unwrap().defaults;
+        assert_eq!(raw.resolution, Some([1440, 810]));
+        assert_eq!(raw.fps_cap, None);
     }
 
     #[test]

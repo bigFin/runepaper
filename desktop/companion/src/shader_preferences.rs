@@ -1,7 +1,8 @@
 //! The selected Library item's recommendation editor. Drafts are local to the
 //! exact source path and never feed Apply until explicitly saved.
 use crate::{
-    render_preferences::{parse, source_key},
+    displays::quality_selector,
+    render_preferences::{Quality, source_key},
     settings::Settings,
 };
 use papertoy_profile_store::RenderPreferences;
@@ -10,6 +11,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::{collections::BTreeMap, path::Path};
 
 struct Draft {
+    quality: Quality,
     size: TextEdit,
     rate: TextEdit,
     notice: String,
@@ -18,6 +20,7 @@ struct Draft {
 impl From<RenderPreferences> for Draft {
     fn from(prefs: RenderPreferences) -> Self {
         Self {
+            quality: Quality::loaded(prefs.resolution),
             size: TextEdit::new(
                 prefs
                     .resolution
@@ -34,12 +37,13 @@ impl From<RenderPreferences> for Draft {
 }
 
 impl Draft {
-    fn preferences(&self) -> Result<RenderPreferences, &'static str> {
+    fn preferences(
+        &self,
+        native: Result<[u32; 2], &'static str>,
+    ) -> Result<RenderPreferences, &'static str> {
         let (size, rate) = (self.size.text.trim(), self.rate.text.trim());
-        parse(
-            (!size.is_empty()).then_some(size),
-            (!rate.is_empty()).then_some(rate),
-        )
+        self.quality
+            .resolve(native, size, (!rate.is_empty()).then_some(rate))
     }
 }
 
@@ -66,6 +70,7 @@ fn save(s: &mut Settings, key: &str, clear: bool) {
     if s.available().and_then(|path| source_key(path)) != Some(key) {
         return;
     }
+    let native = s.reference_display().map(|(_, size)| size);
     let draft = s
         .shader_preferences
         .drafts
@@ -74,7 +79,7 @@ fn save(s: &mut Settings, key: &str, clear: bool) {
     let prefs = if clear {
         RenderPreferences::default()
     } else {
-        match draft.preferences() {
+        match draft.preferences(native) {
             Ok(prefs) => prefs,
             Err(message) => {
                 draft.notice = message.into();
@@ -130,6 +135,7 @@ pub fn view(s: &Settings, k: &Kit) -> Option<El> {
         return Some(panel);
     }
     let draft = &editor.drafts[&key];
+    let quality_key = key.clone();
     let size_key = key.clone();
     let rate_key = key.clone();
     let size_notice = key.clone();
@@ -137,13 +143,26 @@ pub fn view(s: &Settings, k: &Kit) -> Option<El> {
     let clear_key = key.clone();
     panel = panel
         .child(caption(
-            "Recommendations for this file. Leave either field blank to use Wallpaper defaults.",
+            "Inherit size uses the wallpaper default, or the screensaver default during idle playback. Blank FPS uses the mode default. Presets save a fixed size.",
+        ))
+        .child(quality_selector(
+            k,
+            "shader-quality",
+            "Inherit size",
+            draft.quality,
+            &draft.size.text,
+            s.reference_display(),
+            move |s, q| {
+                let d = s.shader_preferences.drafts.get_mut(&quality_key).unwrap();
+                d.quality = q;
+                d.notice.clear();
+            },
         ))
         .child(
             row()
                 .flex_wrap()
                 .gap(space::S3)
-                .child(
+                .children((draft.quality == Quality::Custom).then(|| {
                     col()
                         .gap(space::S1)
                         .child(caption("Preferred resolution"))
@@ -170,8 +189,8 @@ pub fn view(s: &Settings, k: &Kit) -> Option<El> {
                                 })
                                 .build(k)
                                 .key("preferred-size"),
-                        ),
-                )
+                        )
+                }))
                 .child(
                     col()
                         .gap(space::S1)
@@ -240,6 +259,94 @@ mod tests {
     use super::*;
     use crate::{catalog::Listing, render_preferences::Store};
     use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn inherit_size_removes_fixed_recommendation_and_uses_wallpaper_default() {
+        use crate::render_preferences::Policy;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let key = "/one/Shader.glsl";
+        let path = Path::new(key);
+        let mut s = Settings {
+            render_preferences: Store::load(&dir),
+            ..Default::default()
+        };
+        s.render_preferences
+            .save_recommendation(
+                path,
+                RenderPreferences {
+                    resolution: Some([640, 360]),
+                    fps_cap: Some(24),
+                },
+            )
+            .unwrap();
+        s.refresh(Arc::new(Listing {
+            files: vec![path.into()],
+            ..Default::default()
+        }));
+        toggle(&mut s, key);
+        s.shader_preferences.drafts.get_mut(key).unwrap().quality = Quality::Native;
+        save(&mut s, key, false);
+        let saved = Store::load(&dir).recommendation(path);
+        assert_eq!(saved.resolution, None);
+        let defaults = RenderPreferences {
+            resolution: Some([1440, 810]),
+            fps_cap: Some(60),
+        };
+        let effective = Policy::UseShader.resolve(defaults, saved);
+        assert_eq!(effective.resolution, defaults.resolution);
+        assert_eq!(effective.fps_cap, Some(24));
+    }
+
+    #[test]
+    fn preset_save_freezes_pixels_and_clear_works_after_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "/one/Shader.glsl";
+        let path = Path::new(key);
+        let mut s = Settings {
+            outputs: vec!["DP-1".into()],
+            output_sizes: BTreeMap::from([("DP-1".into(), [1920, 1080])]),
+            render_preferences: Store::load(&tmp.path().join("private")),
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec![path.into()],
+            ..Default::default()
+        }));
+        toggle(&mut s, key);
+        let d = s.shader_preferences.drafts.get_mut(key).unwrap();
+        d.quality = Quality::Economy;
+        d.size = TextEdit::new("unfinished");
+        d.rate = TextEdit::new("24");
+        assert_eq!(
+            s.render_preferences.recommendation(path),
+            RenderPreferences::default()
+        );
+        save(&mut s, key, false);
+        let saved = s.render_preferences.recommendation(path);
+        assert_eq!(
+            saved,
+            RenderPreferences {
+                resolution: Some([960, 540]),
+                fps_cap: Some(24)
+            }
+        );
+        assert_eq!(Draft::from(saved).quality, Quality::Custom);
+        s.output_sizes.clear();
+        save(&mut s, key, false);
+        assert!(
+            s.shader_preferences.drafts[key]
+                .notice
+                .contains("connected display")
+        );
+        assert_eq!(s.render_preferences.recommendation(path), saved);
+        save(&mut s, key, true);
+        assert_eq!(
+            s.render_preferences.recommendation(path),
+            RenderPreferences::default()
+        );
+        assert_eq!(s.shader_preferences.drafts[key].quality, Quality::Native);
+    }
 
     #[test]
     fn drafts_are_isolated_and_only_a_valid_explicit_save_publishes() {

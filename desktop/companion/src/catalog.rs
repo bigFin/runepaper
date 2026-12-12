@@ -243,6 +243,41 @@ mod tests {
     }
 
     #[test]
+    fn automatic_examples_are_labeled_read_only_and_only_tidelines_has_art() {
+        let Some(dir) = EXAMPLES.map(Path::new) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let personal = tmp.path().join("DriftField.glsl");
+        fs::write(&personal, "personal").unwrap();
+        let roots = crate::folders::Folders::default().catalog_roots(Some(tmp.path()));
+        let listing = list(&roots, 0);
+        let mut picker = listing.picker_files();
+        assert_eq!(picker.next(), Some(&personal));
+        for name in [
+            "DriftField",
+            "JadeRibbons",
+            "Pipes",
+            "RuneDodeca",
+            "SolarisRings",
+            "TideCaustics",
+            "Tidelines",
+        ] {
+            let path = dir.join(format!("{name}.glsl"));
+            assert_eq!(picker.next(), Some(&path));
+            assert_eq!(listing.labels[&path], format!("{name} (bundled example)"));
+            let snapshot = crate::shader_files::read(dir, &path).unwrap();
+            assert!(!snapshot.writable());
+            assert!(!snapshot.source().unwrap().is_empty());
+        }
+        assert_eq!(picker.next(), None);
+        assert_eq!(
+            listing.tidelines,
+            BTreeSet::from([dir.join("Tidelines.glsl")])
+        );
+    }
+
+    #[test]
     fn explicitly_added_example_does_not_become_the_initial_draft() {
         let Some(dir) = EXAMPLES else { return };
         let example = Path::new(dir).join("Tidelines.glsl");

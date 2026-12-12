@@ -564,6 +564,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_source_can_only_be_saved_as_a_personal_copy() {
+        let Some(dir) = crate::catalog::EXAMPLES.map(Path::new) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = dir.join("RuneDodeca.glsl");
+        let mut s = Settings {
+            library: tmp.path().into(),
+            ..Default::default()
+        };
+        s.refresh(Arc::new(crate::catalog::Listing {
+            files: vec![path.clone()],
+            ..Default::default()
+        }));
+        let request = Arc::new(path.clone());
+        s.copy_request = Some(request.clone());
+        let mut tx = Tx::default();
+        open_copy(&mut s, &mut tx, request, shader_files::read(dir, &path));
+        assert!(s.editor.open && mutation_target(&s).is_none());
+        s.editor.name = TextEdit::new("Personal");
+        save(&mut s, &mut tx);
+        assert_eq!(
+            fs::read(tmp.path().join("Personal.glsl")).unwrap(),
+            fs::read(path).unwrap()
+        );
+    }
+
+    #[test]
     fn screensaver_rejects_dirty_editor_and_queues_only_the_selected_library_path() {
         use crate::catalog::Listing;
         use crate::controller::{Action, Job, Playback, Report};

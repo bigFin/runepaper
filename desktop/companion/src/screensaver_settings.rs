@@ -1,7 +1,8 @@
 //! The screensaver's own defaults, independent of wallpaper Apply.
 use crate::{
     controller::Quiet,
-    render_preferences::{Mode, Policy, parse},
+    displays::quality_selector,
+    render_preferences::{Mode, Policy, Quality},
     screensaver::ScreensaverState,
     settings::Settings,
 };
@@ -11,6 +12,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 pub struct Draft {
     open: bool,
     policy: Policy,
+    quality: Quality,
     size: TextEdit,
     rate: TextEdit,
     notice: String,
@@ -27,6 +29,7 @@ impl From<Mode> for Draft {
         Self {
             open: false,
             policy: mode.policy,
+            quality: Quality::loaded(mode.defaults.resolution),
             size: TextEdit::new(
                 mode.defaults
                     .resolution
@@ -43,20 +46,20 @@ impl From<Mode> for Draft {
 }
 
 impl Draft {
-    fn preferences(&self) -> Result<Mode, &'static str> {
+    fn preferences(&self, native: Result<[u32; 2], &'static str>) -> Result<Mode, &'static str> {
         let (size, rate) = (self.size.text.trim(), self.rate.text.trim());
         Ok(Mode {
             policy: self.policy,
-            defaults: parse(
-                (!size.is_empty()).then_some(size),
-                (!rate.is_empty()).then_some(rate),
-            )?,
+            defaults: self
+                .quality
+                .resolve(native, size, (!rate.is_empty()).then_some(rate))?,
         })
     }
 }
 
 fn save(s: &mut Settings) {
-    s.screensaver_settings.notice = match s.screensaver_settings.preferences() {
+    let native = s.reference_display().map(|(_, size)| size);
+    s.screensaver_settings.notice = match s.screensaver_settings.preferences(native) {
         Ok(mode) => match s.render_preferences.save_screensaver(mode) {
             Ok(()) => "Screensaver defaults saved. Wallpaper unchanged.".into(),
             Err(message) => message,
@@ -123,7 +126,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             ),
         )
         .child(caption(
-            "Used the next time the screensaver starts. Blank defaults mean native size or display rate.",
+            "Used the next time the screensaver starts. Presets save a fixed size. Blank FPS uses the display rate.",
         ))
         .child(
             row()
@@ -148,19 +151,23 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                     .key("screensaver-policy-defaults"),
                 ),
         )
+        .child(quality_selector(k,"screensaver-quality","Native",d.quality,&d.size.text,s.reference_display(),|s,q| {
+            s.screensaver_settings.quality = q;
+            s.screensaver_settings.notice.clear();
+        }))
         .child(
             row()
                 .flex_wrap()
                 .gap(8.)
-                .child(
+                .children((d.quality == Quality::Custom).then(||
                     TextInput::new(&d.size)
                         .label("Screensaver width x height")
-                        .placeholder("Native")
+                        .placeholder("1280x720")
                         .width(Some(130.))
                         .on_edit(|s: &mut Settings| &mut s.screensaver_settings.size)
                         .build(k)
-                        .key("screensaver-size"),
-                )
+                        .key("screensaver-size")
+                ))
                 .child(
                     TextInput::new(&d.rate)
                         .label("Screensaver frames per second")
@@ -186,4 +193,43 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .key("screensaver-defaults-status")
                 .live_region(LiveRegion::Polite)
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_preferences::Store;
+
+    #[test]
+    fn presets_require_geometry_only_at_save_and_leave_policy_and_fps_independent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let mut s = Settings {
+            render_preferences: Store::load(&dir),
+            outputs: vec!["DP-2".into(), "DP-1".into()],
+            output_sizes: [("DP-1".into(), [1920, 1080]), ("DP-2".into(), [2560, 1440])].into(),
+            ..Default::default()
+        };
+        s.screensaver_settings.quality = Quality::Balanced;
+        s.screensaver_settings.policy = Policy::Override;
+        assert_eq!(
+            s.render_preferences.screensaver(),
+            Mode::SCREENSAVER_DEFAULT
+        );
+        save(&mut s);
+        let saved = Store::load(&dir).screensaver();
+        assert_eq!(saved.policy, Policy::Override);
+        assert_eq!(saved.defaults.resolution, Some([1920, 1080]));
+        assert_eq!(saved.defaults.fps_cap, Some(30));
+        assert_eq!(Draft::from(saved).quality, Quality::Custom);
+        s.output_sizes.clear();
+        s.screensaver_settings.rate = TextEdit::new("");
+        save(&mut s);
+        assert!(s.screensaver_settings.notice.contains("connected display"));
+        assert_eq!(Store::load(&dir).screensaver(), saved);
+        s.screensaver_settings.quality = Quality::Native;
+        save(&mut s);
+        assert_eq!(Store::load(&dir).screensaver().defaults, Default::default());
+        assert_eq!(s.render_preferences.wallpaper(), None);
+    }
 }

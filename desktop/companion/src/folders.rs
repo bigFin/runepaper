@@ -36,6 +36,22 @@ fn valid(path: &Path) -> bool {
         && path.to_str().is_some_and(|s| !s.contains('\0'))
         && !path.components().any(|c| c == Component::ParentDir)
 }
+
+// Recognize old opt-ins by their store name, even after garbage collection.
+fn packaged_examples(path: &Path) -> bool {
+    path.parent() == Some(Path::new("/nix/store"))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix("-examples"))
+            .is_some_and(|hash| {
+                hash.len() == 32
+                    && hash
+                        .bytes()
+                        .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
+            })
+}
+
 impl Folders {
     pub fn load(dir: &Path, pinned: &Path) -> Self {
         let path = dir.join("library.toml");
@@ -77,10 +93,27 @@ impl Folders {
             ..Default::default()
         }
     }
-    pub fn roots(&self, pinned: &Path) -> Vec<PathBuf> {
-        std::iter::once(pinned.to_owned())
+    fn roots(&self, pinned: Option<&Path>) -> Vec<PathBuf> {
+        pinned
+            .into_iter()
+            .map(Path::to_owned)
             .chain(self.extra.iter().cloned())
             .collect()
+    }
+    pub fn catalog_roots(&self, pinned: Option<&Path>) -> Vec<PathBuf> {
+        let mut roots = self.roots(pinned);
+        if let Some(dir) = crate::catalog::EXAMPLES.map(Path::new)
+            && dir.is_dir()
+        {
+            // Filter only the scan, not the saved folders or the pinned root.
+            roots.retain(|root| {
+                Some(root.as_path()) == pinned || (root != dir && !packaged_examples(root))
+            });
+            if pinned != Some(dir) {
+                roots.push(dir.to_owned());
+            }
+        }
+        roots
     }
     pub fn watched_parent<'a>(&'a self, pinned: &'a Path, shader: &Path) -> Option<&'a Path> {
         let parent = shader.parent()?;
@@ -145,7 +178,10 @@ fn update(s: &mut Settings, roots: Vec<PathBuf>, success: &str) {
             s.reset_preview();
             s.folders.notice = success.into();
             s.folders.input = Default::default();
-            s.catalog_command(Command::Roots(s.folders.epoch, s.folders.roots(&s.library)));
+            s.catalog_command(Command::Roots(
+                s.folders.epoch,
+                s.folders.catalog_roots(Some(&s.library)),
+            ));
         }
         Err(e) => s.folders.notice = e,
     }
@@ -155,7 +191,12 @@ fn add(s: &mut Settings, path: PathBuf) {
         s.folders.notice = "Enter an absolute folder path starting with /, without '..'.".into();
         return;
     }
-    if s.folders.roots(&s.library).contains(&path) {
+    if path == s.library
+        || s.folders.extra.contains(&path)
+        || crate::catalog::EXAMPLES
+            .map(Path::new)
+            .is_some_and(|dir| dir.is_dir() && (path == dir || packaged_examples(&path)))
+    {
         s.folders.notice = "This folder is already in the library.".into();
         return;
     }
@@ -188,6 +229,83 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn upgraded_catalog_replaces_old_store_roots_without_editing_preferences() {
+        let Some(package) = crate::catalog::EXAMPLES.map(PathBuf::from) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let pinned = tmp.path().join("personal");
+        let user = tmp.path().join("foo-examples");
+        let lookalike = tmp.path().join("00000000000000000000000000000000-examples");
+        // The first path is the old Pipes + Tidelines package. Its presence
+        // in the store must not affect the result, just like the missing one.
+        let old = PathBuf::from("/nix/store/bxhhbd3dm00hbgzd0r3v8lkcj7m1g5qg-examples");
+        let collected = PathBuf::from("/nix/store/00000000000000000000000000000000-examples");
+        let extra = vec![
+            old,
+            package.clone(),
+            user.clone(),
+            collected,
+            lookalike.clone(),
+        ];
+        let raw = toml::to_string(&Preferences {
+            version: 1,
+            roots: extra.clone(),
+        })
+        .unwrap();
+        let file = tmp.path().join("library.toml");
+        fs::write(&file, &raw).unwrap();
+        let folders = Folders::load(tmp.path(), &pinned);
+        assert_eq!(
+            folders.catalog_roots(Some(&pinned)),
+            [pinned, user, lookalike, package]
+        );
+        assert_eq!(folders.extra, extra);
+        assert_eq!(fs::read_to_string(file).unwrap(), raw);
+    }
+
+    #[test]
+    fn store_filter_requires_an_exact_nix_hash_and_suffix() {
+        for path in [
+            "/nix/store/foo-examples",
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-examples",
+            "/nix/store/00000000000000000000000000000000-other",
+        ] {
+            assert!(!packaged_examples(Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn package_is_appended_once_and_never_saved_as_a_user_folder() {
+        let Some(package) = crate::catalog::EXAMPLES.map(PathBuf::from) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("personal");
+        let extra = tmp.path().join("extra");
+        let mut s = Settings {
+            library: root.clone(),
+            folders: Folders::load(&tmp.path().join("config"), &root),
+            ..Default::default()
+        };
+        assert_eq!(s.folders.catalog_roots(None), [package.clone()]);
+        assert_eq!(s.folders.catalog_roots(Some(&package)), [package.clone()]);
+        add(&mut s, package.clone());
+        assert!(!s.folders.path.exists());
+        add(&mut s, extra.clone());
+        assert_eq!(
+            s.folders.catalog_roots(Some(&root)),
+            [root.clone(), extra.clone(), package.clone()]
+        );
+        assert_eq!(s.folders.extra, [extra.clone()]);
+        let raw = fs::read_to_string(&s.folders.path).unwrap();
+        assert_eq!(toml::from_str::<Preferences>(&raw).unwrap().roots, [extra]);
+        // A legacy manual opt-in must not duplicate the package during a scan.
+        s.folders.extra = vec![package.clone()];
+        assert_eq!(s.folders.catalog_roots(Some(&root)), [root, package]);
+    }
 
     #[test]
     fn file_browser_uses_configured_parent_even_after_shader_disappears() {
@@ -224,7 +342,10 @@ mod tests {
         folders.save(vec![extra.clone()]).unwrap();
         assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
         assert!(papertoy_profile_store::load(&dir).unwrap().is_none());
-        assert_eq!(Folders::load(&dir, &pinned).roots(&pinned), [pinned, extra]);
+        assert_eq!(
+            Folders::load(&dir, &pinned).roots(Some(&pinned)),
+            [pinned, extra]
+        );
     }
 
     #[test]
@@ -263,7 +384,7 @@ mod tests {
         assert!(!s.folders.path.exists() && rx.try_recv().is_err());
         add(&mut s, extra.clone());
         assert!(
-            matches!(rx.try_recv(), Ok(Command::Roots(1, paths)) if paths == [root.clone(),extra.clone()])
+            matches!(rx.try_recv(), Ok(Command::Roots(1, paths)) if paths == s.folders.catalog_roots(Some(&root)))
         );
         let mut old = fs::File::open(&s.folders.path).unwrap();
         update(&mut s, vec![], "Removed");
@@ -273,8 +394,10 @@ mod tests {
             toml::from_str::<Preferences>(&original).unwrap().roots,
             [extra]
         );
-        assert!(matches!(rx.try_recv(), Ok(Command::Roots(2, paths)) if paths == [root.clone()]));
-        assert_eq!(Folders::load(&dir, &root).roots(&root), [root]);
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::Roots(2, paths)) if paths == s.folders.catalog_roots(Some(&root)))
+        );
+        assert_eq!(Folders::load(&dir, &root).roots(Some(&root)), [root]);
         assert!(jobs.try_recv().is_err() && !dir.join("launcher.toml").exists());
         let stale = crate::catalog::Listing {
             epoch: 1,
@@ -313,7 +436,7 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
         .child(action("Back to library").on_press_tx(|s: &mut Settings, tx| { s.folders.open = false; s.sync_editor(false); s.sync_live_preview(); tx.focus("Manage folders", true); }).build(k).key("folders-back").press_on_return())
         .child(text("Manage folders").role("heading").font(type_::TITLE).color(k.c.text_base))
         .child(body("The library shows .glsl files directly inside these folders. Removing a folder only stops watching it; no files are deleted."));
-    for (i, root) in s.folders.roots(&s.library).into_iter().enumerate() {
+    for (i, root) in s.folders.roots(Some(&s.library)).into_iter().enumerate() {
         let status = if s.listing.unavailable.contains(&root) {
             "Unavailable — will retry"
         } else if s.listing.epoch != s.folders.epoch || !s.listing.scanned {
@@ -351,17 +474,8 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
         }
         page = page.child(folder);
     }
-    if let Some(dir) = crate::catalog::EXAMPLES {
-        let path = PathBuf::from(dir);
-        let watched = s.folders.roots(&s.library).contains(&path);
-        page = page.child(
-            action("Add bundled shaders")
-                .disabled(locked || watched)
-                .on_press(move |s: &mut Settings| add(s, path.clone()))
-                .build(k)
-                .key("bundled-shaders")
-                .press_on_return(),
-        );
+    if crate::catalog::EXAMPLES.is_some_and(|dir| Path::new(dir).is_dir()) {
+        page = page.child(body("Bundled shaders · included with RunePaper").key("bundled-shaders"));
     }
     page = page
         .child(

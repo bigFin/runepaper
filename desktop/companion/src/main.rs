@@ -167,7 +167,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let login = login::Login::discover(config, data)?;
     let folders = folders::Folders::load(&dir, &library);
     let render_preferences = render_preferences::Store::load(&dir);
-    let roots = folders.roots(&library);
+    let roots = folders.catalog_roots(Some(&library));
     let (catalog_tx, catalog_rx) = std::sync::mpsc::channel();
     let catalog_stop = catalog_tx.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -278,8 +278,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let lookup = app.handle();
     let watch = app.handle();
     let app = app.on_displays(move |_, displays| {
-        let names = displays::names(displays);
-        watch.update(move |s, _| s.outputs = names);
+        let snapshot = displays::discover(displays);
+        watch.update(move |s, _| snapshot.install(s));
     });
     let app = app.on_ready(move |_| {
         let file_browser = lookup.clone();

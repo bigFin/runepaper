@@ -9,6 +9,62 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Draft only. Version 1 stores the resulting pixels, never a scale factor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quality {
+    #[default]
+    Native,
+    Balanced,
+    Economy,
+    Custom,
+}
+
+pub fn scaled_resolution(native: [u32; 2], percent: u32) -> Option<[u32; 2]> {
+    let [w, h] = native.map(|n| u32::try_from(2 * ((u64::from(n) * u64::from(percent)) / 200)));
+    let resolution = Some([w.ok()?, h.ok()?]);
+    RenderPreferences {
+        resolution,
+        fps_cap: None,
+    }
+    .validate()
+    .ok()?;
+    resolution
+}
+
+impl Quality {
+    pub fn loaded(resolution: Option<[u32; 2]>) -> Self {
+        if resolution.is_some() {
+            Self::Custom
+        } else {
+            Self::Native
+        }
+    }
+
+    pub fn percent(self) -> Option<u32> {
+        match self {
+            Self::Balanced => Some(75),
+            Self::Economy => Some(50),
+            _ => None,
+        }
+    }
+
+    pub fn resolve(
+        self,
+        native: Result<[u32; 2], &'static str>,
+        size: &str,
+        rate: Option<&str>,
+    ) -> Result<RenderPreferences, &'static str> {
+        let mut prefs = parse((self == Self::Custom).then_some(size), rate)?;
+        if let Some(percent) = self.percent() {
+            prefs.resolution = Some(
+                scaled_resolution(native?, percent)
+                    .ok_or("This preset exceeds the supported render size range.")?,
+            );
+        }
+        Ok(prefs)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Policy {
@@ -351,6 +407,39 @@ impl Store {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn presets_round_down_to_even_pixels_and_validate_before_narrowing() {
+        assert_eq!(scaled_resolution([1920, 1080], 75), Some([1440, 810]));
+        assert_eq!(scaled_resolution([1366, 769], 50), Some([682, 384]));
+        assert_eq!(scaled_resolution([1366, 769], 75), Some([1024, 576]));
+        for (size, percent) in [
+            ([0, 1080], 75),
+            ([1920, 1], 50),
+            ([1920, 1080], 0),
+            ([16384, 16384], 50),
+            ([20000, 800], 50),
+            ([u32::MAX; 2], u32::MAX),
+            ([2_147_483_650; 2], 200),
+        ] {
+            assert_eq!(scaled_resolution(size, percent), None);
+        }
+    }
+
+    #[test]
+    fn v1_round_trip_keeps_explicit_pixels_and_omits_native() {
+        let old = "version = 1\n[wallpaper]\npolicy = 'use-shader'\n[wallpaper.defaults]\nresolution = [1440, 810]\n";
+        let mut doc: Document = toml::from_str(old).unwrap();
+        assert_eq!(
+            Quality::loaded(doc.wallpaper.unwrap().defaults.resolution),
+            Quality::Custom
+        );
+        doc.screensaver = Some(Mode::SCREENSAVER_DEFAULT);
+        let raw = toml::to_string(&doc).unwrap();
+        assert!(!raw.contains("quality"));
+        assert_eq!(raw.matches("resolution").count(), 1);
+        assert!(toml::from_str::<Document>(&raw).unwrap() == doc);
+    }
 
     #[test]
     fn layers_only_override_explicit_fields() {
