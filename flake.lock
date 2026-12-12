@@ -104,11 +104,11 @@
         "zig2nix": "zig2nix"
       },
       "locked": {
-        "lastModified": 1796822504,
-        "narHash": "sha256-68cCuspEcxV8pkGHcaVtPi5zgykWmY29RE9ZI7Gfo6A=",
+        "lastModified": 1797068568,
+        "narHash": "sha256-EuBPqU/25v9uLaSDUCtB0IZ1+/z3lyqnIIVhE2Ogjc8=",
         "owner": "bigFin",
         "repo": "papertoy",
-        "rev": "718bf7afb84c9ee778503fa6b4a537ce014bed8b",
+        "rev": "b3cb5f1a1bd42b991159bde0a9c9ee35eeb07588",
         "type": "github"
       },
       "original": {
