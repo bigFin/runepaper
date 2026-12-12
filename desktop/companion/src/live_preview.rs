@@ -24,6 +24,7 @@ pub(crate) const EDIT_DEBOUNCE: Duration = Duration::from_millis(300);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Document {
     Library(PathBuf),
+    Shadertoy { id: String, digest: blake3::Hash },
     New,
 }
 

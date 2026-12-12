@@ -24,6 +24,7 @@ mod session;
 mod settings;
 mod shader_files;
 mod shader_preferences;
+mod shadertoy;
 mod tray;
 mod validator;
 mod wire;
@@ -186,6 +187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (validate_tx, validate_rx) = sync_channel::<validator::Request>(1);
     let (export_tx, export_rx) = sync_channel::<lock_export::Request>(1);
     let export_dir = dir.clone();
+    let profile_dir = dir.clone();
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let quiet = owned.quiet();
     let screensaver_enabled = owned.screensaver_enabled();
@@ -203,6 +205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     })
     .init(move || {
         let mut settings = Settings {
+            profile_dir,
             // Decode the trusted static asset once, never inside layout or a rescan.
             tidelines_still: rune::image::png_rgba8(include_bytes!("art/tidelines.png"))
                 .ok()
@@ -301,7 +304,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let icon = tray::create(app.handle(), quiet, screensaver_enabled);
     let (emblem_pixels, emblem) = emblem::create(app.handle());
+    let browser_ui = app.handle();
     app.handle().update(move |s, _| {
+        s.shadertoy.ui = Some(browser_ui);
         s.tray = icon;
         s.emblem_pixels = Some(emblem_pixels);
         s.emblem = emblem;
@@ -355,6 +360,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || {
             while !stopping.load(Ordering::Acquire) {
                 match validate_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(validator::Request::Shadertoy(source, token)) => {
+                        let result = preview_helper
+                            .as_ref()
+                            .ok_or_else(|| "Validation needs the packaged sandbox.".to_owned())
+                            .and_then(|helper| validator::validate_import(helper, &source, &token));
+                        updates.update(move |s, _| {
+                            s.shadertoy.validated(token, result);
+                            s.sync_live_preview();
+                        });
+                    }
                     Ok(validator::Request::Validate(source)) => {
                         let result = validator::validate(&compiler, &source);
                         updates.update(move |s, _| {

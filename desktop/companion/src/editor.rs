@@ -189,7 +189,7 @@ pub(super) fn select(s: &mut Settings, tx: &mut Tx, path: PathBuf) {
 
 // Pin the open directory for both paths. A renamed folder cannot redirect
 // either end of publication, and a directory entry at the destination is never followed.
-fn create(root: &Path, stem: &str, source: &str) -> io::Result<()> {
+pub(crate) fn create(root: &Path, stem: &str, source: &str) -> io::Result<()> {
     if stem.len() > 80
         || !stem.starts_with(|c: char| c.is_ascii_alphanumeric())
         || stem.ends_with(' ')
@@ -247,6 +247,7 @@ fn request_leave(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.editor.invalidate();
     if s.editor.dirty() {
         s.page = crate::settings::Page::Library;
+        s.shadertoy.leave();
         // The folder manager replaces the Library view, including the prompt.
         // Reveal the confirmation without discarding either draft.
         s.folders.open = false;
@@ -562,6 +563,28 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadertoy_switch_preserves_local_draft_dirty_text_and_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = Settings {
+            window_open: true,
+            profile_dir: tmp.path().join("profile"),
+            draft: Some("/local.glsl".into()),
+            ..Default::default()
+        };
+        s.editor.begin_new();
+        s.editor.source = TextEdit::new("unsaved changes");
+        s.editor.validation = "local diagnostic".into();
+        for online in [true, false] {
+            crate::shadertoy::switch(&mut s, online);
+            assert!(s.editor.dirty() && s.editor.open);
+            assert_eq!(s.editor.source.text, "unsaved changes");
+            assert_eq!(s.editor.validation, "local diagnostic");
+            assert_eq!(s.selected().unwrap(), Path::new("/local.glsl"));
+        }
+        assert!(!s.profile_dir.exists());
+    }
 
     #[test]
     fn bundled_source_can_only_be_saved_as_a_personal_copy() {

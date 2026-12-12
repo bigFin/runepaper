@@ -19,6 +19,54 @@ fn quiet_fixture(root: &Path) -> Controller {
 }
 
 #[test]
+fn imported_bytes_are_checked_once_then_restore_and_retry_are_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = root.join("Storm - abc123.glsl");
+    let source = "// Source: https://www.shadertoy.com/view/abc123\nvoid mainImage() {}\n";
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let apply = || {
+        Action::Apply(
+            ShaderSource::Imported(file.clone(), blake3::hash(source.as_bytes())),
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            Default::default(),
+            100,
+        )
+    };
+    fs::write(&file, "swapped").unwrap();
+    assert!(
+        c.work(Job(2, apply(), 0))
+            .unwrap_err()
+            .contains("changed before Apply")
+    );
+    assert!(!root.join("pid").exists() && store::load(&c.dir).unwrap().is_none());
+    fs::write(&file, source).unwrap();
+    c.work(Job(3, apply(), 0)).unwrap();
+    assert_eq!(
+        store::load(&c.dir).unwrap().unwrap().profile.shader_source,
+        source
+    );
+    drop(c);
+    fs::remove_file(file).unwrap();
+    let mut c = quiet_fixture(root);
+    fs::write(root.join("absent"), "").unwrap();
+    fs::remove_file(root.join("source")).unwrap();
+    c.work(Job(4, Action::Restore, 0)).unwrap();
+    assert!(c.renderer.is_none());
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), source);
+    fs::remove_file(root.join("absent")).unwrap();
+    fs::remove_file(root.join("source")).unwrap();
+    c.work(Job(5, Action::Retry, 0)).unwrap();
+    assert!(c.renderer.is_some());
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), source);
+}
+
+#[test]
 fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
     use crate::audio_preferences::{Global, Override, Store, resolve};
     let tmp = tempfile::tempdir().unwrap();

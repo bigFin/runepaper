@@ -27,6 +27,7 @@ const SAVE_POLL: Duration = Duration::from_millis(25);
 
 pub enum ShaderSource {
     Library(PathBuf),
+    Imported(PathBuf, blake3::Hash),
     Confirmed,
 }
 
@@ -677,14 +678,27 @@ impl Controller {
                 store::validate_brightness(brightness)?;
                 render.validate()?;
                 store::validate_overrides(&overrides)?;
+                let expected = match &shader {
+                    ShaderSource::Imported(_, digest) => Some(*digest),
+                    _ => None,
+                };
                 let (shader_path, shader_source) = match shader {
-                    ShaderSource::Library(path) => {
-                        let source = wire::read_source(&path).map_err(|e| {
+                    ShaderSource::Library(path) | ShaderSource::Imported(path, _) => {
+                        let read = if expected.is_some() {
+                            wire::read_library_source
+                        } else {
+                            wire::read_source
+                        };
+                        let source = read(&path).map_err(|e| {
                             format!(
                                 "Cannot read {}: {e}. Check the file and apply again.",
                                 path.display()
                             )
                         })?;
+                        if expected.is_some_and(|digest| blake3::hash(source.as_bytes()) != digest)
+                        {
+                            return Err("Imported shader changed before Apply. Review the local file and try again.".into());
+                        }
                         (
                             path.to_str().ok_or("Shader path must be UTF-8")?.into(),
                             source,

@@ -25,6 +25,7 @@ const PREVIEW_BYTES: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 
 
 pub enum Request {
     Validate(Arc<str>),
+    Shadertoy(Arc<str>, Arc<AtomicBool>),
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
 }
@@ -97,7 +98,7 @@ fn verdict(
     full_input: bool,
     raw: &[u8],
     last_discarded: Option<u8>,
-) -> String {
+) -> Result<String, String> {
     // Parse bytes before lossy display conversion. Zig writes a single LF-terminated
     // backend line (up to 160 renderer bytes); only compile/link failures add a log.
     let reply = raw.iter().position(|&b| b == b'\n').and_then(|end| {
@@ -113,21 +114,21 @@ fn verdict(
     let last_byte = last_discarded.or_else(|| raw.last().copied());
     let suffix = if truncated { "\n[log truncated]" } else { "" };
     match (full_input, status.code(), reply) {
-        (true, Some(0), Some((backend, []))) if !truncated => {
-            format!("Valid GLSL on {backend}. Nothing saved or applied.")
-        }
+        (true, Some(0), Some((backend, []))) if !truncated => Ok(format!(
+            "Valid GLSL on {backend}. Nothing saved or applied."
+        )),
         (true, Some(2), Some((_, diagnostic)))
             if last_byte == Some(b'\n')
                 && (diagnostic.starts_with(b"error: fragment compile: ")
                     || diagnostic.starts_with(b"error: program link: ")) =>
         {
-            format!(
+            Err(format!(
                 "Invalid GLSL.{}\n{}{suffix}",
                 editor_line(&log)
                     .map(|n| format!(" Editor line {n}."))
                     .unwrap_or_default(),
                 log.trim_end()
-            )
+            ))
         }
         _ => {
             let reason = if !full_input {
@@ -135,10 +136,10 @@ fn verdict(
             } else {
                 "no compiler verdict"
             };
-            format!(
+            Err(format!(
                 "Validation unavailable. {reason} ({status}).\n{}{suffix}",
                 log.trim_end()
-            )
+            ))
         }
     }
 }
@@ -326,12 +327,31 @@ pub(crate) fn run_job(
 }
 
 pub fn validate(helper: &Path, source: &str) -> String {
+    validate_inner(helper, source, None).unwrap_or_else(|message| message)
+}
+
+pub fn validate_import(helper: &Path, source: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    validate_inner(helper, source, Some(cancelled)).map(|_| ())
+}
+
+fn validate_inner(
+    helper: &Path,
+    source: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
     if source.len() > MAX_SOURCE {
-        return "Source exceeds the 1 MiB validation limit.".into();
+        return Err("Source exceeds the 1 MiB validation limit.".into());
     }
-    run(helper, source, TIMEOUT, "--validate-glsl", 0)
-        .map(|r| verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded))
-        .unwrap_or_else(|e| format!("Validation unavailable: {e}."))
+    run_job(
+        helper,
+        &["--validate-glsl"],
+        source,
+        Instant::now() + TIMEOUT,
+        0,
+        cancelled,
+    )
+    .map_err(|e| format!("Validation unavailable: {e}."))
+    .and_then(|r| verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded))
 }
 
 pub fn format(helper: &Path, source: &str) -> Result<String, String> {
@@ -489,8 +509,16 @@ mod tests {
         let header = &b"papertoy-validate/1: fixture\n"[..];
         let invalid = [header, b"error: fragment compile: syntax error\n"].concat();
         let status = |code| std::process::ExitStatus::from_raw(code << 8);
-        assert!(verdict(status(0), true, header, None).starts_with("Valid GLSL on fixture."));
-        assert!(verdict(status(2), true, &invalid, None).starts_with("Invalid GLSL."));
+        assert!(
+            verdict(status(0), true, header, None)
+                .unwrap()
+                .starts_with("Valid GLSL on fixture.")
+        );
+        assert!(
+            verdict(status(2), true, &invalid, None)
+                .unwrap_err()
+                .starts_with("Invalid GLSL.")
+        );
         for bad_header in [
             &b""[..],
             b"notice\npapertoy-validate/1: fixture\n",
@@ -509,6 +537,7 @@ mod tests {
                 };
                 assert!(
                     verdict(status(code), true, &reply, None)
+                        .unwrap_err()
                         .starts_with("Validation unavailable.")
                 );
             }
@@ -521,16 +550,20 @@ mod tests {
             (1, header),
         ] {
             assert!(
-                verdict(status(code), true, reply, None).starts_with("Validation unavailable.")
+                verdict(status(code), true, reply, None)
+                    .unwrap_err()
+                    .starts_with("Validation unavailable.")
             );
         }
         let missing_end = [header, b"error: program link: unfinished"].concat();
         assert!(
-            verdict(status(2), true, &missing_end, None).starts_with("Validation unavailable.")
+            verdict(status(2), true, &missing_end, None)
+                .unwrap_err()
+                .starts_with("Validation unavailable.")
         );
         let mut retained = invalid;
         retained.resize(MAX_TRANSCRIPT, b'x');
-        let incomplete = verdict(status(2), true, &retained, Some(b'x'));
+        let incomplete = verdict(status(2), true, &retained, Some(b'x')).unwrap_err();
         assert!(incomplete.starts_with("Validation unavailable."));
         assert!(incomplete.ends_with("[log truncated]") && incomplete.len() < MAX_TRANSCRIPT + 100);
     }
@@ -549,7 +582,8 @@ mod tests {
                 1..=65536
             ));
             let r = exchange(&mut child, &source, Instant::now() + TIMEOUT, 0, None).unwrap();
-            let result = verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded);
+            let result =
+                verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded).unwrap_err();
             assert!(
                 result.starts_with("Validation unavailable. compiler input incomplete"),
                 "{result}"

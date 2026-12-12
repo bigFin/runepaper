@@ -474,6 +474,7 @@ mod tests {
                 assert_eq!(p, Path::new(path));
             }
             ShaderSource::Confirmed => assert!(confirmed),
+            ShaderSource::Imported(..) => panic!("unexpected import"),
         }
         let args = crate::wire::launch_args(&ConfirmedProfile {
             shader_path: path.into(),

@@ -95,6 +95,8 @@ pub(super) struct PreferenceDraftState {
 
 #[derive(Default)]
 pub struct Settings {
+    pub profile_dir: PathBuf,
+    pub shadertoy: crate::shadertoy::Browser,
     pub(super) page: Page,
     pub(super) editor: crate::editor::Editor,
     pub validator: Option<SyncSender<Request>>,
@@ -207,6 +209,7 @@ impl Settings {
         self.preview_notice.clear();
     }
     pub fn preview_window_closed(&mut self) {
+        self.shadertoy.leave();
         self.window_open = false;
         self.copy_request = None;
         self.copy_focus = false;
@@ -214,7 +217,11 @@ impl Settings {
         self.sync_emblem();
     }
     pub(super) fn sync_editor(&mut self, focus: bool) {
-        if !self.window_open || self.page != Page::Library || self.folders.open {
+        if !self.window_open
+            || self.page != Page::Library
+            || self.folders.open
+            || self.shadertoy.active
+        {
             return;
         }
         let available = self.available().cloned();
@@ -280,7 +287,7 @@ impl Settings {
         self.reset_preview();
         self.catalog_command(Command::Open);
     }
-    fn request_preview(&mut self) {
+    pub(crate) fn request_preview(&mut self) {
         if !self.quiet.blocks_playback() && !self.quiet_starting {
             self.preview_needs_choice = false;
         }
@@ -292,15 +299,21 @@ impl Settings {
     fn previews_suppressed(&self) -> bool {
         self.quiet.blocks_playback() || self.quiet_starting || self.preview_needs_choice
     }
+    fn preview_target(&self) -> Option<(Document, Option<&str>)> {
+        if self.shadertoy.active {
+            return self.shadertoy.preview();
+        }
+        self.editor
+            .preview_source(self.available())
+            .map(|(document, source)| (document, Some(source)))
+            .or_else(|| {
+                self.available()
+                    .map(|path| (Document::Library(path.clone()), None))
+            })
+    }
     pub fn sync_live_preview(&mut self) {
         let target = if !self.still_only && self.preview_visible() {
-            self.editor
-                .preview_source(self.available())
-                .map(|(document, source)| (document, Some(source)))
-                .or_else(|| {
-                    self.available()
-                        .map(|path| (Document::Library(path.clone()), None))
-                })
+            self.preview_target()
         } else {
             None
         };
@@ -376,17 +389,12 @@ impl Settings {
             && !self.folders.open
     }
     pub(super) fn sync_still_preview(&mut self) {
+        self.shadertoy.submit_validation(self.validator.as_ref());
         let target = if (self.still_only || self.live_preview.is_none())
             && self.preview_enabled
             && self.preview_visible()
         {
-            self.editor
-                .preview_source(self.available())
-                .map(|(document, source)| (document, Some(source)))
-                .or_else(|| {
-                    self.available()
-                        .map(|path| (Document::Library(path.clone()), None))
-                })
+            self.preview_target()
         } else {
             None
         };
@@ -399,20 +407,20 @@ impl Settings {
             if let Some(request) = &self.preview_request {
                 request.cancel();
             }
-            if !self
+            let same_document = self
                 .still_attempt
                 .as_ref()
                 .zip(target.as_ref())
-                .is_some_and(|(old, (document, _))| &old.document == document)
-            {
+                .is_some_and(|(old, (document, _))| &old.document == document);
+            self.still_attempt =
+                target.map(|(document, source)| Arc::new(StillPreview::new(document, source)));
+            if !same_document {
                 self.preview_image = None;
                 // Switching to Live already set the notice for the new worker.
                 if self.live_generation.is_none() {
                     self.preview_notice.clear();
                 }
             }
-            self.still_attempt =
-                target.map(|(document, source)| Arc::new(StillPreview::new(document, source)));
             self.still_submitted = false;
         }
         if self.still_submitted || self.preview_request.is_some() {
@@ -754,6 +762,9 @@ impl Settings {
         }
     }
     pub(super) fn apply(&mut self, _: &mut Tx) {
+        self.apply_draft(None);
+    }
+    pub(crate) fn apply_draft(&mut self, imported: Option<(PathBuf, blake3::Hash)>) {
         // Bootstrap must observe the saved revision before any draft is submitted.
         if self.pending()
             || self.generation == 0
@@ -766,7 +777,9 @@ impl Settings {
             self.status("Save your edits (and select the file if you saved a copy), or discard your edits before applying.".into());
             return;
         }
-        let shader = if self.confirmed_shader.is_some() {
+        let shader = if let Some((path, digest)) = imported {
+            Some(ShaderSource::Imported(path, digest))
+        } else if self.confirmed_shader.is_some() {
             Some(ShaderSource::Confirmed)
         } else {
             self.available().cloned().map(ShaderSource::Library)
@@ -963,6 +976,9 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     .controls(1, "settings-page")
     .on_pick(|s: &mut Settings, index, _| {
         let opening_library = index == 0 && s.page != Page::Library;
+        if index != 0 {
+            s.shadertoy.leave();
+        }
         s.page = if index == 0 {
             Page::Library
         } else {
@@ -1031,7 +1047,11 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             control
         });
     }
-    if s.playback != Playback::Paused && !(s.page == Page::Library && s.folders.open) {
+    // The online pane has its own Save & Apply. Never offer to apply a
+    // different, hidden Local draft while the user is inspecting a result.
+    if s.playback != Playback::Paused
+        && !(s.page == Page::Library && (s.folders.open || s.shadertoy.active))
+    {
         actions = actions.child(
             Button::new("Apply wallpaper")
                 .variant(ButtonVariant::Contrast)
@@ -1125,7 +1145,35 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .key("Live preview")
                 .press_on_return()
         }));
-    let mut library = col().gap(space::S2).child(library_header).child(caption(
+    let library = col().gap(space::S2).child(library_header).child(
+        SegmentedControl::new(
+            &["Local", "Shadertoy"],
+            Some(usize::from(s.shadertoy.active)),
+        )
+        .label("Library source")
+        .fit()
+        .on_pick(|s: &mut Settings, index, _| crate::shadertoy::switch(s, index == 1))
+        .build(k)
+        .key("library-source"),
+    );
+    if s.page == Page::Library && s.shadertoy.active {
+        return window.child(
+            s.page
+                .panel()
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .child(
+                    library
+                        .w_full()
+                        .px(gutter)
+                        .py(space::S3)
+                        .child(crate::shadertoy::view(s, k, width >= LIBRARY_SPLIT_WIDTH))
+                        .child(window_actions(k)),
+                ),
+        );
+    }
+    let mut library = library.child(caption(
         "Choose a shader. Your wallpaper stays as it is until you apply.",
     ));
     if !s.listing.unavailable.is_empty() {
