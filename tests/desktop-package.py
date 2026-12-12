@@ -82,10 +82,8 @@ def test(d, stack, profile):
     require(f'Icon={APP}' in (profile / entry).read_text().splitlines()
             and (profile / icon).read_bytes() == (root / 'desktop/companion/src/art/papertoy.svg').read_bytes(),
             'app menu entry does not reference the branded icon')
-    require((profile / symbolic).read_bytes() == b''.join(
-                line for line in (profile / icon).read_bytes().splitlines(keepends=True)
-                if b'id="launcher-background"' not in line),
-            'symbolic tray icon does not match the launcher dots')
+    require((profile / symbolic).read_bytes() == (root / 'desktop/companion/src/art/papertoy-symbolic.svg').read_bytes(),
+            'symbolic tray icon does not match the symbolic artwork source')
     files = sorted(p.relative_to(a.package) for p in a.package.rglob('*') if not p.is_dir())
     require(files == sorted(installed), f'unexpected package files, autostart or services: {files}')
     def manifest():
@@ -203,6 +201,13 @@ PanelWindow {
         F['push'](d, 'quit-'+str(owner), 'Quit Papertoy Desktop')
         until('controller and child stopped', lambda: not live(owner) and
               (child is None or not live(child)) and not F['toplevels'](d))
+        if child is not None:
+            # Wait for PipeWire to clear any teardown-in-flight recorder stream from the
+            # just-stopped renderer before the next silent session watch begins.
+            until('no lingering audio stream after quit', lambda: not any(
+                n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio'
+                for n in json.loads(d.run('pw-dump'))
+            ))
     def check_idle(owner, label):
         S['status'](d, label, 'Use Apply wallpaper to start the saved wallpaper')
         require(not wallpaper_children(owner), f'{label} unexpectedly started playback')
@@ -262,6 +267,54 @@ PanelWindow {
         confirm(1, False)
         first = renderer(owner, '--no-audio')
         pids.append(first)
+        if a.with_tray:
+            seen_frames = set()
+            def tray_spinning():
+                (w, h, frame), = json.loads(d.run(*sni, 'IconPixmap'))['data']
+                require((w, h) == (24, 24) and len(frame) == 24 * 24 * 4,
+                        'spinning tray frame changed dimensions')
+                pxs = {tuple(frame[i:i + 4]) for i in range(0, len(frame), 4)}
+                require(frame[0] == 0 and any(al >= 220 for al, _, _, _ in pxs)
+                        and all(al == 0 or r == g == b == 255 for al, r, g, b in pxs),
+                        'spinning tray frame broke white-on-transparency invariant')
+                if frame != argb:
+                    seen_frames.add(bytes(frame))
+                return len(seen_frames) >= 2
+            until('tray spins while wallpaper is running', tray_spinning)
+            F['push'](d, 'pause-for-tray', 'Pause wallpaper')
+            until('tray restores static frame when paused',
+                  lambda: json.loads(d.run(*sni, 'IconPixmap'))['data'][0][2] == argb)
+            # Monitor actual D-Bus NewIcon signals while paused to confirm zero phantom icon traffic.
+            mon = sp.Popen(
+                ['dbus-monitor', '--session', "type='signal',interface='org.kde.StatusNotifierItem',member='NewIcon'"],
+                env=d.env, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True,
+            )
+            try:
+                time.sleep(0.45)
+                mon.terminate()
+                out, _ = mon.communicate(timeout=3)
+            except Exception:
+                mon.kill()
+                mon.wait()
+                raise
+            paused_signals = out.count('member=NewIcon')
+            require(paused_signals == 0, f'tray emitted {paused_signals} NewIcon signals while paused')
+            require(json.loads(d.run(*sni, 'IconPixmap'))['data'][0][2] == argb,
+                    'tray kept animating while wallpaper was paused')
+            F['push'](d, 'resume-for-tray', 'Resume wallpaper')
+            resumed = set()
+            def tray_resumed_spinning():
+                (w, h, frame), = json.loads(d.run(*sni, 'IconPixmap'))['data']
+                require((w, h) == (24, 24) and len(frame) == 24 * 24 * 4,
+                        'resumed spinning tray frame changed dimensions')
+                if frame != argb:
+                    resumed.add(bytes(frame))
+                return len(resumed) >= 2
+            until('tray resumes spinning across multiple distinct frames', tray_resumed_spinning)
+            first = renderer(owner, '--no-audio')
+            pids.append(first)
+            receipt(d, 'spinning tray icon', distinct_frames=len(seen_frames),
+                    paused_new_icon_signals=paused_signals, resumed_frames=len(resumed))
         F['push'](d, 'select-playback', 'System playback')
     monitor = A['A'] + ':monitor'
     with A['watch'](d, 'playback', [monitor]):

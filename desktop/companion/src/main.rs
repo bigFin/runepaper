@@ -4,6 +4,7 @@ mod catalog;
 mod controller;
 mod displays;
 mod editor;
+mod emblem;
 mod file_browser;
 mod folders;
 mod live_preview;
@@ -253,6 +254,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s.stop.store(true, Ordering::Release);
         s.worker.take();
         s.validator.take();
+        s.emblem.take();
         s.tray.take();
         // Rune's normal quit exits directly instead of returning from try_run.
         if let Some(primary) = &s.session_endpoint {
@@ -287,8 +289,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     });
     let icon = tray::create(app.handle(), quiet, screensaver_enabled);
+    let (emblem_pixels, emblem) = emblem::create(app.handle());
     app.handle().update(move |s, _| {
         s.tray = icon;
+        s.emblem_pixels = Some(emblem_pixels);
+        s.emblem = emblem;
         s.refresh_tray();
     });
     let ui = app.handle();

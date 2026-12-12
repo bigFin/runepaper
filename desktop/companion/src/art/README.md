@@ -10,16 +10,23 @@
 
 Only these exact shader bytes identify this still. If the example changes, generate and verify a new silent capture before changing the match source. An unknown shader has no picture.
 
-## PaperToy app and tray icon
+## RunePaper / PaperToy app and tray icon
 
-`papertoy.svg` is the PaperToy logo: a white dot-matrix triangle with smaller dots
-trailing behind it. The desktop package installs the SVG with its black
-background for app menus and also ships a symbolic SVG without the tile.
-The tray sends the dots directly as a transparent white 24×24 pixmap, so
-panels don't need the app's icon theme on their search path. Panels with tray
-recoloring can use the pixmap's alpha mask. Regenerate the PNG from here:
+`papertoy.svg` is the RunePaper 3D nested dot-dodecahedron launcher icon: an
+outer white-to-silver perspective dodecahedron enclosing a counter-angled Osaka
+Jade inner dodecahedron over a dark rounded-square tile.
+`papertoy-symbolic.svg` is the matching A-24 pure-white transparent
+dot-dodecahedron mark (20 vertices + 30 edge midpoints) tuned for 24×24
+symbolic panels. The desktop package installs both SVGs under
+`share/icons/hicolor/scalable/apps/`.
+
+The tray sends the symbolic mark directly as a transparent white 24×24 pixmap
+(`papertoy-tray.png`) while paused, idle, or in Quiet mode, and smoothly spins
+through 32 matching A-24 white-on-transparent frames at 8 FPS while wallpaper
+playback is active. Panels do not need the app's icon theme on their search
+path, and panels with tray recoloring can use each frame's alpha mask.
+Regenerate the static resting PNG from `papertoy-symbolic.svg`:
 
 ```sh
-rsvg-convert --stylesheet papertoy-tray.css --width 24 --height 24 \
-  --output papertoy-tray.png papertoy.svg
+resvg -w 24 -h 24 papertoy-symbolic.svg papertoy-tray.png
 ```

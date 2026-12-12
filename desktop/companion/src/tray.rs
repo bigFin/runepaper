@@ -3,6 +3,59 @@ use crate::controller::{Action, Playback, Quiet};
 use crate::screensaver::ScreensaverState;
 use crate::settings::Settings;
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const TRAY_SIZE: usize = 24;
+const SPIN_FRAMES: usize = 32;
+const SPIN_INTERVAL: Duration = Duration::from_millis(125);
+const RESTING_PHASE: f64 = 12.0 / 90.0;
+
+struct AnimState {
+    spinning: bool,
+    closed: bool,
+}
+
+pub struct TrayHandle {
+    tray: Arc<Tray>,
+    state: Arc<(Mutex<AnimState>, Condvar)>,
+    animator: Option<JoinHandle<()>>,
+}
+
+impl TrayHandle {
+    pub fn set_tooltip(&self, tooltip: impl Into<String>) {
+        self.tray.set_tooltip(tooltip);
+    }
+
+    pub fn set_menu(&self, menu: Vec<TrayItem>) {
+        self.tray.set_menu(menu);
+    }
+
+    pub fn set_spinning(&self, spinning: bool) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.spinning != spinning {
+            guard.spinning = spinning;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.spinning = false;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.animator.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 pub fn raise(app: &AppHandle<Settings>, token: Option<String>) {
     if let Some(token) = token {
@@ -40,50 +93,303 @@ pub fn create(
     app: AppHandle<Settings>,
     quiet: Quiet,
     screensaver_enabled: ScreensaverState,
-) -> Option<Tray> {
+) -> Option<TrayHandle> {
     let pixmap = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png"))
         .inspect_err(|e| eprintln!("Papertoy tray icon unavailable: {e}"))
         .ok()?;
+    let static_icon = TrayIcon::rgba(pixmap.width(), pixmap.height(), pixmap.into_raw());
     let spec = TraySpec::new(
         "papertoy-desktop",
         "Papertoy Desktop",
-        TrayIcon::rgba(pixmap.width(), pixmap.height(), pixmap.into_raw()),
+        static_icon.clone(),
     )
     // Some hosts (including Quickshell) prefer any nonempty IconName, even
     // when the application-specific name is missing from their icon theme.
     // The transparent pixels also let panels such as Sitka recolor the dots.
     .tooltip(format!("Papertoy: {}", quiet.status()))
     .menu(menu(Playback::Idle, quiet, screensaver_enabled, true));
-    Tray::new(spec, move |evt| match evt {
-        TrayEvent::Activate { token } => raise(&app, token),
-        TrayEvent::Menu(id) if id == "open" => raise(&app, None),
-        TrayEvent::Menu(id) if id == "pause" => app.update(|s, _| {
-            if s.playback == Playback::Running {
-                s.send(Action::Pause)
-            }
-        }),
-        TrayEvent::Menu(id) if id == "resume" => app.update(|s, _| {
-            if s.playback == Playback::Paused {
-                s.send(Action::Resume)
-            }
-        }),
-        TrayEvent::Menu(id) if id == "screensaver" => {
-            app.update(|s, _| s.toggle_screensaver_enabled())
-        }
-        TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
-        TrayEvent::Menu(id) if id == "quit" => {
-            let window = app.clone();
-            app.update(move |s, tx| {
-                if s.editor.dirty() {
-                    window.open();
+    let tray = Arc::new(
+        Tray::new(spec, move |evt| match evt {
+            TrayEvent::Activate { token } => raise(&app, token),
+            TrayEvent::Menu(id) if id == "open" => raise(&app, None),
+            TrayEvent::Menu(id) if id == "pause" => app.update(|s, _| {
+                if s.playback == Playback::Running {
+                    s.send(Action::Pause)
                 }
-                crate::editor::request_quit(s, tx);
-            });
-        }
-        _ => (),
+            }),
+            TrayEvent::Menu(id) if id == "resume" => app.update(|s, _| {
+                if s.playback == Playback::Paused {
+                    s.send(Action::Resume)
+                }
+            }),
+            TrayEvent::Menu(id) if id == "screensaver" => {
+                app.update(|s, _| s.toggle_screensaver_enabled())
+            }
+            TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
+            TrayEvent::Menu(id) if id == "quit" => {
+                let window = app.clone();
+                app.update(move |s, tx| {
+                    if s.editor.dirty() {
+                        window.open();
+                    }
+                    crate::editor::request_quit(s, tx);
+                });
+            }
+            _ => (),
+        })
+        .inspect_err(|e| eprintln!("Papertoy tray unavailable: {e}"))
+        .ok()?,
+    );
+
+    let state = Arc::new((
+        Mutex::new(AnimState {
+            spinning: false,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let anim_tray = Arc::clone(&tray);
+    let anim_state = Arc::clone(&state);
+    let animator = thread::Builder::new()
+        .name("papertoy-tray-spin".into())
+        .spawn(move || run_tray_animator(anim_tray, anim_state, static_icon))
+        .inspect_err(|e| eprintln!("Papertoy tray spinner unavailable: {e}"))
+        .ok();
+
+    Some(TrayHandle {
+        tray,
+        state,
+        animator,
     })
-    .inspect_err(|e| eprintln!("Papertoy tray unavailable: {e}"))
-    .ok()
+}
+
+fn run_tray_animator(
+    tray: Arc<Tray>,
+    state: Arc<(Mutex<AnimState>, Condvar)>,
+    static_icon: TrayIcon,
+) {
+    let mut frames: Option<Vec<TrayIcon>> = None;
+    let (lock, cvar) = &*state;
+    let mut frame_idx = 0usize;
+    let mut showing_static = true;
+
+    loop {
+        let spinning = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.closed && !guard.spinning {
+                if !showing_static {
+                    drop(guard);
+                    let _ = tray.set_icon(static_icon.clone());
+                    showing_static = true;
+                    frame_idx = 0;
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.closed {
+                return;
+            }
+            guard.spinning
+        };
+
+        if spinning {
+            let frames = frames.get_or_insert_with(|| build_spin_frames(&static_icon));
+            frame_idx = (frame_idx + 1) % frames.len();
+            if tray.set_icon(frames[frame_idx].clone()).is_err() {
+                return;
+            }
+            showing_static = false;
+
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return;
+            }
+            if guard.spinning {
+                let _ = cvar
+                    .wait_timeout(guard, SPIN_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+fn build_spin_frames(static_icon: &TrayIcon) -> Vec<TrayIcon> {
+    let points = build_a24_points();
+    (0..SPIN_FRAMES)
+        .map(|i| {
+            if i == 0 {
+                static_icon.clone()
+            } else {
+                let phase = (RESTING_PHASE + (i as f64) / (SPIN_FRAMES as f64)).rem_euclid(1.0);
+                let rgba = render_a24_frame(&points, phase);
+                TrayIcon::rgba(TRAY_SIZE as u32, TRAY_SIZE as u32, rgba)
+            }
+        })
+        .collect()
+}
+
+/// 20 vertices + 30 edge midpoints of a unit-circumradius regular dodecahedron.
+fn build_a24_points() -> Vec<([f64; 3], bool)> {
+    let phi = (1.0 + 5.0_f64.sqrt()) * 0.5;
+    let inv_phi = 1.0 / phi;
+    let r0 = 3.0_f64.sqrt();
+
+    let mut verts = Vec::with_capacity(20);
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                verts.push([sx / r0, sy / r0, sz / r0]);
+            }
+        }
+    }
+    for sy in [-inv_phi, inv_phi] {
+        for sz in [-phi, phi] {
+            verts.push([0.0, sy / r0, sz / r0]);
+        }
+    }
+    for sx in [-inv_phi, inv_phi] {
+        for sy in [-phi, phi] {
+            verts.push([sx / r0, sy / r0, 0.0]);
+        }
+    }
+    for sx in [-phi, phi] {
+        for sz in [-inv_phi, inv_phi] {
+            verts.push([sx / r0, 0.0, sz / r0]);
+        }
+    }
+
+    let edge_len = 2.0 / (phi * r0);
+    let mut pts = Vec::with_capacity(50);
+    for &v in &verts {
+        pts.push((v, true));
+    }
+    for i in 0..verts.len() {
+        for j in (i + 1)..verts.len() {
+            let dx = verts[i][0] - verts[j][0];
+            let dy = verts[i][1] - verts[j][1];
+            let dz = verts[i][2] - verts[j][2];
+            if ((dx * dx + dy * dy + dz * dz).sqrt() - edge_len).abs() < 1e-4 {
+                pts.push((
+                    [
+                        0.5 * (verts[i][0] + verts[j][0]),
+                        0.5 * (verts[i][1] + verts[j][1]),
+                        0.5 * (verts[i][2] + verts[j][2]),
+                    ],
+                    false,
+                ));
+            }
+        }
+    }
+    pts
+}
+
+fn rot_axis(p: [f64; 3], axis: [f64; 3], rad: f64) -> [f64; 3] {
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let (ax, ay, az) = (axis[0] / n, axis[1] / n, axis[2] / n);
+    let (s, c) = rad.sin_cos();
+    let [x, y, z] = p;
+    let dot = ax * x + ay * y + az * z;
+    let cx = ay * z - az * y;
+    let cy = az * x - ax * z;
+    let cz = ax * y - ay * x;
+    [
+        x * c + cx * s + ax * dot * (1.0 - c),
+        y * c + cy * s + ay * dot * (1.0 - c),
+        z * c + cz * s + az * dot * (1.0 - c),
+    ]
+}
+
+fn rot_xyz(p: [f64; 3], rx: f64, ry: f64, rz: f64) -> [f64; 3] {
+    let [mut x, mut y, mut z] = p;
+    let (sx, cx) = rx.sin_cos();
+    (y, z) = (y * cx - z * sx, y * sx + z * cx);
+    let (sy, cy) = ry.sin_cos();
+    (x, z) = (x * cy + z * sy, -x * sy + z * cy);
+    let (sz, cz) = rz.sin_cos();
+    (x, y) = (x * cz - y * sz, x * sz + y * cz);
+    [x, y, z]
+}
+
+/// Rasterize one 24x24 white-on-transparent A-24 frame with 4x4 subpixel anti-aliasing.
+fn render_a24_frame(points: &[([f64; 3], bool)], phase: f64) -> Vec<u8> {
+    let size = TRAY_SIZE as f64;
+    let half = size * 0.5;
+    let cam_z = 3.15;
+    let focal = size * 1.04;
+    let dz_near = cam_z - 1.02;
+    let dz_far = cam_z + 1.02;
+
+    let theta = std::f64::consts::TAU * phase;
+    let wobble_x = 0.22 * theta.sin();
+    let wobble_z = 0.14 * theta.cos();
+
+    let mut dots: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(points.len());
+    for &(pt, is_vert) in points {
+        let p = rot_axis(pt, [0.30, 0.92, 0.24], theta);
+        let p = rot_xyz(p, 0.34 + wobble_x, 0.0, wobble_z);
+        let dz = cam_z - p[2];
+        let sx = half + focal * p[0] / dz;
+        let sy = half - focal * p[1] / dz;
+        let depth_t = ((dz - dz_near) / (dz_far - dz_near)).clamp(0.0, 1.0);
+        let base = if is_vert { 0.044 } else { 0.025 } * size;
+        let r = base * (cam_z / dz).powf(1.35);
+        let op = if is_vert {
+            1.0 + (0.24 - 1.0) * depth_t.powf(1.15)
+        } else {
+            0.75 + (0.14 - 0.75) * depth_t.powf(1.2)
+        };
+        dots.push((dz, sx, sy, r, op));
+    }
+    // Painter's sort: farthest first.
+    dots.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut alpha = [0.0_f64; TRAY_SIZE * TRAY_SIZE];
+    const SUB: usize = 4;
+    let sub_step = 1.0 / (SUB as f64);
+    let sub_weight = 1.0 / ((SUB * SUB) as f64);
+
+    for &(_, cx, cy, r, op) in &dots {
+        let r2 = r * r;
+        let x0 = (cx - r).floor().max(0.0) as usize;
+        let x1 = (cx + r).ceil().min(size) as usize;
+        let y0 = (cy - r).floor().max(0.0) as usize;
+        let y1 = (cy + r).ceil().min(size) as usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let mut hits = 0usize;
+                for sy in 0..SUB {
+                    let y = py as f64 + (sy as f64 + 0.5) * sub_step;
+                    let dy = y - cy;
+                    for sx in 0..SUB {
+                        let x = px as f64 + (sx as f64 + 0.5) * sub_step;
+                        let dx = x - cx;
+                        if dx * dx + dy * dy <= r2 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let src_a = op * (hits as f64) * sub_weight;
+                    let dst = &mut alpha[py * TRAY_SIZE + px];
+                    *dst = src_a + *dst * (1.0 - src_a);
+                }
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; TRAY_SIZE * TRAY_SIZE * 4];
+    for (i, &a) in alpha.iter().enumerate() {
+        let a_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a_u8 > 0 {
+            let off = i * 4;
+            rgba[off] = 255;
+            rgba[off + 1] = 255;
+            rgba[off + 2] = 255;
+            rgba[off + 3] = a_u8;
+        }
+    }
+    rgba
 }
 
 #[cfg(test)]
@@ -165,5 +471,45 @@ mod tests {
                 .chunks_exact(4)
                 .all(|p| p[3] == 0 || p[..3] == [255, 255, 255])
         );
+    }
+
+    #[test]
+    fn a24_points_match_dodecahedron_vertices_and_edge_midpoints() {
+        let pts = build_a24_points();
+        assert_eq!(pts.len(), 50);
+        assert_eq!(pts.iter().filter(|(_, v)| *v).count(), 20);
+        assert_eq!(pts.iter().filter(|(_, v)| !*v).count(), 30);
+    }
+
+    #[test]
+    fn all_spin_frames_have_white_dots_on_transparency_and_advance() {
+        let pts = build_a24_points();
+        let mut prev = None;
+        for i in 0..SPIN_FRAMES {
+            let phase = (RESTING_PHASE + (i as f64) / (SPIN_FRAMES as f64)).rem_euclid(1.0);
+            let pixels = render_a24_frame(&pts, phase);
+            assert_eq!(pixels.len(), TRAY_SIZE * TRAY_SIZE * 4);
+            assert_eq!(pixels[3], 0, "frame {i} top-left corner must stay transparent");
+            assert!(
+                pixels.chunks_exact(4).any(|p| p[3] >= 220),
+                "frame {i} missing opaque foreground dots"
+            );
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .all(|p| p[3] == 0 || p[..3] == [255, 255, 255]),
+                "frame {i} contains non-white RGB pixels"
+            );
+            if let Some(last) = prev.as_ref() {
+                assert_ne!(last, &pixels, "frame {i} did not advance from previous frame");
+            }
+            prev = Some(pixels);
+        }
+        let icon = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png")).unwrap();
+        let static_icon = TrayIcon::rgba(icon.width(), icon.height(), icon.into_raw());
+        let frames = build_spin_frames(&static_icon);
+        assert_eq!(frames.len(), SPIN_FRAMES);
+        assert_eq!(frames[0], static_icon);
+        assert_ne!(frames[0], frames[1]);
     }
 }

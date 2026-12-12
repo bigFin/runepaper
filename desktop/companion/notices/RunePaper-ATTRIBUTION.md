@@ -17,11 +17,14 @@ private media, user data, or release automation.
   PaperToy examples (GPL-3.0-only). `Tidelines.glsl` matches PaperToy's
   `src/tidelines.glsl` at the source revision, SHA-256
   `73bdb285fa192348e5c978a1537181940b7add03e02b9ed14635425ee664da72`.
-- `desktop/companion/src/art/` contains the original PaperToy mark, its tray
-  rendering and regeneration stylesheet, and a small render of the bundled
-  Tidelines shader used by the app itself. See the artwork README in that
-  directory for generation details and the image hash. No desktop or user
-  wallpaper captures are included.
+- `desktop/companion/src/art/` originally carried the imported PaperToy mark
+  and regeneration stylesheet (`208bbc1ea67833fc10fafc8462a9503a915c0ab4`).
+  RunePaper now replaces that mark with original GPL-3.0-only RunePaper
+  dodecahedron artwork (`papertoy.svg`, `papertoy-symbolic.svg`, and the
+  24×24 `papertoy-tray.png`) while retaining the compatibility icon IDs and the
+  small render of the bundled Tidelines shader used by the app itself. See the
+  artwork README in that directory for generation details and the image hash.
+  No desktop or user wallpaper captures are included.
 - Rune, including its bundled fonts, is pinned to
   `40eb4ae5b79b91c7ac30c35486849e9f1a75995a`. The neighboring MIT, third-party,
   Inter OFL, and IBM Plex Mono OFL notices are carried forward verbatim. The

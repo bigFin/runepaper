@@ -135,6 +135,8 @@ pub struct Settings {
     pub(super) preference_draft: PreferenceDraftState,
     pub(super) listing: Arc<Listing>,
     pub tidelines_still: Option<rune::Pixels>,
+    pub emblem_pixels: Option<rune::Pixels>,
+    pub emblem: Option<crate::emblem::EmblemHandle>,
     pub library: PathBuf,
     pub folders: crate::folders::Folders,
     pub(super) draft: Option<PathBuf>,
@@ -144,7 +146,7 @@ pub struct Settings {
     pub worker: Option<SyncSender<Job>>,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub session_endpoint: Option<Arc<crate::session::Primary>>,
-    pub tray: Option<rune::Tray>,
+    pub tray: Option<crate::tray::TrayHandle>,
     pub status: String,
     pub(super) status_kind: StatusKind,
     pub(super) playback_focused: bool,
@@ -204,6 +206,7 @@ impl Settings {
         self.copy_request = None;
         self.copy_focus = false;
         self.reset_preview();
+        self.sync_emblem();
     }
     pub(super) fn sync_editor(&mut self, focus: bool) {
         if !self.window_open || self.page != Page::Library || self.folders.open {
@@ -480,7 +483,37 @@ impl Settings {
         self.status = value;
         self.refresh_tray();
     }
+    pub fn emblem_active(&self) -> bool {
+        self.window_open && self.playback == Playback::Running && !self.quiet.blocks_playback()
+    }
+    pub fn sync_emblem(&self) {
+        if let Some(emblem) = &self.emblem {
+            emblem.set_active(self.emblem_active());
+        }
+    }
+    pub fn apply_emblem_frame(&mut self, bytes: Vec<u8>, anim_generation: Option<u64>) {
+        let allowed = match anim_generation {
+            None => true,
+            Some(generation) => {
+                self.emblem_active()
+                    && self
+                        .emblem
+                        .as_ref()
+                        .is_some_and(|emblem| emblem.is_generation_current(generation))
+            }
+        };
+        if allowed {
+            self.emblem_pixels
+                .get_or_insert_with(rune::Pixels::new)
+                .set(
+                    crate::emblem::EMBLEM_SIZE as u32,
+                    crate::emblem::EMBLEM_SIZE as u32,
+                    bytes,
+                );
+        }
+    }
     pub fn refresh_tray(&self) {
+        self.sync_emblem();
         if let Some(tray) = &self.tray {
             let quiet = self.quiet.status();
             let tooltip = if self.status.starts_with(quiet) {
@@ -492,6 +525,7 @@ impl Settings {
             };
             tray.set_tooltip(tooltip);
             tray.set_menu(self.tray_menu());
+            tray.set_spinning(self.playback == Playback::Running && !self.quiet.blocks_playback());
         }
     }
     fn tray_menu(&self) -> Vec<rune::TrayItem> {
@@ -803,6 +837,7 @@ impl Settings {
     }
     pub fn ready(&mut self) {
         self.window_open = true;
+        self.sync_emblem();
         self.sync_editor(false);
         self.sync_live_preview();
         self.catalog_command(Command::Open);
@@ -928,8 +963,9 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     })
     .build(k)
     .key("main-tabs");
-    let toolbar = row()
+    let mut toolbar = row()
         .w_full()
+        .items_center()
         .justify_between()
         .gap(space::S2)
         .flex_wrap()
@@ -938,6 +974,16 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         .fill(k.c.bg_base)
         .border_sides([0., 0., 1., 0.], k.c.border_muted)
         .child(tabs);
+    if width >= COMPACT_WIDTH
+        && let Some(emblem) = &s.emblem_pixels
+    {
+        toolbar = toolbar.child(
+            rune::el()
+                .size(40., 40.)
+                .pixels(emblem)
+                .key("runepaper-emblem"),
+        );
+    }
     let mut actions = row()
         .min_w(0.)
         .gap(space::S2)
@@ -1004,8 +1050,13 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     // and editable text. Output DPI is already accounted for by the host.
     cx.zoom(cx.system_text_scale());
     let (width, height) = cx.window_size();
+    let mounted = width >= COMPACT_WIDTH && s.emblem_pixels.is_some();
+    let dark = cx.system_dark();
+    if let Some(emblem) = &s.emblem {
+        emblem.set_view_state(mounted, cx.is_reduced_motion(), dark);
+    }
     let compact = width < COMPACT_WIDTH || height < 300.;
-    let k = crate::appearance::kit(cx.system_dark(), cx.system_reduced_transparency());
+    let k = crate::appearance::kit(dark, cx.system_reduced_transparency());
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let heading = |v: &str| {
         text(v)
@@ -2171,5 +2222,28 @@ mod tests {
                 && s.draft.as_deref() == Some(std::path::Path::new("/second"))
                 && s.status == "confirmed first"
         );
+    }
+
+    #[test]
+    fn emblem_only_animates_when_window_is_open_and_playback_is_running() {
+        let mut s = Settings {
+            window_open: false,
+            playback: Playback::Running,
+            quiet: Quiet::Off,
+            ..Default::default()
+        };
+        assert!(!s.emblem_active());
+        s.window_open = true;
+        assert!(s.emblem_active());
+        s.playback = Playback::Paused;
+        assert!(!s.emblem_active());
+        s.playback = Playback::Idle;
+        assert!(!s.emblem_active());
+        s.playback = Playback::Running;
+        s.quiet = Quiet::On;
+        assert!(!s.emblem_active());
+        s.quiet = Quiet::Off;
+        s.preview_window_closed();
+        assert!(!s.emblem_active());
     }
 }

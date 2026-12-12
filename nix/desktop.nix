@@ -73,6 +73,7 @@
     exec = "@launcher@";
     icon = "io.github.bigFin.PapertoyDesktop";
     categories = ["Settings" "DesktopSettings"];
+    keywords = ["RunePaper" "PaperToy" "wallpaper" "shader" "screensaver"];
     startupNotify = true;
     terminal = false;
   };
@@ -90,10 +91,8 @@ in
     mkdir -p "$out/libexec"
     install -Dm644 ${../desktop/companion/src/art/papertoy.svg} \
       "$out/share/icons/hicolor/scalable/apps/io.github.bigFin.PapertoyDesktop.svg"
-    symbolic="$out/share/icons/hicolor/scalable/apps/io.github.bigFin.PapertoyDesktop-symbolic.svg"
-    # Keep the same dots, without the launcher tile. A panel that loads the
-    # SVG without recoloring gets white dots, just like the tray pixmap.
-    sed '/id="launcher-background"/d' ${../desktop/companion/src/art/papertoy.svg} > "$symbolic"
+    install -Dm644 ${../desktop/companion/src/art/papertoy-symbolic.svg} \
+      "$out/share/icons/hicolor/scalable/apps/io.github.bigFin.PapertoyDesktop-symbolic.svg"
     notices="$out/share/licenses/papertoy-desktop"
     install -Dm644 ${../LICENSE} "$notices/PaperToy-GPL-3.0.txt"
     install -m644 ${../desktop/companion/notices}/* "$notices/"
