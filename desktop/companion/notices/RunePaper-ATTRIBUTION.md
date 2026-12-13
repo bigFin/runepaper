@@ -13,13 +13,10 @@ test scripts and their synthetic fixture dependencies under `tests/` and
 `spikes/001-desktop-handoff/`. The snapshot contains no PaperToy Git history,
 private media, user data, or release automation.
 
-- `desktop/companion/examples/Pipes.glsl` and `Tidelines.glsl` are original
-  PaperToy examples (GPL-3.0-only). `Tidelines.glsl` matches PaperToy's
-  `src/tidelines.glsl` at the source revision, SHA-256
+- `desktop/companion/examples/Tidelines.glsl` is an original PaperToy example
+  (GPL-3.0-only). It matches PaperToy's `src/tidelines.glsl` at the source
+  revision, SHA-256
   `73bdb285fa192348e5c978a1537181940b7add03e02b9ed14635425ee664da72`.
-- `RuneDodeca.glsl`, `JadeRibbons.glsl`, `DriftField.glsl`, `SolarisRings.glsl`,
-  and `TideCaustics.glsl` are original RunePaper examples and screensavers
-  (GPL-3.0-only).
 - `desktop/companion/src/art/` originally carried the imported PaperToy mark
   and regeneration stylesheet (`208bbc1ea67833fc10fafc8462a9503a915c0ab4`).
   RunePaper now replaces that mark with original GPL-3.0-only RunePaper

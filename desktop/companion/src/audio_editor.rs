@@ -339,7 +339,7 @@ fn save(s: &mut Settings, key: &str, reset: bool) {
 }
 
 pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
-    if s.pipes_selected || !s.supports_wallpaper_audio {
+    if !s.supports_wallpaper_audio {
         return None;
     }
     let key = s.selected_audio_key()?;

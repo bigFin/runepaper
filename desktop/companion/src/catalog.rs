@@ -257,28 +257,18 @@ mod tests {
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
-        let personal = tmp.path().join("DriftField.glsl");
+        let personal = tmp.path().join("Personal.glsl");
         fs::write(&personal, "personal").unwrap();
         let roots = crate::folders::Folders::default().catalog_roots(Some(tmp.path()));
         let listing = list(&roots, 0);
         let mut picker = listing.picker_files();
         assert_eq!(picker.next(), Some(&personal));
-        for name in [
-            "DriftField",
-            "JadeRibbons",
-            "Pipes",
-            "RuneDodeca",
-            "SolarisRings",
-            "TideCaustics",
-            "Tidelines",
-        ] {
-            let path = dir.join(format!("{name}.glsl"));
-            assert_eq!(picker.next(), Some(&path));
-            assert_eq!(listing.labels[&path], format!("{name} (bundled example)"));
-            let snapshot = crate::shader_files::read(dir, &path).unwrap();
-            assert!(!snapshot.writable());
-            assert!(!snapshot.source().unwrap().is_empty());
-        }
+        let path = dir.join("Tidelines.glsl");
+        assert_eq!(picker.next(), Some(&path));
+        assert_eq!(listing.labels[&path], "Tidelines (bundled example)");
+        let snapshot = crate::shader_files::read(dir, &path).unwrap();
+        assert!(!snapshot.writable());
+        assert!(!snapshot.source().unwrap().is_empty());
         assert_eq!(picker.next(), None);
         assert_eq!(
             listing.tidelines,

@@ -58,17 +58,7 @@ impl Draft {
 }
 
 fn save(s: &mut Settings) {
-    let preferences = if s.pipes_selected {
-        let rate = s.screensaver_settings.rate.text.trim();
-        crate::render_preferences::parse(None, (!rate.is_empty()).then_some(rate)).map(|p| {
-            let mut mode = s.render_preferences.screensaver();
-            mode.defaults.fps_cap = p.fps_cap;
-            mode
-        })
-    } else {
-        s.screensaver_settings.preferences()
-    };
-    s.screensaver_settings.notice = match preferences {
+    s.screensaver_settings.notice = match s.screensaver_settings.preferences() {
         Ok(mode) => match s.render_preferences.save_screensaver(mode) {
             Ok(()) => "Screensaver defaults saved. Wallpaper unchanged.".into(),
             Err(message) => message,
@@ -122,23 +112,18 @@ pub fn view(s: &Settings, k: &Kit) -> El {
     if !d.open {
         return section;
     }
-    let section = section.child(
-        row().child(
-            Button::new(s.screensaver_enabled.toggle_label())
-                .variant(ButtonVariant::Neutral)
-                .disabled(s.playback_switch_disabled())
-                .on_press(Settings::toggle_screensaver_enabled)
-                .build(k)
-                .key("screensaver-toggle")
-                .press_on_return(),
-        ),
-    );
-    let section = if s.pipes_selected {
-        section.child(caption(
-            "3D Pipes uses the screensaver frame rate and native resolution.",
-        ))
-    } else {
-        section
+    section
+        .child(
+            row().child(
+                Button::new(s.screensaver_enabled.toggle_label())
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(s.playback_switch_disabled())
+                    .on_press(Settings::toggle_screensaver_enabled)
+                    .build(k)
+                    .key("screensaver-toggle")
+                    .press_on_return(),
+            ),
+        )
         .child(caption(
             "Used the next time the screensaver starts. Presets save a percentage of each display's native size. Blank FPS uses the display rate.",
         ))
@@ -169,28 +154,24 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             s.screensaver_settings.quality = q;
             s.screensaver_settings.notice.clear();
         }))
-    };
-    section
         .child(
             row()
                 .flex_wrap()
                 .gap(8.)
-                .children(
-                    (!s.pipes_selected && d.quality == Quality::Custom).then(|| {
-                        TextInput::new(&d.size)
-                            .label("Screensaver width x height")
-                            .placeholder("1280x720")
-                            .width(Some(130.))
-                            .on_edit(|s: &mut Settings| &mut s.screensaver_settings.size)
-                            .build(k)
-                            .key("screensaver-size")
-                    }),
-                )
+                .children((d.quality == Quality::Custom).then(||
+                    TextInput::new(&d.size)
+                        .label("Screensaver width x height")
+                        .placeholder("1280x720")
+                        .width(Some(130.))
+                        .on_edit(|s: &mut Settings| &mut s.screensaver_settings.size)
+                        .build(k)
+                        .key("screensaver-size")
+                ))
                 .child(
                     TextInput::new(&d.rate)
                         .label("Screensaver frames per second")
-                        .placeholder(crate::displays::default_rate_label(s))
-                        .width(Some(if s.pipes_selected { 208. } else { 120. }))
+                        .placeholder("Display rate")
+                        .width(Some(120.))
                         .on_edit(|s: &mut Settings| &mut s.screensaver_settings.rate)
                         .build(k)
                         .key("screensaver-rate"),

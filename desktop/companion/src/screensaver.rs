@@ -200,103 +200,7 @@ fn selection(dir: Option<&File>, fallback: &Path) -> io::Result<(File, Option<Pa
     }
 }
 
-// The existing snapshot is the single atomic selection slot. A NUL prefix
-// cannot be valid GLSL or a PT bundle. No second file can become stale.
-const PIPES_MAGIC: &[u8] = b"\0RPIPES1\n";
-pub fn save_pipes(dir: &Path, engine: &papertoy_profile_store::Engine) -> Result<String, String> {
-    save_pipes_with_sync(dir, engine, File::sync_all)
-}
-fn save_pipes_with_sync(
-    dir: &Path,
-    engine: &papertoy_profile_store::Engine,
-    sync_directory: impl FnOnce(&File) -> io::Result<()>,
-) -> Result<String, String> {
-    let dest = dir.join(SNAPSHOT);
-    let prepare_and_publish = || -> io::Result<File> {
-        crate::pipes::style(engine)?;
-        crate::controller::private_dir(dir)?;
-        let directory = File::open(dir)?;
-        if dest.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-            return Err(io::Error::other("Invalid screensaver destination"));
-        }
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(PIPES_MAGIC)?;
-        serde_json::to_writer(&mut tmp, engine)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&dest)?;
-        Ok(directory)
-    };
-    let directory = prepare_and_publish()
-        .map_err(|e| format!("Cannot save 3D Pipes screensaver: {e}. No replacement made."))?;
-    sync_directory(&directory).map_err(|e| format!("Screensaver replaced at {}, but syncing its directory failed: {e}. The save might not survive a restart.", dest.display()))?;
-    Ok("Saved 3D Pipes as screensaver.".into())
-}
-fn pipes_selection(file: &File) -> io::Result<Option<papertoy_profile_store::Engine>> {
-    let mut magic = [0; PIPES_MAGIC.len()];
-    if file.read_at(&mut magic, 0)? != magic.len() || magic != PIPES_MAGIC {
-        return Ok(None);
-    }
-    let mut data = Vec::new();
-    file.take(4097).read_to_end(&mut data)?;
-    if data.len() > 4096 {
-        return Err(io::Error::other("Oversized screensaver selection"));
-    }
-    let engine = serde_json::from_slice(
-        data.strip_prefix(PIPES_MAGIC)
-            .ok_or_else(|| io::Error::other("Screensaver selection changed"))?,
-    )?;
-    crate::pipes::style(&engine)?;
-    Ok(Some(engine))
-}
-struct NativeLaunch {
-    commands: Vec<Command>,
-    baseline: quiet::Snapshot,
-}
-// Each engine accepts one connector. Keep the pinned Quiet inode alive in
-// Prepared while supervising the whole group, including after an On/Off cycle.
-fn run_native(path: &Path, launch: NativeLaunch) -> io::Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static STOP: AtomicBool = AtomicBool::new(false);
-    extern "C" fn stop(_: i32) {
-        STOP.store(true, Ordering::Relaxed);
-    }
-    // This is the standalone launcher, before starting any threads.
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        if unsafe { libc::signal(sig, stop as *const () as libc::sighandler_t) } == libc::SIG_ERR {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let allowed = || -> io::Result<bool> {
-        Ok(!STOP.load(Ordering::Relaxed)
-            && quiet::snapshot(path)? == launch.baseline
-            && enabled(path)?)
-    };
-    let mut children = Vec::new();
-    for cmd in launch.commands {
-        if !allowed()? {
-            return Ok(());
-        }
-        children.push(crate::pipes::spawn(cmd)?);
-    }
-    while allowed()? {
-        for child in &mut children {
-            if let Some(status) = child.0.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!(
-                        "3D Pipes screensaver exited: {status}"
-                    )))
-                };
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    Ok(())
-}
-
 struct Options {
-    pipes: Option<PathBuf>,
     renderer: PathBuf,
     dir: PathBuf,
     fallback: PathBuf,
@@ -304,7 +208,6 @@ struct Options {
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
-    let mut pipes = None;
     let (mut renderer, mut dir, mut fallback, mut outputs) = (None, None, None, BTreeSet::new());
     while let Some(key) = args.next() {
         if key == "--help" || key == "-h" {
@@ -336,14 +239,13 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>
                     return Err(io::Error::other("duplicate screensaver output"));
                 }
             }
-            Some("--pipes-engine" | "--renderer" | "--profile-dir" | "--fallback") => {
+            Some("--renderer" | "--profile-dir" | "--fallback") => {
                 let path = PathBuf::from(value);
                 if !path.is_absolute() {
                     return Err(io::Error::other("expected an absolute path"));
                 }
                 let slot = match key.to_str() {
                     Some("--renderer") => &mut renderer,
-                    Some("--pipes-engine") => &mut pipes,
                     Some("--profile-dir") => &mut dir,
                     _ => &mut fallback,
                 };
@@ -358,7 +260,6 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>
         return Err(io::Error::other("pass at least one --output NAME"));
     }
     Ok(Some(Options {
-        pipes,
         renderer: renderer.ok_or_else(|| io::Error::other("missing --renderer"))?,
         dir: dir.ok_or_else(|| io::Error::other("missing --profile-dir"))?,
         fallback: fallback.ok_or_else(|| io::Error::other("missing --fallback"))?,
@@ -388,7 +289,6 @@ fn renderer_args(
 }
 
 struct Prepared {
-    native: Option<NativeLaunch>,
     renderer: PathBuf,
     quiet_profile: PathBuf,
     file: File,
@@ -424,44 +324,12 @@ fn prepare(
             },
         )
     });
-    if let Some(engine) = pipes_selection(&file)? {
-        let bin = opts
-            .pipes
-            .ok_or_else(|| io::Error::other("Missing --pipes-engine"))?;
-        let mut commands = Vec::new();
-        for output in opts.outputs {
-            let profile = papertoy_profile_store::ConfirmedProfile {
-                engine: engine.clone(),
-                selected_output: papertoy_profile_store::DisplayTarget::Named(output),
-                render: RenderPreferences {
-                    fps_cap: render.fps_cap,
-                    ..Default::default()
-                },
-                overrides: Default::default(),
-            };
-            let mut cmd = Command::new(&bin);
-            cmd.arg("--screensaver").args(crate::pipes::args(&profile)?);
-            commands.push(cmd);
-        }
-        return Ok(Some(Prepared {
-            native: Some(NativeLaunch {
-                commands,
-                baseline: quiet_snapshot,
-            }),
-            renderer: bin,
-            quiet_profile: opts.dir,
-            file,
-            quiet_file,
-            args: Vec::new(),
-        }));
-    }
     let shader = format!("/proc/self/fd/{}", file.as_raw_fd());
     let mut args = renderer_args(opts.outputs, render, OsStr::new(&shader));
     if is_bundle(&file)? {
         args.insert(args.len() - 1, "--bundle".into());
     }
     Ok(Some(Prepared {
-        native: None,
         renderer: opts.renderer,
         quiet_profile: quiet::profile_path(&opts.dir),
         file,
@@ -473,7 +341,7 @@ fn prepare(
 pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let Some(opts) = parse(args)? else {
         println!(
-            "papertoy-screensaver [--pipes-engine PATH] --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
+            "papertoy-screensaver --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
              Starts a silent overlay only when RunePaper is open on this display, without starting the tray. Your idle manager controls when it runs."
         );
         return Ok(());
@@ -486,9 +354,6 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     else {
         return Ok(());
     };
-    if let Some(native) = prepared.native {
-        return run_native(&prepared.quiet_profile, native);
-    }
     let fd = prepared.file.as_raw_fd();
     let quiet_fd = prepared.quiet_file.as_ref().map(AsRawFd::as_raw_fd);
     let mut cmd = Command::new(prepared.renderer);
@@ -879,91 +744,4 @@ mod tests {
         drop(primary);
         assert!(attempt().unwrap().is_none());
     }
-}
-
-#[test]
-fn native_selection_respects_independent_switch_and_quiet() {
-    let root = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let dir = root.path().join("profile");
-    let display = OsStr::new("wayland-test");
-    let _primary = crate::session::claim(root.path(), display, true)
-        .unwrap()
-        .unwrap();
-    save_pipes(&dir, &crate::pipes::fixture().engine).unwrap();
-    let attempt = || {
-        prepare(
-            Options {
-                renderer: "/paper".into(),
-                pipes: Some("/pipes".into()),
-                dir: dir.clone(),
-                fallback: "/missing".into(),
-                outputs: BTreeSet::from(["DP-1".into(), "DP-2".into()]),
-            },
-            Some(root.path().into()),
-            Some(display.into()),
-        )
-        .unwrap()
-    };
-    let native = attempt().unwrap().native.unwrap();
-    assert_eq!(native.commands.len(), 2);
-    for (command, target) in native.commands.iter().zip(["DP-1", "DP-2"]) {
-        assert_eq!(command.get_program(), "/pipes");
-        let args = command
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            &args[..9],
-            [
-                "--screensaver",
-                "--theme",
-                "jade",
-                "--joints",
-                "mixed",
-                "--seed",
-                "18446744073709551615",
-                "--output",
-                target
-            ]
-        );
-        assert!(!args.iter().any(|a| a.contains("audio")));
-    }
-    set_enabled(&dir, false).unwrap();
-    assert!(attempt().is_none());
-    set_enabled(&dir, true).unwrap();
-    quiet::set_enabled(&dir, true).unwrap();
-    assert!(attempt().is_none());
-    quiet::set_enabled(&dir, false).unwrap();
-    assert!(attempt().is_some());
-}
-
-#[test]
-fn pipes_directory_sync_failure_reports_published_selection() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("profile");
-    crate::controller::private_dir(&dir).unwrap();
-    let path = dir.join(SNAPSHOT);
-    std::fs::write(&path, "old shader").unwrap();
-    let engine = crate::pipes::fixture().engine;
-    let error = save_pipes_with_sync(&dir, &engine, |directory| {
-        assert!(directory.metadata()?.is_dir());
-        assert_eq!(
-            pipes_selection(&File::open(&path)?)?.as_ref(),
-            Some(&engine)
-        );
-        Err(io::Error::other("injected directory sync failure"))
-    })
-    .unwrap_err();
-    assert!(
-        error.contains("Screensaver replaced")
-            && error.contains("might not survive a restart")
-            && error.contains("injected directory sync failure"),
-        "{error}"
-    );
-    assert_eq!(
-        pipes_selection(&File::open(path).unwrap()).unwrap(),
-        Some(engine)
-    );
 }

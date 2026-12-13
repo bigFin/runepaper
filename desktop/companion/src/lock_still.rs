@@ -161,26 +161,6 @@ fn export_until(
         }
     })?;
     let pixels = verify_frame(&reply, &header, frame_bytes)?;
-    publish(pixels, size, destination, cancelled, deadline)
-}
-pub fn export_pipes(
-    bin: &Path,
-    engine: &papertoy_profile_store::Engine,
-    size: Size,
-    destination: &Path,
-    cancelled: &AtomicBool,
-) -> io::Result<()> {
-    let deadline = Instant::now() + EXPORT_TIMEOUT;
-    let pixels = crate::validator::pipes_frame(bin, engine, size, deadline, cancelled)?;
-    publish(&pixels, size, destination, cancelled, deadline)
-}
-fn publish(
-    pixels: &[u8],
-    size: Size,
-    destination: &Path,
-    cancelled: &AtomicBool,
-    deadline: Instant,
-) -> io::Result<()> {
     check_job(cancelled, deadline)?;
     let parent = destination
         .parent()

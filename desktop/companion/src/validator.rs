@@ -333,26 +333,14 @@ pub(crate) fn run_job(
     check_cancellation(cancelled)?;
     // The packaged helper supplies a private namespace and pinned Mesa. These
     // environment settings alone are NOT a sandbox for an unpackaged renderer.
-    let mut command = Command::new(helper);
-    command
+    let mut child = Command::new(helper)
         .args(args)
         .args(crate::bundle::is_bundle(source).then_some("--bundle"))
         .env_clear()
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
         .env("MESA_SHADER_CACHE_DISABLE", "true")
-        .env("LP_NUM_THREADS", "1");
-    bounded(command, source, deadline, output_limit, cancelled)
-}
-fn bounded(
-    mut command: Command,
-    source: &[u8],
-    deadline: Instant,
-    output_limit: usize,
-    cancelled: Option<&AtomicBool>,
-) -> io::Result<Reply> {
-    check_cancellation(cancelled)?;
-    let mut child = command
+        .env("LP_NUM_THREADS", "1")
         .stdin(Stdio::piped())
         .stdout(if output_limit != 0 {
             Stdio::piped()
@@ -437,48 +425,6 @@ fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {
     Err("Preview unavailable: the renderer did not return a complete frame.".into())
 }
 
-pub fn pipes_frame(
-    bin: &Path,
-    engine: &papertoy_profile_store::Engine,
-    size: crate::lock_still::Size,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> io::Result<Vec<u8>> {
-    size.validate()?;
-    let mut command = Command::new(bin);
-    command.args(crate::pipes::style(engine)?).args([
-        "--freeze-at",
-        "450",
-        "--export-still-png",
-        &size.width.to_string(),
-        &size.height.to_string(),
-    ]);
-    let expected = (size.width * size.height) as usize * 4;
-    let result = bounded(
-        command,
-        &[],
-        deadline,
-        expected * 2 + 65536,
-        Some(cancelled),
-    )?;
-    if !result.status.success() {
-        return Err(io::Error::other(format!(
-            "3D Pipes export failed: {}",
-            String::from_utf8_lossy(&result.diagnostics)
-        )));
-    }
-    let mut reader = png::Decoder::new(io::Cursor::new(result.stdout))
-        .read_info()
-        .map_err(io::Error::other)?;
-    if reader.info().size() != (size.width, size.height)
-        || reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
-    {
-        return Err(io::Error::other("Unexpected 3D Pipes PNG format"));
-    }
-    let mut pixels = vec![0; expected];
-    reader.next_frame(&mut pixels).map_err(io::Error::other)?;
-    Ok(pixels)
-}
 pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String> {
     let cancelled = Some(&request.cancelled);
     while let Some(delay) = request.ready_at.checked_duration_since(Instant::now()) {
@@ -486,19 +432,6 @@ pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String>
         thread::sleep(delay.min(Duration::from_millis(20)));
     }
     check_cancellation(cancelled).map_err(|e| e.to_string())?;
-    if let crate::live_preview::Document::Pipes(bin, engine) = &request.document {
-        return pipes_frame(
-            bin,
-            engine,
-            crate::lock_still::Size {
-                width: PREVIEW_WIDTH,
-                height: PREVIEW_HEIGHT,
-            },
-            Instant::now() + PREVIEW_TIMEOUT,
-            &request.cancelled,
-        )
-        .map_err(|e| e.to_string());
-    }
     let disk_source;
     let source = if let Some(source) = request.source.as_deref() {
         source

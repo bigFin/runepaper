@@ -79,14 +79,6 @@ impl From<RenderPreferences> for Draft {
     }
 }
 impl Draft {
-    pub fn rate_only(&self) -> Result<RenderPreferences, &'static str> {
-        crate::render_preferences::parse(None, self.capped.then_some(self.rate.text.as_str()))
-    }
-    pub fn load_rate(&mut self, p: RenderPreferences) {
-        let draft = Self::from(p);
-        self.capped = draft.capped;
-        self.rate = draft.rate;
-    }
     pub fn preferences(&self) -> Result<RenderPreferences, &'static str> {
         self.quality
             .resolve(&self.size.text, self.capped.then_some(&self.rate.text))
@@ -217,14 +209,6 @@ fn set_capped(s: &mut Settings, value: bool) {
     }
 }
 
-pub(super) fn default_rate_label(s: &Settings) -> &'static str {
-    if s.pipes_selected {
-        "Engine default (30 FPS)"
-    } else {
-        "Display rate"
-    }
-}
-
 pub fn view(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
     let editing = s.editing_name.as_ref();
@@ -282,7 +266,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             if editing.is_some() {
                 "Inherit rate"
             } else {
-                default_rate_label(s)
+                "Display rate"
             },
             !d.capped,
             |s| set_capped(s, false),
@@ -343,7 +327,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .key("display-policy:all"),
             )
             .child(targets);
-        if !s.pipes_selected && s.output == Some(DisplayTarget::All) {
+        if s.output == Some(DisplayTarget::All) {
             selector = selector.child(
                 choice_with_tx(k, "Overrides", false, |s, tx| {
                     s.editing_overrides = true;
@@ -352,14 +336,6 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .key("display-overrides"),
             );
         }
-    }
-    if s.pipes_selected {
-        return col()
-            .gap(space::S1)
-            .child(caption("Apply to"))
-            .child(selector)
-            .child(caption("Frame rate"))
-            .child(rates);
     }
     col()
         .w_full()

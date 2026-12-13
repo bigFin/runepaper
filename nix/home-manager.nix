@@ -42,6 +42,19 @@ in {
     (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       home.packages = [cfg.package];
 
+      xdg.desktopEntries."io.github.bigFin.PapertoyDesktop" = {
+        name = "RunePaper";
+        comment = "Choose a Wayland shader wallpaper and manage playback settings";
+        exec = "${cfg.package}/bin/papertoy-desktop";
+        icon = "io.github.bigFin.PapertoyDesktop";
+        categories = ["Settings" "DesktopSettings"];
+        terminal = false;
+        settings = {
+          Keywords = "RunePaper;PaperToy;wallpaper;shader;screensaver;";
+          StartupNotify = "true";
+        };
+      };
+
       systemd.user.services.papertoy-tray = lib.mkIf cfg.startInTray {
         Unit = {
           Description = "Papertoy desktop tray";

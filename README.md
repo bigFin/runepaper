@@ -1,11 +1,11 @@
 # RunePaper
 
-RunePaper manages animated wallpapers, screensavers, and lock-screen stills
+RunePaper manages animated GLSL wallpapers, screensavers, and lock-screen stills
 on Linux Wayland. It pairs a [Rune](https://github.com/anomalyco/rune) desktop
 interface with [PaperToy](https://github.com/bigFin/papertoy) for layer-shell
-shader rendering and a [native 3D Pipes engine](engines/pipes/README.md).
+shader rendering.
 
-![RunePaper Library in Osaka Jade Transparent, with JadeRibbons running live as wallpaper and RuneDodeca in the silent live preview pane](docs/images/runepaper-library.png)
+![RunePaper running on Wayland with Sitka shell, Gemmarium Turbulent live as wallpaper, and Fractal Pyramid open in the silent preview and inline GLSL editor](docs/images/runepaper-desktop.jpg)
 
 ## Quick start (Nix)
 
@@ -32,22 +32,18 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
 
 ## What it does
 
-- **Unified Library with bundled shaders:** Ships seven ready-to-run GPL-3.0-only
-  shaders (`RuneDodeca`, `JadeRibbons`, `DriftField`, `SolarisRings`,
-  `TideCaustics`, `Pipes`, and `Tidelines`) alongside your own shader folders.
-  Browsing and silent live/still previews run in a Bubblewrap sandbox and never
-  interrupt your active wallpaper until you click **Apply wallpaper**.
-- **3D Pipes (Native Engine):** Choose this Local Library item for silent
-  OpenGL 3.3 rendering, distinct from the bundled `Pipes.glsl` shader. Pick a
-  theme and joint style. Leave Seed blank for a new route at each start or
-  enter a decimal integer from `0` to `18446744073709551615` to repeat one.
-  Settings offers display selection and an FPS cap (the engine defaults to
-  30 FPS). Preview and lock-screen export show the scene at 450 segments.
-  **Use as screensaver** saves the style independently of wallpaper Apply.
-  Pause stops the engine; Resume starts a new scene from the saved settings.
-- **PaperToy render-quality presets & per-display overrides:** Choose **Native**,
+- **Local library, inline editor, and opt-in Shadertoy browser:** Manage your own
+  GLSL shaders and multi-pass `.ptbundle` packages alongside the bundled
+  `Tidelines` example, edit and validate GLSL inline, or switch to the
+  **Shadertoy** tab to search and import compatible single-pass and multi-pass
+  shaders. Browsing and silent live/still previews run in a Bubblewrap sandbox
+  and never interrupt your active wallpaper until you click **Apply wallpaper**.
+- **Spatial render-quality presets & per-display overrides:** Choose **Native**,
   **Balanced (75%)**, **Economy (50%)**, or **Custom** render sizes independently
   of frame rate, globally or per monitor, without changing display modes.
+- **Audio-reactive playback:** Choose **Off**, **System playback**,
+  **Microphone**, or **System + Microphone** with ephemeral microphone
+  authorization, global defaults, strength controls, and per-item overrides.
 - **Independent Wallpaper, Screensaver, and Lock Screen still:** Set a separate
   shader and render budget for idle screensavers, toggle screensaver admission
   on or off from Settings or the tray without touching wallpaper playback, and
@@ -58,31 +54,19 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   **Quiet mode** to halt all managed playback and audio capture, and full
   reduced-motion respect.
 
-![RunePaper Settings showing spatial render-quality presets, per-display targets, screensaver toggle, and audio controls over JadeRibbons](docs/images/runepaper-settings.png)
-
 ## Home Manager
 
 Add RunePaper as a flake input, import `runepaper.homeManagerModules.default`,
-and enable the tray service:
+and enable the module:
 
 ```nix
 programs.papertoy.enable = true;
 ```
 
 By default, the module installs `papertoy-desktop`, `papertoy-screensaver`, and
-`papertoy-recover-wallpaper` and starts the controller in `--tray-only` mode at
-graphical sign-in.
-
-## Native engine packaging
-
-Build the standalone engine from the repository root with `nix build .#pipes`.
-The desktop package includes it automatically. The desktop wrapper supplies
-`RUNEPAPER_PIPES_ENGINE` so the existing launcher arguments stay compatible;
-`--pipes-engine PATH` overrides this default. The screensaver wrapper supplies
-`--pipes-engine PATH` directly. The idle manager still passes the profile,
-fallback shader, and one or more `--output NAME` options. Native selections
-use the same atomic `screensaver.glsl` snapshot slot as GLSL and bundles, with
-a distinct binary header. Choosing another item replaces the selection.
+`papertoy-recover-wallpaper`, registers the `RunePaper` desktop entry
+(`io.github.bigFin.PapertoyDesktop.desktop`), and starts the controller in
+`--tray-only` mode at graphical sign-in.
 
 ## Documentation
 
@@ -90,4 +74,3 @@ a distinct binary header. Choosing another item replaces the selection.
 - [Engine interface draft](docs/engine-interface.md)
 - [Apply and recovery lifecycle](docs/engine-lifecycle.md)
 - [Nix binary cache](docs/nix-cache.md)
-- [Project hub](PROJECT.md)
