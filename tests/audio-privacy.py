@@ -34,7 +34,7 @@ def require(condition, message):
 
 
 def device(d, name, cls, priority=100):
-    factory = 'support.null-audio-sink' if cls == 'Sink' else 'audiotestsrc'
+    factory = 'audiotestsrc' if cls == 'Source' else 'support.null-audio-sink'
     d.run('pw-cli', 'create-node', 'adapter', f'{{ factory.name = {factory} node.name = {name} '
           f'media.class = Audio/{cls} priority.session = {priority} audio.position = [ FL FR ] object.linger = true }}')
 
@@ -49,18 +49,19 @@ def default_is(d, cls, name):
     return f'node.name = "{name}"'.encode() in d.run('wpctl', 'inspect', f'@DEFAULT_AUDIO_{cls.upper()}@', check=False)
 
 
-def private_audio(d, stack, suffix=''):
+def private_audio(d, stack, suffix='', *, virtual_sources=False):
     stack.enter_context(d.process('pipewire' + suffix, 'pipewire'))
     until('private PipeWire socket', lambda: (d.runtime / 'pipewire-0').is_socket())
     stack.enter_context(d.process('wireplumber' + suffix, 'wireplumber', '-p', 'policy'))
     device(d, A, 'Sink', 900)
     device(d, B, 'Sink', 100)
-    device(d, MIC, 'Source', 900)
-    device(d, SPARE, 'Source', 100)
+    source_class = 'Source/Virtual' if virtual_sources else 'Source'
+    device(d, MIC, source_class, 900)
+    device(d, SPARE, source_class, 100)
     until('private default endpoints', lambda: default_is(d, 'Sink', A) and default_is(d, 'Source', MIC))
     actual = devices(d)
-    require({k: v[2] for k, v in actual.items()} == {A: 'Audio/Sink', B: 'Audio/Sink', MIC: 'Audio/Source',
-                                                      SPARE: 'Audio/Source'}, f'unexpected audio devices: {actual}')
+    require({k: v[2] for k, v in actual.items()} == {A: 'Audio/Sink', B: 'Audio/Sink',
+            MIC: 'Audio/' + source_class, SPARE: 'Audio/' + source_class}, f'unexpected audio devices: {actual}')
     return actual
 
 

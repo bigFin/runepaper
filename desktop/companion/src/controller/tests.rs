@@ -543,6 +543,150 @@ fn microphone_prompt_preserves_running_child_and_cannot_be_reused_for_another_in
 }
 
 #[test]
+fn apply_from_pause_keeps_pause_on_failure_or_cancel_and_runs_new_wallpaper_on_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    let playback = |c: &mut Controller| c.report(0, String::new(), false).playback;
+    let mic = AudioMode::Microphone;
+    c.work(Job(1, audio_apply(root, mic, 100), 0)).unwrap_err();
+    c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+    c.work(Job(3, Action::Pause, 0)).unwrap();
+    let mut invalid = audio_apply(root, AudioMode::Off, 100);
+    let Action::Apply(ref mut source, ..) = invalid else {
+        unreachable!()
+    };
+    *source = ShaderSource::Library(root.join("missing.glsl"));
+    assert!(
+        c.work(Job(4, invalid, 0))
+            .unwrap_err()
+            .contains("Cannot read")
+    );
+    assert_eq!(playback(&mut c), Playback::Paused);
+    // A valid file whose renderer exits instead of reporting READY also must
+    // not end the pause or rewrite the saved microphone wallpaper.
+    fs::write(
+        &c.bin,
+        include_str!("mock_renderer.py").replace("previous = root", "sys.exit(1)\nprevious = root"),
+    )
+    .unwrap();
+    assert!(
+        c.work(Job(5, audio_apply(root, AudioMode::Off, 100), 0))
+            .is_err()
+    );
+    assert_eq!(playback(&mut c), Playback::Paused);
+    assert_eq!(c.saved.as_ref().unwrap().revision, 1);
+    fs::write(&c.bin, include_str!("mock_renderer.py")).unwrap();
+    c.work(Job(6, audio_apply(root, mic, 100), 0)).unwrap_err();
+    assert_eq!(playback(&mut c), Playback::Paused);
+    c.work(Job(7, Action::CancelMicrophone, 0)).unwrap();
+    assert_eq!(playback(&mut c), Playback::Paused);
+    c.work(Job(8, Action::ConfirmMicrophone(6), 0)).unwrap_err();
+    c.work(Job(9, audio_apply(root, AudioMode::SystemPlayback, 100), 0))
+        .unwrap();
+    assert_eq!(playback(&mut c), Playback::Running);
+    assert_eq!(
+        c.renderer.as_ref().unwrap().audio,
+        AudioMode::SystemPlayback
+    );
+    c.work(Job(10, Action::Pause, 0)).unwrap();
+    c.work(Job(11, audio_apply(root, mic, 100), 0)).unwrap_err();
+    assert_eq!(playback(&mut c), Playback::Paused);
+    c.work(Job(12, Action::ConfirmMicrophone(11), 0)).unwrap();
+    assert!(!c.paused);
+    assert_eq!(playback(&mut c), Playback::Running);
+    assert_eq!(c.renderer.as_ref().unwrap().audio, mic);
+}
+
+#[test]
+fn live_audio_shader_swap_reuses_the_child_but_microphone_restarts_require_consent() {
+    for mode in [
+        AudioMode::SystemPlayback,
+        AudioMode::Microphone,
+        AudioMode::SystemAndMicrophone,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("mock-recorder"), "").unwrap();
+        let mut c = quiet_fixture(root);
+        let start = c.work(Job(1, audio_apply(root, mode, 100), 0));
+        if mode.uses_microphone() {
+            assert!(start.unwrap_err().contains("confirm microphone"));
+            c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        } else {
+            start.unwrap();
+        }
+        let pid = || fs::read_to_string(root.join("pid")).unwrap();
+        let recorder = || fs::read_to_string(root.join("recorder-pid")).ok();
+        let first = pid();
+        let capture = recorder();
+        assert_eq!(capture.is_some(), mode.uses_microphone());
+        let other = root.join("other.glsl");
+        fs::write(&other, "other shader").unwrap();
+        let mut apply = audio_apply(root, mode, 100);
+        let Action::Apply(ref mut source, ..) = apply else {
+            unreachable!()
+        };
+        *source = ShaderSource::Library(other.clone());
+        c.work(Job(3, apply, 0)).unwrap();
+        assert!(c.microphone_prompt.is_none());
+        assert_eq!(pid(), first);
+        assert_eq!(recorder(), capture);
+        assert!(capture.is_none_or(|pid| Path::new("/proc").join(pid).exists()));
+        assert_eq!(
+            fs::read(root.join("apply-source")).unwrap(),
+            b"other shader"
+        );
+        assert!(root.join("finalized").exists());
+        assert_eq!(
+            c.saved
+                .as_ref()
+                .unwrap()
+                .profile
+                .glsl()
+                .unwrap()
+                .shader_path,
+            other.to_str().unwrap()
+        );
+        let other_mic = if mode == AudioMode::Microphone {
+            AudioMode::SystemAndMicrophone
+        } else {
+            AudioMode::Microphone
+        };
+        if mode.uses_microphone() {
+            // Even a restore of the exact currently running profile is not an explicit swap.
+            assert!(
+                c.work(Job(4, Action::Restore, 0))
+                    .unwrap_err()
+                    .contains("confirm microphone")
+            );
+            assert_eq!(pid(), first);
+            c.work(Job(5, Action::CancelMicrophone, 0)).unwrap();
+        }
+        for (id, action, audio, version) in [
+            (6, audio_apply(root, other_mic, 100), other_mic, 1),
+            (8, audio_apply(root, other_mic, 50), other_mic, 1),
+            (10, bundle_apply(root, other_mic), other_mic, 2),
+            (12, audio_apply(root, other_mic, 100), other_mic, 1),
+        ] {
+            let previous = pid();
+            assert!(
+                c.work(Job(id, action, 0))
+                    .unwrap_err()
+                    .contains("confirm microphone")
+            );
+            assert_eq!(pid(), previous, "no restart before confirmation");
+            assert_eq!(c.microphone_prompt.as_ref().unwrap().0, id);
+            c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
+                .unwrap();
+            assert_ne!(pid(), previous);
+            assert_eq!(c.renderer.as_ref().unwrap().audio, audio);
+            assert_eq!(c.renderer.as_ref().unwrap().version, version);
+        }
+    }
+}
+
+#[test]
 fn parked_microphone_and_failed_gain_fallback_each_require_a_new_confirmation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

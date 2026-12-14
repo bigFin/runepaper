@@ -58,7 +58,7 @@ pub enum Action {
     Retry,
 }
 pub struct Job(pub u64, pub Action, pub u64);
-#[derive(Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Playback {
     #[default]
     Idle,
@@ -233,6 +233,7 @@ struct Candidate {
 // Neither a parked candidate nor a profile can carry authorization.
 enum Submission {
     Request(Candidate),
+    Retry(Candidate),
     Confirmed(Candidate),
 }
 type SaveResult = Result<i64, StoreError>;
@@ -687,11 +688,6 @@ impl Controller {
                 self.load_draft()
             }
             Action::CancelMicrophone => {
-                // Let a paused user apply a silent draft instead of forcing
-                // them to resume the saved microphone wallpaper first.
-                if prompt.is_some() && self.renderer.is_none() {
-                    self.paused = false;
-                }
                 Ok("Microphone request cancelled. Playback unchanged.".into())
             }
             Action::ConfirmMicrophone(request) => {
@@ -743,7 +739,7 @@ impl Controller {
                     };
                     match actual {
                         Ok(actual) if actual == c.expected => {
-                            self.submit(&gate, id, Submission::Request(c), emit)
+                            self.submit(&gate, id, Submission::Retry(c), emit)
                         }
                         Ok(_) if witness.is_some() => Err(self.needs_inspection(
                             "The saved wallpaper changed. Pending wallpaper was discarded",
@@ -944,7 +940,7 @@ impl Controller {
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
         let c = match &submission {
-            Submission::Request(c) | Submission::Confirmed(c) => c,
+            Submission::Request(c) | Submission::Retry(c) | Submission::Confirmed(c) => c,
         };
         // A gain change used to be shader-only: even an invalid shader left the
         // confirmed wallpaper running. Keep that guarantee across replacement
@@ -1147,48 +1143,8 @@ impl Controller {
             .map_or_else(String::new, |why| format!(" {why}"));
         format!("{status}{reason} {detail}")
     }
-    fn submit_once(
-        &mut self,
-        gate: &Arc<PlaybackGate>,
-        id: u64,
-        submission: Submission,
-        emit: &mut dyn FnMut(Report),
-        may_restore: &mut bool,
-    ) -> Result<String, String> {
-        self.check_quiet_transaction()?;
-        // Gate every renderer start, including automatic gain recovery, before
-        // replacing a running child. Only the bare candidate can be parked.
-        let c = match submission {
-            Submission::Request(c) if wire::shader(&c.profile)?.audio.uses_microphone() => {
-                self.microphone_prompt = Some((id, c));
-                return Err(
-                    "Open Settings to confirm microphone capture for this wallpaper.".into(),
-                );
-            }
-            Submission::Request(c) | Submission::Confirmed(c) => c,
-        };
-        // Draft-only inspection does not hold this gate. Always inspect the
-        // current witness under it again before giving a renderer any input.
-        let previous_intent = self.read_witness(gate.directory())?;
-        if previous_intent.is_some() && self.read_checked_profile(previous_intent)? != c.expected {
-            return Err(
-                self.needs_inspection("The saved wallpaper changed before starting playback")
-            );
-        }
-        self.paused = false;
-        let intent = if c.restore {
-            None
-        } else {
-            Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
-        };
-        let shader = wire::shader(&c.profile)?;
-        let title = name(Path::new(shader.shader_path));
-        let bytes = shader
-            .payload(&self.dir)
-            .inspect_err(|_| self.retry = true)?;
-        // Display and audio preferences are startup-only. Stop and reap our
-        // previous child before launching its replacement, not two surfaces.
-        let restart = c.restore
+    fn needs_restart(&self, c: &Candidate, shader: &wire::Shader<'_>) -> bool {
+        c.restore
             || self.renderer.as_ref().is_some_and(|r| {
                 r.version != shader.version()
                     || r.output != c.profile.selected_output
@@ -1199,8 +1155,60 @@ impl Controller {
                     || r.audio != shader.audio
                     || r.recipe != shader.recipe
                     || r.audio_controls != shader.audio_controls
-            });
-        if restart {
+            })
+    }
+    fn can_reuse_live_microphone(&self, c: &Candidate, shader: &wire::Shader<'_>) -> bool {
+        !c.restore
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.audio == shader.audio && r.audio.uses_microphone())
+            && !self.needs_restart(c, shader)
+    }
+    fn submit_once(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        submission: Submission,
+        emit: &mut dyn FnMut(Report),
+        may_restore: &mut bool,
+    ) -> Result<String, String> {
+        self.check_quiet_transaction()?;
+        let (c, confirmed, explicit_request) = match submission {
+            Submission::Request(c) => (c, false, true),
+            Submission::Retry(c) => (c, false, false),
+            Submission::Confirmed(c) => (c, true, false),
+        };
+        let shader = wire::shader(&c.profile)?;
+        // A shader-only swap keeps the existing, consented stream. Gate every
+        // microphone start before replacing the child, including recovery.
+        if shader.audio.uses_microphone()
+            && !confirmed
+            && !(explicit_request && self.can_reuse_live_microphone(&c, &shader))
+        {
+            self.microphone_prompt = Some((id, c));
+            return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
+        }
+        // Draft-only inspection does not hold this gate. Always inspect the
+        // current witness under it again before giving a renderer any input.
+        let previous_intent = self.read_witness(gate.directory())?;
+        if previous_intent.is_some() && self.read_checked_profile(previous_intent)? != c.expected {
+            return Err(
+                self.needs_inspection("The saved wallpaper changed before starting playback")
+            );
+        }
+        let intent = if c.restore {
+            None
+        } else {
+            Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
+        };
+        let title = name(Path::new(shader.shader_path));
+        let bytes = shader
+            .payload(&self.dir)
+            .inspect_err(|_| self.retry = true)?;
+        // Display and audio preferences are startup-only. Stop and reap our
+        // previous child before launching its replacement, not two surfaces.
+        if self.needs_restart(&c, &shader) {
             self.renderer.take();
         }
         let trial = self.renderer.is_some();
@@ -1247,6 +1255,8 @@ impl Controller {
             }
             self.renderer = Some(r);
         }
+        // A rejected or not-yet-ready replacement hasn't ended a pause.
+        self.paused = false;
         self.check_quiet_transaction()?;
         self.retry = false;
         let gain = if shader.brightness == store::FULL_BRIGHTNESS {

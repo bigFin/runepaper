@@ -193,7 +193,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let manual_screensaver = owned.manual_screensaver();
     let quiet = owned.quiet();
     let screensaver_enabled = owned.screensaver_enabled();
-    let (tx, rx) = sync_channel(1);
+    // Let an Apply follow microphone cancellation without a UI round trip.
+    let (tx, rx) = sync_channel(2);
     let app = App::new(AppSpec {
         min_size: Some((540., 350.)),
         fonts: rune_theme_opencode::FONTS,

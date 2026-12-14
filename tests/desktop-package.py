@@ -92,10 +92,10 @@ def test(d, stack, profile):
             package=str(a.package), renderer=str(a.renderer), entry=(profile / entry).read_text())
     d.env['XDG_DATA_DIRS'] = str(profile / 'share')
     F['start'](d, stack)
-    conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'
-    conf.parent.mkdir(parents=True)
-    conf.write_text('context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }')
-    receipt(d, 'private audio graph', devices=A['private_audio'](d, stack))
+    # Use a clocked virtual microphone. The synthetic tone source can run
+    # out of buffers during a long UI journey and make the renderer's audio
+    # supervisor reconnect even without a wallpaper request.
+    receipt(d, 'private audio graph', devices=A['private_audio'](d, stack, virtual_sources=True))
     bus = ['busctl', '--address='+d.env['DBUS_SESSION_BUS_ADDRESS'], '--json=short', '--auto-start=no']
     watcher = 'org.kde.StatusNotifierWatcher'
     def items():
@@ -136,9 +136,10 @@ PanelWindow {
     lib = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
     lib.mkdir(parents=True)
     cyan = (S['SPIKE'] / 'shaders/Cyan field.glsl').read_bytes()
+    magenta = (S['SPIKE'] / 'shaders/Magenta field.glsl').read_bytes()
     (lib / 'Cyan.glsl').write_bytes(cyan)
     shader = lib / 'Magenta.glsl'
-    shader.write_bytes((S['SPIKE'] / 'shaders/Magenta field.glsl').read_bytes())
+    shader.write_bytes(magenta)
     saved = d.config / 'papertoy/launcher.toml'
     require(not saved.exists(), 'fixture is not fresh')
     empty = d.root / 'empty-bin'
@@ -178,6 +179,9 @@ PanelWindow {
     exe = a.renderer.with_name('.papertoy-wrapped')
     def wallpaper_children(owner):
         return [p for p in direct(owner) if Path(f'/proc/{p}/exe').resolve() == exe]
+    def recording_streams():
+        return [n for n in json.loads(d.run('pw-dump'))
+                if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
     def renderer(owner, mode, output=F['PEER']):
         def sample():
             matches = wallpaper_children(owner)
@@ -207,10 +211,7 @@ PanelWindow {
         if child is not None:
             # Wait for PipeWire to clear any teardown-in-flight recorder stream from the
             # just-stopped renderer before the next silent session watch begins.
-            until('no lingering audio stream after quit', lambda: not any(
-                n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio'
-                for n in json.loads(d.run('pw-dump'))
-            ))
+            until('no lingering audio stream after quit', lambda: not recording_streams())
     def check_idle(owner, label):
         S['status'](d, label, 'Use Apply wallpaper to start the saved wallpaper')
         require(not wallpaper_children(owner), f'{label} unexpectedly started playback')
@@ -397,7 +398,9 @@ PanelWindow {
         login.parent.rmdir()
         marker.unlink()
         marker.parent.rmdir()
-    with A['watch'](d, 'display-only-apply', [monitor]):
+    mic = A['MIC'] + ':capture'
+    endpoints = [monitor] if a.legacy_auto_restore else [monitor, mic]
+    with A['watch'](d, 'display-only-apply-and-live-audio-swap', endpoints):
         # No Library choice during this launch: a display-only Apply must not
         # use Cyan (the first file) or re-read the now-edited Magenta on disk.
         shader.write_bytes(cyan)
@@ -416,6 +419,101 @@ PanelWindow {
         # The unified workspace can keep an independent preview helper alive.
         child = renderer(owner, '--audio-reactive', output=None)
         pids.append(child)
+        if not a.legacy_auto_restore:
+            shader.write_bytes(magenta)
+
+            def expect_color(label, color):
+                F['pixels'](d, label + '-frame', F['PEER'], F['COLORS'][color])
+                S['status'](d, label + '-saved', 'Confirmed ' + color)
+
+            def apply_color(label, color):
+                F['push'](d, label, 'Apply wallpaper')
+                expect_color(label, color)
+
+            def confirm_microphone():
+                # The highlighted button's middle word can be misread. Use
+                # both ends of its label on the same row as Cancel, and
+                # click the middle of that button, not the Cancel button.
+                label = 'confirm-mic-while-paused'
+
+                def locate():
+                    for line in F['read_ui'](d, label, enlarge=True):
+                        words = [word['text'].strip().casefold() for word in line]
+                        if words[:2] != ['cancel', 'confirm'] or words[-1:] != ['apply']:
+                            continue
+                        cancel, first, last = line[0], line[1], line[-1]
+                        return ((int(first['left']) + int(last['left']) + int(last['width'])) // 2,
+                                int(cancel['top']) + int(cancel['height']) // 2)
+
+                click = until('rendered microphone confirmation button', locate)
+                F['click'](d, *click)
+                receipt(d, label, control='Confirm microphone & Apply', click=click)
+                expect_color(label, 'Magenta')
+
+            def streams():
+                return [n['info']['props']['object.serial'] for n in recording_streams()]
+
+            def choose(label, color):
+                F['push'](d, label, color)
+                rect = F['window'](d)['rect']
+                # Sample inside the Settings preview, not the wallpaper on
+                # this output or the separate output checked by apply_color.
+                x0 = rect['x'] + int(rect['width'] * .37)
+                x1 = rect['x'] + int(rect['width'] * .92)
+                y0, y1 = rect['y'] + 125, rect['y'] + 285
+                expected = F['COLORS'][color]
+
+                def preview():
+                    width, _, pixels, ppm = F['frame'](d, F['TARGET'])
+                    count = 0
+                    for y in range(y0, y1):
+                        row = pixels[3 * (y * width + x0):3 * (y * width + x1)]
+                        count += sum(pixel == expected for pixel in zip(row[::3], row[1::3], row[2::3]))
+                    if count >= 5000:
+                        (d.logs / (label + '-preview.ppm')).write_bytes(ppm)
+                        return count
+
+                receipt(d, label + ': visible preview', color=color,
+                        matching_pixels=until(color + ' in the Settings preview', preview))
+
+            playback_streams = streams()
+            require(len(playback_streams) == 1, 'expected one system playback stream')
+            choose('select-system-swap', 'Cyan')
+            apply_color('swap-system-playback', 'Cyan')
+            require(wallpaper_children(owner) == [child] and streams() == playback_streams,
+                    'system playback swap replaced its renderer or capture stream')
+            receipt(d, 'system playback shader swapped in place', pid=child, streams=playback_streams)
+
+            F['push'](d, 'pause-before-mic', 'Pause wallpaper')
+            until('paused with no renderer or audio', lambda: not live(child) and not streams())
+            choose('select-after-system-pause', 'Magenta')
+            F['push'](d, 'select-synthetic-mic', 'Microphone')
+            F['push'](d, 'request-mic-while-paused', 'Apply wallpaper')
+            S['status'](d, 'paused-mic-prompt', 'Allow microphone capture')
+            require(not wallpaper_children(owner) and not streams(),
+                    'paused Apply opened a microphone before confirmation')
+            confirm_microphone()
+            A['linked'](d, mic)
+            mic_child, = wallpaper_children(owner)
+            pids.append(mic_child)
+            mic_streams = streams()
+            require(len(mic_streams) == 1, 'expected one synthetic microphone stream')
+            choose('select-mic-swap', 'Cyan')
+            apply_color('swap-live-mic', 'Cyan')
+            after_children, after_streams = wallpaper_children(owner), streams()
+            require(after_children == [mic_child] and after_streams == mic_streams,
+                    f'microphone swap changed renderer {[mic_child]} to {after_children} '
+                    f'or capture streams {mic_streams} to {after_streams}')
+            receipt(d, 'microphone shader swapped in place', pid=mic_child, streams=mic_streams)
+
+            F['push'](d, 'stop-synthetic-mic', 'Stop microphone & pause wallpaper')
+            until('microphone and renderer stopped', lambda: not live(mic_child) and not streams())
+            choose('select-after-mic-pause', 'Magenta')
+            F['push'](d, 'select-off-while-paused', 'Off')
+            apply_color('apply-off-from-mic-pause', 'Magenta')
+            child = renderer(owner, '--no-audio', output=None)
+            pids.append(child)
+            raw = saved.read_bytes()
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])

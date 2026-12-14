@@ -3,9 +3,7 @@ mod client;
 mod compat;
 mod key_store;
 
-use crate::{
-    Settings, catalog::Command, controller::Playback, live_preview::Document, validator::Request,
-};
+use crate::{Settings, catalog::Command, live_preview::Document, validator::Request};
 use rune::{AppHandle, El, LiveRegion, ScrollSpec, TextEdit, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextInput};
 use std::sync::{
@@ -266,11 +264,9 @@ fn blocked(s: &Settings) -> Option<&'static str> {
         Some("Save or discard your Local edits before applying.")
     } else if s.quiet.blocks_playback() || s.quiet_starting {
         Some("Turn Quiet mode off to apply.")
-    } else if s.playback == Playback::Paused {
-        Some("Resume playback before applying.")
     } else if s.microphone_prompt.is_some() {
         Some("Confirm or cancel the microphone request first.")
-    } else if s.playback_switch_disabled() {
+    } else if s.apply_pending() {
         Some("Wait for the current wallpaper operation.")
     } else if s.output.is_none() {
         Some("Choose a display under Hardware & Displays in Local first.")
@@ -502,7 +498,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller::{Action, Job, Quiet, ShaderSource};
+    use crate::controller::{Action, Job, Playback, Quiet, ShaderSource};
     use serde_json::json;
     use std::{fs, sync::mpsc::sync_channel};
 
@@ -789,16 +785,11 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&same, s.live_generation.as_ref().unwrap()));
         assert!(jobs.try_recv().is_err() && s.playback == Playback::Running && !s.library.exists());
-        for (quiet, playback) in [
-            (Quiet::On, Playback::Running),
-            (Quiet::Off, Playback::Paused),
-        ] {
-            s.quiet = quiet;
-            s.playback = playback;
-            save(&mut s, true);
-            assert!(!s.library.exists());
-        }
-        s.playback = Playback::Running;
+        s.quiet = Quiet::On;
+        s.playback = Playback::Paused;
+        save(&mut s, true);
+        assert!(!s.library.exists() && jobs.try_recv().is_err());
+        s.quiet = Quiet::Off;
         save(&mut s, false);
         assert!(jobs.try_recv().is_err() && s.draft.is_none());
         assert_eq!(

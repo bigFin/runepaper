@@ -21,12 +21,16 @@ pub(super) enum StatusKind {
     #[default]
     Notice,
     Pending,
+    CancelMicrophonePending,
     PlaybackPending,
     PlaybackResult,
 }
 impl StatusKind {
     fn pending(self) -> bool {
-        matches!(self, Self::Pending | Self::PlaybackPending)
+        matches!(
+            self,
+            Self::Pending | Self::PlaybackPending | Self::CancelMicrophonePending
+        )
     }
     fn describes_playback(self) -> bool {
         matches!(self, Self::PlaybackPending | Self::PlaybackResult)
@@ -173,7 +177,7 @@ pub struct Settings {
 }
 impl Settings {
     pub(super) fn invalidate_microphone_prompt(&mut self) {
-        if self.status_kind.pending() {
+        if self.status_kind.pending() && self.status_kind != StatusKind::CancelMicrophonePending {
             self.invalidated_prompt = Some(self.generation);
         }
         if self.microphone_prompt.take().is_some() {
@@ -601,6 +605,12 @@ impl Settings {
     fn pending(&self) -> bool {
         self.status_kind.pending() || self.screensaver_pending
     }
+    pub(super) fn apply_pending(&self) -> bool {
+        self.generation == 0
+            || self.screensaver_pending
+            || (self.status_kind.pending()
+                && self.status_kind != StatusKind::CancelMicrophonePending)
+    }
     pub(super) fn playback_switch_disabled(&self) -> bool {
         // A tray event can arrive before the initial draft request.
         // Don't let it displace the transaction that loads the saved revision.
@@ -671,7 +681,8 @@ impl Settings {
             // The writer already settled. Queue the click behind its reply.
             late_stop = true;
         }
-        if (self.pending() && !late_stop)
+        let is_apply = matches!(action, Action::Apply(..));
+        if (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
             || (self.quiet.blocks_playback()
                 && matches!(
                     action,
@@ -690,9 +701,9 @@ impl Settings {
         };
         let pending = match action {
             Action::Pause | Action::Resume => StatusKind::PlaybackPending,
+            Action::CancelMicrophone => StatusKind::CancelMicrophonePending,
             _ => StatusKind::Pending,
         };
-        let is_apply = matches!(action, Action::Apply(..));
         let screensaver_toggle = matches!(action, Action::SetScreensaverEnabled(_));
         let is_screensaver = screensaver_toggle || matches!(action, Action::UseAsScreensaver(_));
         let starting_quiet = matches!(action, Action::SetQuiet(true));
@@ -701,6 +712,7 @@ impl Settings {
             Action::SetQuiet(true) => "Turning on Quiet mode…",
             Action::SetQuiet(false) => "Turning off Quiet mode…",
             Action::Retry => "Retrying…",
+            Action::CancelMicrophone => "Cancelling microphone request…",
             Action::ConfirmMicrophone(_) => "Microphone capture requested. Waiting for renderer…",
             _ => "Waiting for renderer…",
         };
@@ -896,11 +908,7 @@ impl Settings {
     }
     pub(crate) fn apply_draft(&mut self, imported: Option<(PathBuf, blake3::Hash)>) {
         // Bootstrap must observe the saved revision before any draft is submitted.
-        if self.pending()
-            || self.generation == 0
-            || self.microphone_prompt.is_some()
-            || self.quiet.blocks_playback()
-            || self.playback == Playback::Paused
+        if self.apply_pending() || self.microphone_prompt.is_some() || self.quiet.blocks_playback()
         {
             return;
         }
@@ -1166,17 +1174,14 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     }
     // The online pane has its own Save & Apply. Never offer to apply a
     // different, hidden Local draft while the user is inspecting a result.
-    if s.playback != Playback::Paused
-        && s.microphone_prompt.is_none()
-        && !s.folders.open
-        && !s.shadertoy.active
-    {
+    if s.microphone_prompt.is_none() && !s.folders.open && !s.shadertoy.active {
         actions = actions.child(
             Button::new("Apply wallpaper")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Large)
                 .disabled(
-                    s.quiet.blocks_playback()
+                    s.apply_pending()
+                        || s.quiet.blocks_playback()
                         || (s.available().is_none() && s.confirmed_shader.is_none()),
                 )
                 .on_press_tx(Settings::apply)
@@ -3065,21 +3070,115 @@ mod tests {
     }
 
     #[test]
-    fn apply_does_not_start_a_wallpaper_while_paused() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let mut s = Settings {
-            worker: Some(tx),
-            generation: 1,
-            playback: Playback::Paused,
-            output: Some(DisplayTarget::All),
-            confirmed_shader: Some("/saved.glsl".into()),
-            ..Default::default()
-        };
-        s.apply(&mut Tx::default());
-        assert!(rx.try_recv().is_err());
-        s.playback = Playback::Running;
-        s.apply(&mut Tx::default());
-        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(..), 0))));
+    fn paused_toolbar_offers_resume_and_apply_of_a_new_draft_unless_quiet() {
+        for quiet in [Quiet::On, Quiet::Off] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let new_shader = PathBuf::from("/new.glsl");
+            let mut s = Settings {
+                worker: Some(tx),
+                generation: 1,
+                playback: Playback::Paused,
+                output: Some(DisplayTarget::All),
+                confirmed_shader: Some("/saved-microphone.glsl".into()),
+                supports_wallpaper_audio: true,
+                audio_preferences: crate::audio_preferences::Store::load(
+                    &tmp.path().join("profile"),
+                ),
+                audio: AudioMode::Microphone,
+                quiet,
+                listing: Arc::new(Listing {
+                    files: vec![new_shader.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s.choose_shader(new_shader.clone());
+            s.set_audio_mode(AudioMode::SystemPlayback);
+            let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.find("playback").is_some());
+            click(&mut rt, "Apply wallpaper");
+            if quiet == Quiet::On {
+                rt.state.apply_draft(None);
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(
+                    ShaderSource::Library(path), _, _, AudioMode::SystemPlayback, ..), 0
+                )) if path == new_shader));
+            }
+        }
+    }
+
+    #[test]
+    fn apply_queues_behind_cancellation_without_waiting_for_its_report() {
+        for change in ["cancel", "shader", "audio"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+            let old = PathBuf::from("/old.glsl");
+            let new = PathBuf::from("/new.glsl");
+            let mut s = Settings {
+                worker: Some(worker),
+                generation: 7,
+                playback: Playback::Paused,
+                output: Some(DisplayTarget::All),
+                supports_wallpaper_audio: true,
+                audio_preferences: crate::audio_preferences::Store::load(
+                    &tmp.path().join("profile"),
+                ),
+                audio: AudioMode::Microphone,
+                listing: Arc::new(Listing {
+                    files: vec![new.clone(), old.clone()],
+                    ..Default::default()
+                }),
+                draft: Some(old.clone()),
+                microphone_prompt: Some((7, AudioMode::Microphone, "old on All Displays".into())),
+                ..Default::default()
+            };
+            match change {
+                "shader" => s.choose_shader(new.clone()),
+                "audio" => s.set_audio_mode(AudioMode::Off),
+                _ => s.send(Action::CancelMicrophone),
+            }
+            let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            click(&mut rt, "Apply wallpaper");
+            assert!(matches!(
+                jobs.try_recv(),
+                Ok(Job(8, Action::CancelMicrophone, 0))
+            ));
+            let Job(9, Action::Apply(ShaderSource::Library(path), _, _, mode, ..), 0) =
+                jobs.try_recv().unwrap()
+            else {
+                panic!("expected immediate Apply after {change}");
+            };
+            assert_eq!(path, if change == "shader" { new } else { old });
+            assert_eq!(
+                mode,
+                if change == "audio" {
+                    AudioMode::Off
+                } else {
+                    AudioMode::Microphone
+                }
+            );
+            rt.state.report(Report {
+                id: 8,
+                playback: Playback::Paused,
+                ..Default::default()
+            });
+            assert_eq!(rt.state.generation, 9);
+            assert!(rt.state.pending());
+            rt.state.report(Report {
+                id: 9,
+                playback: Playback::Paused,
+                microphone_prompt: mode
+                    .uses_microphone()
+                    .then(|| (9, mode, "new request".into())),
+                ..Default::default()
+            });
+            assert!(!rt.state.pending());
+            assert_eq!(rt.state.microphone_prompt.is_some(), mode.uses_microphone());
+        }
     }
 
     #[test]
