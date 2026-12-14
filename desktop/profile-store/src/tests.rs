@@ -177,6 +177,26 @@ fn playback_roundtrips_but_is_never_inferred_from_an_old_profile() {
 }
 
 #[test]
+fn v1_rejects_v2_only_audio_settings_without_rewriting() {
+    let root = tempdir().unwrap();
+    let path = root.path().join(PROFILE_FILENAME);
+    let legacy = "version = 1\nrevision = 1\n[last_confirmed]\nshader_path = '/shader'\nshader_source = 'exact'\nselected_output = 'DP-1'\naudio = 'system-playback'\n";
+    for fields in [
+        "recipe = 'pulse-zoom'\n",
+        "[last_confirmed.audio_controls]\nvisual_reactive = true\nvisual_style = 'pulse'\n",
+        "[last_confirmed.audio_controls]\nbind_audio_channel0 = true\n",
+    ] {
+        let raw = format!("{legacy}{fields}");
+        fs::write(&path, &raw).unwrap();
+        assert!(matches!(
+            load(root.path()),
+            Err(StoreError::Corrupt(reason)) if reason == "unsupported v1 audio settings"
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+}
+
+#[test]
 fn playback_recipe_roundtrips_and_invalid_recipes_require_recovery() {
     let root = tempdir().unwrap();
     let path = root.path().join(PROFILE_FILENAME);
@@ -305,6 +325,65 @@ fn resolved_audio_round_trip_and_invalid_combinations() {
         .replace("time_reactive =", "unknown =");
     fs::write(path, text).unwrap();
     assert!(load(tmp.path()).is_err());
+}
+
+#[test]
+fn modern_audio_round_trips_without_downgrading_or_accepting_inactive_controls() {
+    let tmp = tempdir().unwrap();
+    let mut p = profile("audio");
+    let mut prior = None;
+    for (recipe, id) in [
+        (AudioRecipe::PulseZoom, "pulse-zoom"),
+        (AudioRecipe::HeatShift, "heat-shift"),
+        (AudioRecipe::ImpactFlash, "impact-flash"),
+        (AudioRecipe::ShockRing, "shock-ring"),
+        (AudioRecipe::SoftGlow, "soft-glow"),
+    ] {
+        for (style, style_id) in [
+            (AudioVisualStyle::Blend, None),
+            (AudioVisualStyle::Pulse, Some("pulse")),
+            (AudioVisualStyle::Drift, Some("drift")),
+            (AudioVisualStyle::Strobe, Some("strobe")),
+            (AudioVisualStyle::Heat, Some("heat")),
+        ] {
+            let audio = audio(&mut p);
+            audio.recipe = recipe;
+            audio.controls = AudioControls {
+                recipe_strength_percent: 0,
+                visual_style: style,
+                bind_audio_channel0: true,
+                ..Default::default()
+            };
+            audio.mode = AudioMode::Off;
+            assert!(audio.controls.validate(audio.mode, recipe).is_err());
+            audio.mode = AudioMode::SystemPlayback;
+            assert_eq!(
+                audio.controls.validate(audio.mode, recipe).is_ok(),
+                style_id.is_none()
+            );
+            audio.controls.visual_reactive = true;
+            save_confirmed(tmp.path(), prior.as_ref(), &p).unwrap();
+            let text = fs::read_to_string(tmp.path().join(PROFILE_FILENAME)).unwrap();
+            assert!(text.starts_with("version = 2\n"));
+            assert!(text.contains(&format!("recipe = \"{id}\"")));
+            if let Some(style_id) = style_id {
+                assert!(text.contains(&format!("visual_style = \"{style_id}\"")));
+            } else {
+                assert!(!text.contains("visual_style"));
+            }
+            assert!(text.contains("bind_audio_channel0 = true"));
+            prior = load(tmp.path()).unwrap();
+            assert_eq!(prior.as_ref().unwrap().profile, p);
+        }
+    }
+    assert!(
+        AudioControls {
+            bind_audio_channel0: true,
+            ..Default::default()
+        }
+        .validate(AudioMode::Off, AudioRecipe::ShaderOnly)
+        .is_err()
+    );
 }
 
 #[test]

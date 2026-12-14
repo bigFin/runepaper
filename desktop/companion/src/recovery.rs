@@ -138,7 +138,8 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
     // Pin this version's identity independently of TOML formatting.
     // Exhaustive destructuring makes additions to the saved model explicit.
     use papertoy_profile_store::{
-        AudioSettings, BundleRef, Engine, PaperToyContent, PipesJoints, PipesTheme,
+        AudioSettings, AudioVisualStyle, BundleRef, Engine, PaperToyContent, PipesJoints,
+        PipesTheme,
     };
     let ConfirmedProfile {
         selected_output,
@@ -229,6 +230,10 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             match recipe {
                 AudioRecipe::ShaderOnly => 0,
                 AudioRecipe::SoftGlow => 1,
+                AudioRecipe::PulseZoom => 2,
+                AudioRecipe::HeatShift => 3,
+                AudioRecipe::ImpactFlash => 4,
+                AudioRecipe::ShockRing => 5,
             },
         ]);
         Some(controls)
@@ -252,6 +257,22 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
         ]);
         h.update(&audio_controls.time_strength_percent.to_le_bytes());
         h.update(&audio_controls.visual_strength_percent.to_le_bytes());
+        // Absence preserves witnesses written before these two fields existed.
+        if !legacy
+            && (audio_controls.visual_style != AudioVisualStyle::Blend
+                || audio_controls.bind_audio_channel0)
+        {
+            h.update(&[
+                match audio_controls.visual_style {
+                    AudioVisualStyle::Blend => 0,
+                    AudioVisualStyle::Pulse => 1,
+                    AudioVisualStyle::Drift => 2,
+                    AudioVisualStyle::Strobe => 3,
+                    AudioVisualStyle::Heat => 4,
+                },
+                audio_controls.bind_audio_channel0 as u8,
+            ]);
+        }
     }
     h.finalize()
 }
@@ -372,6 +393,36 @@ mod tests {
             assert_ne!(identity(8, &p), identity(7, &p));
         }
     }
+    #[test]
+    fn modern_audio_hashes_distinguish_every_combination() {
+        use papertoy_profile_store::AudioVisualStyle;
+        let mut hashes = std::collections::HashSet::new();
+        for mut p in [glsl(AudioMode::Microphone), modern()[0].clone()] {
+            for (_, recipe) in crate::audio_preferences::RECIPES {
+                for visual_style in [
+                    AudioVisualStyle::Blend,
+                    AudioVisualStyle::Pulse,
+                    AudioVisualStyle::Drift,
+                    AudioVisualStyle::Strobe,
+                    AudioVisualStyle::Heat,
+                ] {
+                    for bind_audio_channel0 in [false, true] {
+                        let Engine::PaperToy { audio, .. } = &mut p.engine else {
+                            panic!()
+                        };
+                        audio.recipe = recipe;
+                        audio.controls.visual_reactive = true;
+                        audio.controls.visual_style = visual_style;
+                        audio.controls.bind_audio_channel0 = bind_audio_channel0;
+                        p.validate().unwrap();
+                        assert!(hashes.insert(identity(7, &p)));
+                    }
+                }
+            }
+        }
+        assert_eq!(hashes.len(), 120);
+    }
+
     #[test]
     fn interrupted_saves_across_versions() {
         let tmp = tempfile::tempdir().unwrap();

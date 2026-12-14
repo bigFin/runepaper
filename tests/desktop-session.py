@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise output return, profile recovery and session ownership on private Wayland.
 
-See spikes/001-desktop-handoff/smoke.md for the native tools. Supply the exact
+See tests/README.md for the native tools. Supply the exact
 transactional companion and managed renderer builds; no host settings are used.
 """
 import argparse
@@ -16,6 +16,7 @@ import re
 import runpy
 import shutil
 import signal
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -36,10 +37,25 @@ def digest(data):
 
 def status(d, label, phrase):
     def text():
-        for mask in (False, True):
-            s = ' '.join(word['text'] for line in F['read_ui'](d, label, mask) for word in line)
+        for mask, enlarge in ((False, False), (True, False), (False, True)):
+            s = ' '.join(word['text'] for line in F['read_ui'](d, label, mask, enlarge) for word in line)
             if phrase.casefold() in s.casefold():
                 return s
+        # At 900×650, the footer puts the window actions alongside status.
+        # OCR the status column separately so the buttons don't interrupt a
+        # wrapped sentence or a large preview drown out the small type.
+        rect = F['window'](d)['rect']
+        w, h, rgb, _ = F['frame'](d, DISPLAY)
+        x0 = max(0, rect['x'] + int(rect['width'] * .30))
+        x1 = min(w, rect['x'] + int(rect['width'] * .66))
+        y1 = min(h, rect['y'] + rect['height'])
+        y0 = max(0, y1 - 90)
+        gray = b''.join(rgb[(y * w + x0) * 3 + 1:(y * w + x1) * 3:3] for y in range(y0, y1))
+        path = d.logs / (label + '-status.pgm')
+        path.write_bytes(f'P5\n{x1 - x0} {y1 - y0}\n255\n'.encode() + gray)
+        s = ' '.join(d.run('tesseract', path, 'stdout', '-l', 'eng', '--psm', '6').decode().split())
+        if phrase.casefold() in s.casefold():
+            return s
     receipt(d, label, text=until('visible: ' + phrase, text))
 
 
@@ -53,12 +69,25 @@ def no_writes(path, stack):
     mask = 0x002 | 0x004 | 0x008 | 0x040 | 0x080 | 0x100 | 0x200 | 0x400 | 0x800
     require(libc.inotify_add_watch(fd, os.fsencode(path), mask) >= 0, 'cannot watch private profile dir')
 
-    def check():
-        try:
-            events = os.read(fd, 65536)
-        except BlockingIOError:
-            return
-        raise F['Failure'](f'unexpected profile directory mutation: {events!r}')
+    def check(*, after_apply=False):
+        while True:
+            try:
+                events = os.read(fd, 65536)
+            except BlockingIOError:
+                return
+            offset = 0
+            while offset < len(events):
+                _, event, _, size = struct.unpack_from('=iIII', events, offset)
+                offset += 16
+                name = events[offset:offset + size].split(b'\0', 1)[0]
+                offset += size
+                # An explicit Apply saves the audio defaults and acquires
+                # the playback gate even when confirmation is parked. Never
+                # permit any launcher.toml or launcher staging mutation here.
+                if after_apply and (name in (b'audio_preferences.toml', b'.playback-transaction.lock')
+                                    or name.startswith(b'.preferences-')):
+                    continue
+                raise F['Failure'](f'unexpected profile directory mutation: {name!r} (mask {event:#x})')
     return check
 
 
@@ -84,6 +113,36 @@ def press_hide(d):
     point = until('rendered Hide settings', locate)
     F['click'](d, *point)
     receipt(d, 'hide', control='Hide settings', click=point)
+
+
+def press_recovery_retry(d):
+    # In the fixed 900×650 Settings window the Retry button sits between
+    # the status and the window actions. OCR may put it on the same line
+    # as the recovery path, which also mentions Retry in its instructions.
+    rect = F['window'](d)['rect']
+    left = rect['x'] + rect['width'] * .60
+    right = rect['x'] + rect['width'] * .65
+    bottom = rect['y'] + rect['height']
+
+    def locate():
+        matches = []
+        for line in F['read_ui'](d, 'retry-after-backup', enlarge=True):
+            for word in line:
+                x = int(word['left']) + int(word['width']) // 2
+                y = int(word['top']) + int(word['height']) // 2
+                if left < x < right and bottom - 200 < y < bottom and word['text'].rstrip('.').lower() == 'retry':
+                    matches.append((x, y))
+        return matches[0] if len(matches) == 1 else None
+
+    def settled():
+        first = locate()
+        if first:
+            time.sleep(.35)
+            return first if locate() == first else None
+
+    point = until('rendered recovery Retry button', settled)
+    F['click'](d, *point)
+    receipt(d, 'retry-after-backup', control='Retry', click=point)
 
 
 class Session:
@@ -160,7 +219,10 @@ os.execv({str(d.args.renderer)!r}, [{str(d.args.renderer)!r}, *args])
 
     def verify_exec(self, row, app, target, source):
         args = row['args']
+        # This session fixture never enables audio in the unified workspace.
+        # Ordinary Apply must stay explicitly silent (and keep the v1 profile).
         require(row['parent'] == app.pid and row['managed'] == '1' and row['source'] == digest(source)
+                and args.count('--no-audio') == 1
                 and args.count('--output') == 1 and args[args.index('--output') + 1] == target,
                 f'wrong child/source/target: {row}')
 
@@ -185,6 +247,7 @@ def output_return(s):
     check = no_writes(s.dir, s.stack)
     app = s.launch('controller', RETURNING)
     s.press('draft', 'Magenta')
+    check()
     s.press('apply', 'Apply wallpaper')
     status(d, 'wait', 'Waiting for display')
     first, = s.rows()
@@ -196,8 +259,8 @@ def output_return(s):
     configure()
     F['pixels'](d, 'returned-before-retry', RETURNING, bare[RETURNING])
     require(not s.profile.exists() and len(s.rows()) == 1, 'premature confirmation/renderer')
-    check()
-    receipt(d, 'no writes or fallback before Retry', present=outputs(), changed_origin=digest(s.cyan))
+    check(after_apply=True)
+    receipt(d, 'no launcher writes or fallback before Retry', present=outputs(), changed_origin=digest(s.cyan))
     s.press('retry', 'Retry')
     F['pixels'](d, 'returned-magenta', RETURNING, COLORS['Magenta'])
     s.verify_profile(RETURNING, s.original)
@@ -221,18 +284,19 @@ def recovery(s, case):
     app = s.launch('controller', DISPLAY)
     status(d, 'recovery-required', 'Recovery needed')
     s.press('choose', 'Magenta')
+    check()
     s.press('blocked-apply', 'Apply wallpaper')
     status(d, 'apply-refused', 'needs recovery')
     s.press('unrepaired-retry', 'Retry')
     status(d, 'still-refused', 'Recovery needed')
     F['pixels'](d, 'untouched-output', DISPLAY, bare, corners_only=True)
-    check()
+    check(after_apply=True)
     raw = s.profile.read_bytes()
     (d.logs / 'after-attempt.toml').write_bytes(raw)
     require(raw == poison and not s.rows(), 'unreadable profile rewritten or renderer launched')
     backup = s.profile.with_suffix('.backup')
     s.profile.rename(backup)  # Deliberate operator action, never a production reset.
-    s.press('retry-after-backup', 'Retry')
+    press_recovery_retry(d)
     status(d, 'recovered-idle', 'Choose a shader')
     require(not s.profile.exists() and not s.rows(), 'empty recovery itself wrote or launched')
     s.press('recovered-apply', 'Apply wallpaper')
@@ -264,7 +328,7 @@ def tray(s):
     failures = []
     def retained(label, app, child, count):
         # A newly mapped window can be visible before its asynchronous worker
-        # finishes Restore. Check for replacement across a settled interval.
+        # finishes loading. Check for replacement across a settled interval.
         end = time.monotonic() + 1.25
         while time.monotonic() < end:
             d.check()
@@ -307,10 +371,30 @@ def tray(s):
     _, _, baseline, ppm = F['frame'](d, DISPLAY)
     (d.logs / 'tray-empty.ppm').write_bytes(ppm)
     count = len(s.rows()) + 1
+    check = no_writes(s.dir, s.stack)
     restored = s.launch('controller-with-tray', DISPLAY)
     registered = until('one registered item', lambda: a if len(a := items() or []) == 1 else None)
-    row = until('restored managed child', lambda: rows[-1] if len(rows := s.rows()) == count else None)
+    status(d, 'tray-startup-idle', 'Idle. Use Apply wallpaper')
+    # The top corners now contain Swaybar, not the bare background.
+    w, h, rgb, ppm = F['frame'](d, DISPLAY)
+    (d.logs / 'tray-startup-bare.ppm').write_bytes(ppm)
+    require(all(tuple(rgb[3*(w*(h-3)+x):3*(w*(h-3)+x)+3]) == bare for x in (2, w-3)),
+            'wallpaper is visible before explicit Apply')
+    check()
+    require(len(s.rows()) == count - 1 and s.profile.read_bytes() == saved,
+            'fresh Settings started playback or rewrote the saved profile')
+    receipt(d, 'tray startup idle and profile unchanged', profile=digest(saved))
+    s.press('tray-apply', 'Apply wallpaper')
+    row = until('explicit Apply started managed child', lambda: rows[-1] if len(rows := s.rows()) == count else None)
     s.verify_exec(row, restored, DISPLAY, s.original)
+    expected = dict(tomllib.loads(saved.decode()), revision=2)
+    def confirmed():
+        raw = s.profile.read_bytes()
+        doc = tomllib.loads(raw.decode())
+        if doc['revision'] == 2:
+            require(doc == expected, 'explicit Apply changed the saved selection or source')
+            return raw
+    saved = until('explicit Apply confirmed saved selection at revision 2', confirmed)
     d.run('wtype', '-M', 'alt', '-k', 'F4', '-m', 'alt')
     until('WM close hides Settings', lambda: not F['toplevels'](d))
     retained('WM close retained session', restored, row['pid'], count)
@@ -363,10 +447,12 @@ def main():
         return Path(s).resolve(strict=True)
     for key in ('renderer', 'companion', 'egl-vendor', 'vulkan-icd'):
         p.add_argument('--'+key, type=path, required=key in ('renderer','companion'))
-    p.add_argument('--desktop-entry', type=path, default=SPIKE / 'io.github.bigFin.PapertoyDesktop.desktop')
+    p.add_argument('--desktop-entry', type=path, help='built desktop entry (required by the tray case)')
     p.add_argument('--case', choices=[*CASES, 'all'], default='all')
     p.add_argument('--evidence', type=Path, required=True)
     args = p.parse_args()
+    if args.case in ('tray', 'all') and args.desktop_entry is None:
+        p.error('--desktop-entry is required when running the tray case')
     logs = args.evidence.resolve()
     logs.mkdir(mode=0o700, parents=True, exist_ok=False)
     for case, run in CASES.items():

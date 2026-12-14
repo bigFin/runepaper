@@ -268,10 +268,12 @@ fn blocked(s: &Settings) -> Option<&'static str> {
         Some("Turn Quiet mode off to apply.")
     } else if s.playback == Playback::Paused {
         Some("Resume playback before applying.")
+    } else if s.microphone_prompt.is_some() {
+        Some("Confirm or cancel the microphone request first.")
     } else if s.playback_switch_disabled() {
         Some("Wait for the current wallpaper operation.")
     } else if s.output.is_none() {
-        Some("Choose a display in Settings first.")
+        Some("Choose a display under Hardware & Displays in Local first.")
     } else {
         None
     }
@@ -669,6 +671,60 @@ mod tests {
         assert_eq!(digest, blake3::hash(&bytes));
         assert_eq!(fs::read(path).unwrap(), &*bytes);
     }
+    #[test]
+    fn live_preview_toggle_preserves_the_selected_shadertoy_result() {
+        let (control, _) = crate::live_preview::Control::channel();
+        let (validator, requests) = sync_channel(1);
+        let mut s = Settings {
+            window_open: true,
+            preview_enabled: true,
+            live_preview: Some(control),
+            validator: Some(validator),
+            ..Default::default()
+        };
+        let card = fixture();
+        s.shadertoy.active = true;
+        s.shadertoy.cards.push(card.clone());
+        select(&mut s, card.clone());
+        let Request::Shadertoy(_, token) = requests.try_recv().unwrap() else {
+            panic!("selection did not request validation");
+        };
+        s.shadertoy.validated(token, Ok(()));
+        s.sync_live_preview();
+        let document = s.shadertoy.preview().unwrap().0;
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        assert!(rt.state.live_generation.is_some());
+        for still in [true, false] {
+            let (x, y) = rt.find("Live preview").expect("Shadertoy preview toggle");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(rt.state.shadertoy.active);
+            assert!(Arc::ptr_eq(
+                rt.state.shadertoy.selected.as_ref().unwrap(),
+                &card
+            ));
+            assert!(rt.find("shadertoy-search").is_some());
+            if still {
+                assert!(rt.state.live_generation.is_none());
+                assert!(
+                    matches!(requests.try_recv(), Ok(Request::Preview(req)) if req.document == document)
+                );
+            } else {
+                assert_eq!(
+                    rt.state.live_generation.as_ref().unwrap().document,
+                    document
+                );
+            }
+        }
+    }
+
     #[test]
     fn selection_only_validates_preview_and_saves_the_exact_snapshot() {
         let tmp = tempfile::tempdir().unwrap();

@@ -47,6 +47,117 @@ fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
 }
 
 #[test]
+fn manual_screensaver_replaces_reaps_and_stops_without_touching_wallpaper() {
+    use crate::render_preferences::{Mode, Policy, Store};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    let dir = c.dir.clone();
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let wallpaper = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+    let saved = store::load(&dir).unwrap().unwrap();
+    c.set_screensaver_enabled(false).unwrap(); // The switch is for idle launches only.
+    Store::load(&dir)
+        .save_screensaver(Mode {
+            policy: Policy::Override,
+            defaults: RenderPreferences {
+                render_scale_percent: Some(75),
+                fps_cap: Some(24),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    let stop = c.stop.clone();
+    let (jobs, rx) = mpsc::channel();
+    let (report, reports) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        c.run(rx, |r| {
+            let _ = report.send(r);
+        })
+    });
+    let next = || {
+        reports
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller report")
+    };
+    let read_pid = |old: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(pid) = fs::read_to_string(root.join("manual-pid"))
+                && pid != old
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "manual renderer did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let manual = |epoch| {
+        Job(
+            2,
+            Action::StartScreensaverNow(vec!["DP-2".into(), "DP-1".into()]),
+            epoch,
+        )
+    };
+    let start = |epoch, old: &str| {
+        jobs.send(manual(epoch)).unwrap();
+        let r = next();
+        assert!(
+            r.manual_screensaver && r.text.starts_with("Screensaver started"),
+            "{}",
+            r.text
+        );
+        read_pid(old)
+    };
+    let alive = |pid: &str| Path::new("/proc").join(pid).exists();
+    let first = start(0, "");
+    assert_eq!(
+        fs::read(root.join("manual-source")).unwrap(),
+        include_bytes!("../../examples/Tidelines.glsl")
+    );
+    let argv = fs::read_to_string(root.join("manual-argv")).unwrap();
+    assert!(argv.ends_with("--screensaver\n--dismiss-on-input\n--no-audio\n--render-scale\n0.75\n--frame-rate\n24\n--output\nid=DP-1,layer=overlay\n--output\nid=DP-2,layer=overlay"), "{argv}");
+
+    let bundle = crate::bundle::fixture();
+    fs::write(dir.join(SCREENSAVER_FILENAME), &bundle).unwrap();
+    let second = start(0, &first);
+    assert!(!alive(&first) && wallpaper.exists());
+    assert_eq!(fs::read(root.join("manual-source")).unwrap(), bundle);
+    assert!(
+        fs::read_to_string(root.join("manual-argv"))
+            .unwrap()
+            .ends_with("\n--bundle")
+    );
+    fs::write(root.join("dismiss-manual"), "").unwrap();
+    let r = next();
+    assert!(r.manual_screensaver && r.text.is_empty());
+    assert!(!alive(&second) && wallpaper.exists());
+    fs::remove_file(root.join("dismiss-manual")).unwrap();
+    assert_eq!(store::load(&dir).unwrap().unwrap(), saved);
+
+    let third = start(0, &second);
+    jobs.send(Job(3, Action::SetQuiet(true), 0)).unwrap();
+    let r = next();
+    assert!(r.quiet == Quiet::On && r.playback == Playback::Paused);
+    assert!(!alive(&third) && !wallpaper.exists()); // Existing Quiet behavior also stops wallpaper.
+    jobs.send(manual(r.quiet_epoch)).unwrap();
+    let r = next();
+    assert!(r.manual_screensaver && r.text == screensaver::MANUAL_QUIET_NOTICE);
+    assert_eq!(fs::read_to_string(root.join("manual-pid")).unwrap(), third);
+
+    jobs.send(Job(4, Action::SetQuiet(false), 1)).unwrap();
+    let r = next();
+    assert_eq!(r.quiet_epoch, 2);
+    let fourth = start(r.quiet_epoch, &third);
+    stop.store(true, Ordering::Release);
+    drop(jobs);
+    worker.join().unwrap();
+    assert!(!alive(&fourth));
+}
+
+#[test]
 fn late_stop_after_writer_settles_uses_the_normal_inbox() {
     let tmp = tempfile::tempdir().unwrap();
     let mut c = quiet_fixture(tmp.path());
@@ -86,7 +197,7 @@ fn settings_and_tray_stop_active_recorder_before_bundle_fsync_returns() {
 }
 
 fn check_stalled_save(installing_bundle: bool) {
-    use crate::settings::{Page, Settings, view};
+    use crate::settings::{Settings, view};
     use rune::{Env, Key, KeyEvent, Runtime, TrayItem};
     for (tray, quiet) in [(false, false), (false, true), (true, false), (true, true)] {
         let tmp = tempfile::tempdir().unwrap();
@@ -104,9 +215,9 @@ fn check_stalled_save(installing_bundle: bool) {
         });
         let mut s = Settings {
             worker: Some(jobs),
-            page: Page::Settings,
             ..Default::default()
         };
+        s.folds.startup = quiet;
         let timeout = Duration::from_secs(5);
         let receive = || responses.recv_timeout(timeout).expect("controller report");
         s.send(audio_apply(root, AudioMode::Microphone, 100));
@@ -465,6 +576,49 @@ fn parked_microphone_and_failed_gain_fallback_each_require_a_new_confirmation() 
     assert!(error.contains("confirm microphone"), "{error}");
     assert!(c.renderer.is_none() && !root.join("pid").exists());
     assert!(c.work(Job(6, Action::ConfirmMicrophone(3), 0)).is_err());
+}
+
+#[test]
+fn glsl_channel0_override_cannot_change_bundle_playback_or_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = root.join("Feedback.ptbundle");
+    let bytes = crate::bundle::fixture();
+    fs::write(&file, &bytes).unwrap();
+    let apply = |source, bind_audio_channel0| {
+        Action::Apply(
+            source,
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::SystemPlayback,
+            AudioRecipe::ShaderOnly,
+            store::AudioControls {
+                bind_audio_channel0,
+                ..Default::default()
+            },
+            Default::default(),
+            100,
+        )
+    };
+    let mut c = quiet_fixture(root);
+    c.work(Job(
+        1,
+        apply(ShaderSource::Imported(file, blake3::hash(&bytes)), true),
+        0,
+    ))
+    .unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    for (i, bind) in [false, true].into_iter().enumerate() {
+        c.work(Job(i as u64 + 2, apply(ShaderSource::Confirmed, bind), 0))
+            .unwrap();
+        assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+        let saved = store::load(&c.dir).unwrap().unwrap();
+        let store::Engine::PaperToy { audio, .. } = saved.profile.engine else {
+            panic!("expected confirmed PaperToy bundle");
+        };
+        assert_eq!(audio.mode, AudioMode::SystemPlayback);
+        assert!(!audio.controls.bind_audio_channel0);
+    }
 }
 
 #[test]

@@ -190,6 +190,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let export_dir = dir.clone();
     let profile_dir = dir.clone();
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    let manual_screensaver = owned.manual_screensaver();
     let quiet = owned.quiet();
     let screensaver_enabled = owned.screensaver_enabled();
     let (tx, rx) = sync_channel(1);
@@ -216,6 +217,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             preview_enabled,
             quiet,
             screensaver_enabled,
+            manual_screensaver,
             preview_needs_choice: quiet.blocks_playback(),
             stop: quitting,
             output: output.map(papertoy_profile_store::DisplayTarget::Named),
@@ -267,6 +269,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     .on_quit(|s, _| {
         s.lock_export.cancel();
         s.stop.store(true, Ordering::Release);
+        s.manual_screensaver.shutdown();
         s.worker.take();
         s.validator.take();
         s.emblem.take();

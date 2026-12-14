@@ -228,12 +228,17 @@ pub(super) fn shader(profile: &ConfirmedProfile) -> Result<Shader<'_>, &'static 
         PaperToyContent::Glsl { shader_path, .. } => shader_path,
         PaperToyContent::Bundle { origin, .. } => origin,
     };
+    // Older bundle profiles may still have the GLSL-only override set.
+    let mut audio_controls = audio.controls;
+    if matches!(content, PaperToyContent::Bundle { .. }) {
+        audio_controls.bind_audio_channel0 = false;
+    }
     Ok(Shader {
         content,
         shader_path,
         audio: audio.mode,
         recipe: audio.recipe,
-        audio_controls: audio.controls,
+        audio_controls,
         brightness: *brightness,
     })
 }
@@ -253,6 +258,7 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
     };
     args.splice(at..at, audio.iter().copied().map(String::from));
     if shader.audio != AudioMode::Off {
+        use store::{AudioRecipe, AudioVisualStyle};
         let c = shader.audio_controls;
         if c.time_reactive {
             args.extend([
@@ -267,17 +273,37 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
                 "--audio-visual-strength".into(),
                 strength(c.visual_strength_percent),
             ]);
+            let style = match c.visual_style {
+                AudioVisualStyle::Blend => None,
+                AudioVisualStyle::Pulse => Some("pulse"),
+                AudioVisualStyle::Drift => Some("drift"),
+                AudioVisualStyle::Strobe => Some("strobe"),
+                AudioVisualStyle::Heat => Some("heat"),
+            };
+            if let Some(style) = style {
+                args.extend(["--audio-visual-style".into(), style.into()]);
+            }
         }
-        if shader.recipe == papertoy_profile_store::AudioRecipe::SoftGlow {
-            args.extend(["--audio-recipe".into(), "soft-glow".into()]);
-            if c.recipe_strength_percent
-                != papertoy_profile_store::AudioControls::default().recipe_strength_percent
-            {
+        let recipe = match shader.recipe {
+            AudioRecipe::ShaderOnly => None,
+            AudioRecipe::SoftGlow => Some("soft-glow"),
+            AudioRecipe::PulseZoom => Some("pulse-zoom"),
+            AudioRecipe::HeatShift => Some("heat-shift"),
+            AudioRecipe::ImpactFlash => Some("impact-flash"),
+            AudioRecipe::ShockRing => Some("shock-ring"),
+        };
+        if let Some(recipe) = recipe {
+            args.extend(["--audio-recipe".into(), recipe.into()]);
+            // PaperToy's Soft Glow default is 0.70; the other defaults vary.
+            if shader.recipe != AudioRecipe::SoftGlow || c.recipe_strength_percent != 70 {
                 args.extend([
                     "--audio-recipe-strength".into(),
                     strength(c.recipe_strength_percent.into()),
                 ]);
             }
+        }
+        if c.bind_audio_channel0 && shader.version() == 1 {
+            args.extend(["--channel".into(), "0=audio".into()]);
         }
     }
     Ok(args)
@@ -633,6 +659,97 @@ mod tests {
         assert_ne!(loss(2), RESOURCE_LIMIT);
     }
     #[test]
+    fn modern_audio_argv_respects_shader_kind_and_active_response() {
+        use store::{
+            AudioControls, AudioRecipe, AudioSettings, AudioVisualStyle, BundleRef, Engine,
+            PaperToyContent,
+        };
+        for bundled in [false, true] {
+            let mut p = ConfirmedProfile {
+                selected_output: DisplayTarget::All,
+                render: Default::default(),
+                overrides: Default::default(),
+                engine: Engine::PaperToy {
+                    content: if bundled {
+                        PaperToyContent::Bundle {
+                            origin: "/test.ptbundle".into(),
+                            snapshot: BundleRef {
+                                blake3: "a".repeat(64),
+                                bytes: 1,
+                            },
+                        }
+                    } else {
+                        PaperToyContent::Glsl {
+                            shader_path: "/test.glsl".into(),
+                            shader_source: "test".into(),
+                        }
+                    },
+                    brightness: 100,
+                    audio: AudioSettings::default(),
+                },
+            };
+            for (recipe, id) in [
+                (AudioRecipe::PulseZoom, "pulse-zoom"),
+                (AudioRecipe::HeatShift, "heat-shift"),
+                (AudioRecipe::ImpactFlash, "impact-flash"),
+                (AudioRecipe::ShockRing, "shock-ring"),
+            ] {
+                for (visual_style, style_id) in [
+                    (AudioVisualStyle::Pulse, "pulse"),
+                    (AudioVisualStyle::Drift, "drift"),
+                    (AudioVisualStyle::Strobe, "strobe"),
+                    (AudioVisualStyle::Heat, "heat"),
+                ] {
+                    for mode in [AudioMode::Off, AudioMode::SystemPlayback] {
+                        for visual_reactive in [false, true] {
+                            let Engine::PaperToy { audio, .. } = &mut p.engine else {
+                                panic!()
+                            };
+                            *audio = AudioSettings {
+                                mode,
+                                recipe,
+                                controls: AudioControls {
+                                    recipe_strength_percent: 70,
+                                    visual_reactive,
+                                    visual_style,
+                                    bind_audio_channel0: true,
+                                    ..Default::default()
+                                },
+                            };
+                            let args = launch_args(&p).unwrap();
+                            let mut want = vec!["--all-displays"];
+                            if mode == AudioMode::Off {
+                                want.push("--no-audio");
+                            } else {
+                                want.push("--audio-reactive");
+                                if visual_reactive {
+                                    want.extend([
+                                        "--audio-visual-reactive",
+                                        "--audio-visual-strength",
+                                        "1",
+                                        "--audio-visual-style",
+                                        style_id,
+                                    ]);
+                                }
+                                want.extend([
+                                    "--audio-recipe",
+                                    id,
+                                    "--audio-recipe-strength",
+                                    "0.7",
+                                ]);
+                                if !bundled {
+                                    want.extend(["--channel", "0=audio"]);
+                                }
+                            }
+                            assert_eq!(args, want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wallpaper_audio_argv_is_explicit_and_strengths_never_enable_effects() {
         use papertoy_profile_store::{AudioControls, AudioRecipe};
         let mut p = ConfirmedProfile {
@@ -654,6 +771,7 @@ mod tests {
                         visual_reactive: true,
                         visual_strength_percent: 205,
                         recipe_strength_percent: 45,
+                        ..Default::default()
                     },
                 },
             },

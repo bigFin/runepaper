@@ -66,7 +66,9 @@ fn scan(root: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in entries {
         let entry = entry?;
         let p = entry.path();
-        if (crate::bundle::path(&p) || p.extension().is_some_and(|ext| ext == "glsl"))
+        if (crate::bundle::path(&p)
+            || p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("glsl")))
             && p.to_str().is_some()
         {
             match entry.file_type() {
@@ -307,7 +309,13 @@ mod tests {
         let root = dir.path().join("shaders");
         assert_eq!(scan(&root).unwrap_err().kind(), io::ErrorKind::NotFound);
         fs::create_dir_all(root.join("Nested.glsl")).unwrap();
-        for f in ["Z.glsl", "A.glsl", "Notes.txt", "Nested.glsl/Hidden.glsl"] {
+        for f in [
+            "Z.glsl",
+            "A.glsl",
+            "B.GLSL",
+            "Notes.txt",
+            "Nested.glsl/Hidden.glsl",
+        ] {
             fs::write(root.join(f), "").unwrap();
         }
         std::os::unix::fs::symlink(root.join("A.glsl"), root.join("Link.glsl")).unwrap();
@@ -315,7 +323,11 @@ mod tests {
         fs::write(root.join(std::ffi::OsStr::from_bytes(b"\xff.glsl")), "").unwrap();
         assert_eq!(
             scan(&root).unwrap(),
-            [root.join("A.glsl"), root.join("Z.glsl")]
+            [
+                root.join("A.glsl"),
+                root.join("B.GLSL"),
+                root.join("Z.glsl")
+            ]
         );
     }
 

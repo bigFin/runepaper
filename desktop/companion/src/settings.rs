@@ -7,7 +7,7 @@ use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget};
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 use std::{
     path::PathBuf,
     sync::{
@@ -33,24 +33,20 @@ impl StatusKind {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Page {
-    #[default]
-    Library,
-    Settings,
+pub(super) struct Folds {
+    hardware: bool,
+    audio: bool,
+    screensaver: bool,
+    pub(super) startup: bool,
 }
-impl Page {
-    fn panel(self) -> El {
-        let (key, label) = match self {
-            Self::Library => ("library-page", "Library"),
-            Self::Settings => ("settings-page", "Settings"),
-        };
-        col()
-            .key(key)
-            .role("tabpanel")
-            .label(label)
-            .w_full()
-            .min_w(0.)
+impl Default for Folds {
+    fn default() -> Self {
+        Self {
+            hardware: true,
+            audio: true,
+            screensaver: false,
+            startup: false,
+        }
     }
 }
 
@@ -97,7 +93,8 @@ pub(super) struct PreferenceDraftState {
 pub struct Settings {
     pub profile_dir: PathBuf,
     pub shadertoy: crate::shadertoy::Browser,
-    pub(super) page: Page,
+    pub(super) folds: Folds,
+    pub(super) library_search: rune::TextEdit,
     pub(super) editor: crate::editor::Editor,
     pub validator: Option<SyncSender<Request>>,
     pub preview_enabled: bool,
@@ -114,6 +111,8 @@ pub struct Settings {
     pub(super) screensaver_notice: String,
     pub(super) screensaver_pending: bool,
     pub(super) screensaver_toggle_notice: String,
+    pub(super) manual_screensaver_notice: String,
+    pub(super) manual_screensaver: crate::screensaver::Manual,
     pub(super) screensaver_settings: crate::screensaver_settings::Draft,
     pub(super) lock_export: crate::lock_export::Export,
     pub(super) saved_shader_notice: String,
@@ -236,11 +235,7 @@ impl Settings {
         self.sync_emblem();
     }
     pub(super) fn sync_editor(&mut self, focus: bool) {
-        if !self.window_open
-            || self.page != Page::Library
-            || self.folders.open
-            || self.shadertoy.active
-        {
+        if !self.window_open || self.folders.open || self.shadertoy.active {
             return;
         }
         let available = self.available().cloned();
@@ -257,20 +252,29 @@ impl Settings {
         }
         let Some(path) = available else {
             self.copy_request = None;
+            self.copy_focus = false;
             self.copy_notice.clear();
             return;
         };
         if crate::bundle::path(&path) {
             self.copy_request = None;
+            self.copy_focus = false;
             self.copy_notice =
                 "PaperToy bundle · Read-only. The GLSL editor opens text shaders only.".into();
             return;
         }
+        if self.editor.matches(&path) {
+            self.editor.open |= focus;
+            return;
+        }
+        self.editor = Default::default();
         if self.copy_request.as_deref() == Some(&path) {
             self.copy_focus |= focus;
             return;
         }
         if self.catalog_worker.is_some() {
+            // Prefetch the snapshot for Move, even when the editor is closed.
+            // Only an explicit request may open/focus the editor on reply.
             let path = Arc::new(path);
             self.copy_request = Some(path.clone());
             self.copy_focus = focus;
@@ -281,6 +285,7 @@ impl Settings {
     pub(super) fn choose_shader(&mut self, path: PathBuf) {
         self.invalidate_microphone_prompt();
         self.copy_request = None;
+        self.copy_focus = false;
         self.copy_notice.clear();
         self.reset_preview();
         self.draft = Some(path);
@@ -312,6 +317,7 @@ impl Settings {
             recovery.display(),
         );
         self.copy_request = None;
+        self.copy_focus = false;
         self.copy_notice.clear();
         self.reset_preview();
         self.catalog_command(Command::Open);
@@ -420,10 +426,7 @@ impl Settings {
         }
     }
     fn preview_visible(&self) -> bool {
-        !self.previews_suppressed()
-            && self.window_open
-            && self.page == Page::Library
-            && !self.folders.open
+        !self.previews_suppressed() && self.window_open && !self.folders.open
     }
     pub(super) fn sync_still_preview(&mut self) {
         self.shadertoy.submit_validation(self.validator.as_ref());
@@ -615,6 +618,29 @@ impl Settings {
             ));
         }
     }
+    pub fn start_screensaver_now(&mut self) {
+        // Rune remembers its initial output list even in tray-only mode, but
+        // it does not call on_displays until that list changes.
+        let displays = rune::displays();
+        if !displays.is_empty() {
+            crate::displays::discover(&displays).install(self);
+        }
+        self.manual_screensaver_notice = if self.quiet.blocks_playback() {
+            crate::screensaver::MANUAL_QUIET_NOTICE.into()
+        } else if self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .try_send(Job(
+                    self.generation,
+                    Action::StartScreensaverNow(self.outputs.clone()),
+                    self.quiet_epoch,
+                ))
+                .is_ok()
+        }) {
+            "Starting screensaver…".into()
+        } else {
+            "Could not queue the screensaver. Try again in a moment.".into()
+        };
+    }
     pub fn send(&mut self, action: Action) {
         if let Action::ConfirmMicrophone(token) = &action
             && self
@@ -713,6 +739,13 @@ impl Settings {
         }
     }
     pub fn report(&mut self, r: Report) {
+        if r.manual_screensaver {
+            if !r.text.is_empty() {
+                eprintln!("Papertoy: {}", r.text);
+            }
+            self.manual_screensaver_notice = r.text;
+            return;
+        }
         if let Some(state) = r.screensaver_enabled {
             self.screensaver_enabled = state;
             if r.screensaver {
@@ -735,6 +768,9 @@ impl Settings {
             return;
         }
         let quiet_changed = self.quiet_epoch != r.quiet_epoch;
+        if quiet_changed {
+            self.manual_screensaver_notice.clear();
+        }
         self.retry = r.retry;
         self.playback = r.playback;
         self.running_audio = r.running_audio;
@@ -862,6 +898,7 @@ impl Settings {
         // Bootstrap must observe the saved revision before any draft is submitted.
         if self.pending()
             || self.generation == 0
+            || self.microphone_prompt.is_some()
             || self.quiet.blocks_playback()
             || self.playback == Playback::Paused
         {
@@ -983,10 +1020,7 @@ fn button(
         .key(label)
         .press_on_return()
 }
-// Hide and Quit belong to the window, not one page. Keep one definition so the
-// footer, the folder manager, and any future page expose the same controls,
-// keys, and behavior.
-pub(super) fn window_actions(k: &Kit) -> El {
+fn window_actions(k: &Kit) -> El {
     row()
         .gap(space::S2)
         .flex_wrap()
@@ -1007,17 +1041,8 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
     let mut modes = row().flex_wrap().gap(space::S2);
     for (label, mode) in crate::audio_preferences::MODES {
         modes = modes.child(
-            crate::displays::choice(k, label, s.audio == mode, move |s| {
-                if s.audio == mode {
-                    return;
-                }
-                s.edit_preference(Preference::Audio);
-                s.audio = mode;
-                if mode == AudioMode::Off {
-                    s.recipe = AudioRecipe::ShaderOnly;
-                }
-            })
-            .key(format!("audio-choice:{label}")),
+            crate::displays::choice(k, label, s.audio == mode, move |s| s.set_audio_mode(mode))
+                .key(format!("audio-choice:{label}")),
         );
     }
     // Keep the mode buttons under the same parent when recipes appear. Moving
@@ -1027,10 +1052,7 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
         return controls;
     }
     let mut recipes = row().flex_wrap().gap(space::S2);
-    for (label, recipe) in [
-        ("Shader only", AudioRecipe::ShaderOnly),
-        ("Soft Glow", AudioRecipe::SoftGlow),
-    ] {
+    for (label, recipe) in crate::audio_preferences::RECIPES {
         recipes = recipes.child(
             crate::displays::choice(k, label, s.recipe == recipe, move |s| {
                 if s.recipe != recipe {
@@ -1051,40 +1073,30 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
         .child(crate::audio_editor::global_view(s, k))
 }
 
+impl Settings {
+    fn set_audio_mode(&mut self, mode: AudioMode) {
+        if self.audio == mode {
+            return;
+        }
+        self.edit_preference(Preference::Audio);
+        if mode == AudioMode::Off {
+            self.recipe = AudioRecipe::ShaderOnly;
+        } else if self.audio == AudioMode::Off
+            && self.recipe == AudioRecipe::ShaderOnly
+            && !self.audio_draft.has_global_response()
+        {
+            self.recipe = AudioRecipe::PulseZoom;
+        }
+        self.audio = mode;
+    }
+}
+
 fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     // Give scroll panes an explicit viewport in zoomed points. Measuring a
     // percentage-height root against its children can let the footer escape
     // the viewport when system text size changes.
     let window = col().key("settings").size(width, height).fill(k.c.page);
-    let tabs = SegmentedControl::new(
-        &["Library", "Settings"],
-        Some(usize::from(s.page == Page::Settings)),
-    )
-    .as_tabs()
-    .label("PaperToy pages")
-    .fit()
-    .controls(0, "library-page")
-    .controls(1, "settings-page")
-    .on_pick(|s: &mut Settings, index, _| {
-        let opening_library = index == 0 && s.page != Page::Library;
-        if index != 0 {
-            s.shadertoy.leave();
-        }
-        s.page = if index == 0 {
-            Page::Library
-        } else {
-            Page::Settings
-        };
-        s.sync_editor(false);
-        if opening_library {
-            s.request_preview();
-        } else {
-            s.sync_live_preview();
-        }
-    })
-    .build(k)
-    .key("main-tabs");
-    let mut toolbar = row()
+    let toolbar = row()
         .w_full()
         .items_center()
         .justify_between()
@@ -1094,17 +1106,23 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         .py(space::S2)
         .fill(k.c.bg_base)
         .border_sides([0., 0., 1., 0.], k.c.border_muted)
-        .child(tabs);
-    if width >= COMPACT_WIDTH
-        && let Some(emblem) = &s.emblem_pixels
-    {
-        toolbar = toolbar.child(
-            rune::el()
-                .size(40., 40.)
-                .pixels(emblem)
-                .key("runepaper-emblem"),
+        .child(
+            row()
+                .items_center()
+                .gap(space::S2)
+                .children(
+                    s.emblem_pixels
+                        .as_ref()
+                        .filter(|_| width >= COMPACT_WIDTH)
+                        .map(|emblem| {
+                            rune::el()
+                                .size(40., 40.)
+                                .pixels(emblem)
+                                .key("runepaper-emblem")
+                        }),
+                )
+                .child(text("RunePaper").font(type_::TITLE).color(k.c.text_base)),
         );
-    }
     let mut actions = row()
         .min_w(0.)
         .gap(space::S2)
@@ -1149,7 +1167,9 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     // The online pane has its own Save & Apply. Never offer to apply a
     // different, hidden Local draft while the user is inspecting a result.
     if s.playback != Playback::Paused
-        && !(s.page == Page::Library && (s.folders.open || s.shadertoy.active))
+        && s.microphone_prompt.is_none()
+        && !s.folders.open
+        && !s.shadertoy.active
     {
         actions = actions.child(
             Button::new("Apply wallpaper")
@@ -1169,7 +1189,7 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
 }
 
 const COMPACT_WIDTH: f32 = 520.;
-const LIBRARY_SPLIT_WIDTH: f32 = 650.;
+const LIBRARY_SPLIT_WIDTH: f32 = 680.;
 fn library_confirmed_notice(s: &Settings) -> Option<String> {
     let path = s.confirmed_shader.as_deref()?;
     Some(format!(
@@ -1192,128 +1212,187 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     if let Some(tray) = &s.tray {
         tray.set_reduced_motion(reduced_motion);
     }
-    let compact = width < COMPACT_WIDTH || height < 300.;
     let k = crate::appearance::kit(dark, cx.system_reduced_transparency());
-    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let heading = |v: &str| {
-        text(v)
-            .role("heading")
-            .font(k.ty.body_medium)
-            .color(k.c.text_base)
-    };
     let gutter = if width >= COMPACT_WIDTH {
         space::S6
     } else {
         space::S3
     };
-    if let Some((token, mode, wallpaper)) = &s.microphone_prompt {
-        let token = *token;
-        let mut prompt = col().w_full().px(gutter).py(space::S6).gap(space::S3)
-            .child(heading("Allow microphone capture for this wallpaper?").wrap().live_region(LiveRegion::Polite))
-            .child(caption(&format!("{} · {wallpaper}",crate::audio_preferences::label(*mode))))
-            .child(caption("This permission lasts for one start only. Pause or turn on Quiet mode to stop capture."));
-        if let Some(mode) = s.live_microphone() {
-            prompt = prompt.child(
-                heading(&format!(
-                    "Running: {} capture requested",
-                    crate::audio_preferences::label(mode)
-                ))
-                .wrap(),
-            );
+    let workspace = if s.folders.open {
+        crate::folders::view(s, k, gutter)
+    } else if s.shadertoy.active {
+        col().scroll(ScrollSpec::default()).child(
+            col()
+                .w_full()
+                .px(gutter)
+                .py(space::S3)
+                .gap(space::S2)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(space::S2)
+                        .child(library_source(s, k))
+                        .child(live_preview_toggle(s, k)),
+                )
+                .child(crate::shadertoy::view(s, k, width >= LIBRARY_SPLIT_WIDTH)),
+        )
+    } else {
+        let wide = width >= LIBRARY_SPLIT_WIDTH;
+        let library = library(s, k, wide);
+        let details = details(s, k, height);
+        if wide {
+            row()
+                .px(gutter)
+                .py(space::S2)
+                .gap(space::S3)
+                .child(library.w(280.).min_w(280.).h_full().min_h(0.))
+                .child(
+                    col()
+                        .key("details-scroll")
+                        .grow(1.)
+                        .min_w(0.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec::default())
+                        .child(details),
+                )
+        } else {
+            col()
+                .key("compact-scroll")
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .w_full()
+                        .min_w(0.)
+                        .px(gutter)
+                        .py(space::S2)
+                        .gap(space::S3)
+                        .child(library)
+                        .child(details),
+                )
         }
-        return prompt
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(space::S2)
-                    .child(button(k, "Cancel", ButtonVariant::Neutral, |s, _| {
-                        s.send(Action::CancelMicrophone)
-                    }))
-                    .child(
-                        Button::new("Confirm microphone & Apply")
-                            .variant(ButtonVariant::Contrast)
-                            .on_press_tx(move |s: &mut Settings, _| {
-                                s.send(Action::ConfirmMicrophone(token))
-                            })
-                            .build(k)
-                            .key(format!("confirm-microphone:{token}"))
-                            .press_on_return(),
-                    ),
-            )
-            .scroll(ScrollSpec::default());
-    }
-    let window = shell(s, k, gutter, width, height);
-    if s.page == Page::Library && s.folders.open {
-        return window.child(
-            s.page
-                .panel()
-                .grow(1.)
-                .min_h(0.)
-                .child(crate::folders::view(s, k, gutter).grow(1.).min_h(0.)),
-        );
-    }
-    let library_header = row()
+    };
+    let mic = microphone_banner(s, k);
+    let editor = crate::editor::banner(s, k);
+    shell(s, k, gutter, width, height)
+        .children((mic.is_some() || editor.is_some()).then(|| {
+            col()
+                .w_full()
+                .max_h(height * 0.42)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("top-banners")
+                        .w_full()
+                        .px(gutter)
+                        .py(space::S2)
+                        .gap(space::S2)
+                        .children(mic)
+                        .children(editor),
+                )
+        }))
+        .child(workspace.w_full().grow(1.).min_h(0.))
+        .child(footer(s, k, gutter, width))
+}
+
+pub(super) fn banner_surface(k: &Kit) -> El {
+    col()
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S2)
+        .fill(k.c.bg_base)
+        .border(1., k.c.border_muted)
+        .radius(8.)
+}
+
+fn microphone_banner(s: &Settings, k: &Kit) -> Option<El> {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    s.microphone_prompt
+        .as_ref()
+        .map(|(token, mode, wallpaper)| {
+            let token = *token;
+            banner_surface(k)
+                .key("microphone-banner")
+                .child(
+                    text("Allow microphone capture for this wallpaper?")
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .live_region(LiveRegion::Polite),
+                )
+                .child(caption(&format!(
+                    "{} · {wallpaper}",
+                    crate::audio_preferences::label(*mode)
+                )))
+                .child(caption(
+                    "This permission lasts for one start only. Pause to stop capture.",
+                ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(space::S2)
+                        .child(button(k, "Cancel", ButtonVariant::Neutral, |s, _| {
+                            s.send(Action::CancelMicrophone)
+                        }))
+                        .child(
+                            Button::new("Confirm microphone & Apply")
+                                .variant(ButtonVariant::Contrast)
+                                .on_press_tx(move |s: &mut Settings, _| {
+                                    s.send(Action::ConfirmMicrophone(token))
+                                })
+                                .build(k)
+                                .key(format!("confirm-microphone:{token}"))
+                                .press_on_return(),
+                        ),
+                )
+        })
+}
+
+fn library_source(s: &Settings, k: &Kit) -> El {
+    SegmentedControl::new(
+        &["Local", "Shadertoy"],
+        Some(usize::from(s.shadertoy.active)),
+    )
+    .label("Library source")
+    .fit()
+    .on_pick(|s: &mut Settings, index, _| crate::shadertoy::switch(s, index == 1))
+    .build(k)
+    .key("library-source")
+}
+
+fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
+    Button::new("Live preview")
+        .variant(ButtonVariant::Neutral)
+        .disabled(s.live_preview.is_none() || s.quiet.blocks_playback() || s.quiet_starting)
+        .pressed(s.live_preview.is_some() && !s.still_only && !s.previews_suppressed())
+        .on_press(|s: &mut Settings| {
+            if !s.quiet.blocks_playback() && !s.quiet_starting {
+                s.still_only = !s.still_only && !s.preview_needs_choice;
+                s.request_preview();
+            }
+        })
+        .build(k)
+        .key("Live preview")
+        .press_on_return()
+}
+
+fn preview_card(s: &Settings, k: &Kit) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let header = row()
         .w_full()
         .items_center()
         .justify_between()
         .flex_wrap()
         .gap(space::S2)
         .child(
-            text("Shader library")
+            text("Shader preview")
                 .role("heading")
-                .font(type_::TITLE)
+                .font(k.ty.body_medium)
                 .color(k.c.text_base),
         )
-        .children(s.live_preview.is_some().then(|| {
-            Button::new("Live preview")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .disabled(s.quiet.blocks_playback() || s.quiet_starting)
-                .pressed(!s.still_only && !s.previews_suppressed())
-                .on_press(|s: &mut Settings| {
-                    if !s.quiet.blocks_playback() && !s.quiet_starting {
-                        s.still_only = !s.still_only && !s.preview_needs_choice;
-                        s.request_preview();
-                    }
-                })
-                .build(k)
-                .key("Live preview")
-                .press_on_return()
-        }));
-    let library = col().gap(space::S2).child(library_header).child(
-        SegmentedControl::new(
-            &["Local", "Shadertoy"],
-            Some(usize::from(s.shadertoy.active)),
-        )
-        .label("Library source")
-        .fit()
-        .on_pick(|s: &mut Settings, index, _| crate::shadertoy::switch(s, index == 1))
-        .build(k)
-        .key("library-source"),
-    );
-    if s.page == Page::Library && s.shadertoy.active {
-        return window.child(
-            s.page
-                .panel()
-                .grow(1.)
-                .min_h(0.)
-                .scroll(ScrollSpec::default())
-                .child(
-                    library
-                        .w_full()
-                        .px(gutter)
-                        .py(space::S3)
-                        .child(crate::shadertoy::view(s, k, width >= LIBRARY_SPLIT_WIDTH))
-                        .child(window_actions(k)),
-                ),
-        );
-    }
-    let mut library = library.child(caption(
-        "Choose a shader. Your wallpaper stays as it is until you apply.",
-    ));
-    if !s.listing.unavailable.is_empty() {
-        library = library.child(caption("Some folders are unavailable. Check Manage folders; the library will retry automatically."));
-    }
+        .child(live_preview_toggle(s, k));
     let bundled_preview = s.tidelines_still.as_ref().filter(|_| {
         !s.previews_suppressed()
             && !s
@@ -1328,45 +1407,21 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .is_some_and(|path| s.listing.tidelines.contains(path))
     });
     let preview = s.preview_image.as_ref().or(bundled_preview);
-    let wide_library = width >= LIBRARY_SPLIT_WIDTH;
-    let confirmed_notice = library_confirmed_notice(s);
-    let use_as_screensaver = || {
-        Button::new("Use as screensaver")
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Large)
-            .disabled(s.available().is_none())
-            .on_press(Settings::use_as_screensaver)
-            .build(k)
-            .key("Use as screensaver")
-            .press_on_return()
-    };
-    let screensaver_status = || {
-        (!s.screensaver_notice.is_empty()).then(|| {
-            caption(&s.screensaver_notice)
-                .key("screensaver-status")
-                .live_region(LiveRegion::Polite)
-        })
-    };
-    let mut viewport = col().min_w(0.).gap(space::S1).child(
-        row()
-            .items_center()
-            .justify_between()
-            .gap(space::S1)
-            .flex_wrap()
-            .child(heading("Shader preview"))
-            .children((!compact).then(|| use_as_screensaver())),
-    );
-    if !compact {
-        viewport = viewport
-            .child(crate::lock_export::library(s, k))
-            .children(screensaver_status());
-    }
+    let mut viewport = col()
+        .key("shader-preview")
+        .min_w(0.)
+        .gap(space::S1)
+        .padding(space::S2)
+        .fill(k.c.bg_base)
+        .border(1., k.c.border_muted)
+        .radius(8.)
+        .child(header);
     viewport = if let Some(still) = preview {
         viewport
             .child(
                 rune::el()
                     .w_full()
-                    .max_w(384.)
+                    .max_w(272.)
                     .aspect_ratio(16. / 9.)
                     .pixels_fit(still, rune::SurfaceFit::Fit),
             )
@@ -1377,7 +1432,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         viewport.child(
             col()
                 .w_full()
-                .max_w(384.)
+                .max_w(272.)
                 .aspect_ratio(16. / 9.)
                 .fill(k.c.bg_base)
                 .padding(space::S3)
@@ -1388,26 +1443,83 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 })),
         )
     };
-    if compact {
-        // Large text can put the preview below the fold if the two export
-        // actions wrap above it. Keep their focus order and move them below.
-        viewport = viewport
-            .child(row().flex_wrap().child(use_as_screensaver()))
-            .child(crate::lock_export::library(s, k))
-            .children(screensaver_status());
-    }
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
-    if let Some(notice) = &confirmed_notice {
+    if let Some(notice) = &library_confirmed_notice(s) {
         viewport = viewport.child(
             caption(notice)
                 .key("library-confirmed-shader")
                 .live_region(LiveRegion::Polite),
         );
     }
+    viewport
+}
+
+fn shader_label<'a>(s: &'a Settings, path: &'a std::path::Path) -> &'a str {
+    s.listing
+        .labels
+        .get(path)
+        .map(String::as_str)
+        .unwrap_or_else(|| name(path))
+}
+
+fn library(s: &Settings, k: &Kit, wide: bool) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let query = s.library_search.text.trim().to_lowercase();
+    let mut library = col()
+        .key("shader-library")
+        .min_w(0.)
+        .gap(space::S2)
+        .child(library_source(s, k))
+        .child(
+            row()
+                .gap(space::S2)
+                .items_center()
+                .child(
+                    TextInput::new(&s.library_search)
+                        .label("Search shaders")
+                        .placeholder("Search shaders…")
+                        .on_edit(|s: &mut Settings| &mut s.library_search)
+                        .on_change(|_: &mut Settings, tx| tx.scroll_to_y("shader-list", 0.))
+                        .build(k)
+                        .key("library-search")
+                        .grow(1.)
+                        .min_w(0.),
+                )
+                .children((!s.library_search.text.is_empty()).then(|| {
+                    compact_button(k, "Clear", |s, tx| {
+                        s.library_search = rune::TextEdit::default();
+                        tx.scroll_to_y("shader-list", 0.);
+                        tx.focus("library-search", true);
+                    })
+                    .key("clear-library-search")
+                })),
+        );
+    if !s.listing.unavailable.is_empty() {
+        library = library.child(caption("Some folders are unavailable. Check Manage folders; the library will retry automatically."));
+    }
     let mut shader_list = col().min_w(0.).gap(space::S1);
-    if s.listing.files.is_empty() {
+    let mut files = s
+        .listing
+        .picker_files()
+        .filter(|path| {
+            shader_label(s, path).to_lowercase().contains(&query)
+                || path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query))
+        })
+        .peekable();
+    if files.peek().is_none() && !query.is_empty() {
+        shader_list = shader_list.child(
+            caption(&format!(
+                "No shaders match \"{}\"",
+                s.library_search.text.trim()
+            ))
+            .key("library-search-empty")
+            .live_region(LiveRegion::Polite),
+        );
+    } else if files.peek().is_none() {
         shader_list = shader_list.child(
             text(format!(
                 "Add .glsl or .ptbundle files to {}. They will appear here.",
@@ -1418,110 +1530,66 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .color(k.c.text_base),
         );
     }
-    for path in s.listing.picker_files() {
+    for path in files {
         let selected = s.draft.as_ref().or(s.confirmed_shader.as_ref()) == Some(path);
         let chosen = path.clone();
         shader_list = shader_list.child(
-            Button::new(
-                s.listing
-                    .labels
-                    .get(path)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| name(path)),
-            )
-            .control_size(ControlSize::Large)
-            .variant(if selected {
-                ButtonVariant::Neutral
-            } else {
-                ButtonVariant::GhostMuted
-            })
-            .pressed(selected)
-            .on_press_tx(move |s: &mut Settings, tx| {
-                crate::editor::select(s, tx, chosen.clone());
-            })
-            .build(k)
-            .w_full()
-            .justify_start()
-            .key(path.to_string_lossy().into_owned())
-            .press_on_return(),
+            Button::new(shader_label(s, path))
+                .variant(if selected {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .pressed(selected)
+                .on_press_tx(move |s: &mut Settings, tx| {
+                    crate::editor::select(s, tx, chosen.clone());
+                })
+                .build(k)
+                .w_full()
+                .justify_start()
+                .key(path.to_string_lossy().into_owned())
+                .press_on_return(),
         );
     }
-    // Bound the list even with many watched shaders. The preview and editor
-    // stay reachable without scrolling past every file.
-    let shader_list = col()
+    let list = col()
+        .key("shader-list")
         .min_w(0.)
-        .max_h(260.)
         .scroll(ScrollSpec::default())
         .child(shader_list.w_full());
-    let picker = col()
-        .min_w(0.)
-        .gap(space::S1)
-        .child(shader_list)
-        .children(crate::shader_preferences::view(s, k))
-        .children(crate::audio_editor::item_view(s, k));
-    library = library.child(if wide_library {
-        row()
-            .w_full()
-            .items_start()
-            .gap(space::S3)
-            .child(picker.grow(1.))
-            .child(viewport.grow(1.))
+    library = library.child(if wide {
+        list.grow(1.).min_h(0.)
     } else {
-        col()
-            .w_full()
-            .gap(space::S3)
-            .child(picker.w_full())
-            .child(viewport.w_full())
+        list.max_h(220.)
     });
     let mut library_actions = row().gap(space::S2).flex_wrap();
     if !s.editor.open || (s.editor.is_copy() && !s.editor.dirty()) {
-        library_actions =
-            library_actions.child(button(k, "New Shader", ButtonVariant::Neutral, |s, tx| {
-                s.copy_request = None;
-                s.copy_notice.clear();
-                s.saved_shader_notice.clear();
-                s.editor.begin_new();
-                s.sync_live_preview();
-                tx.focus("shader-name", true);
-                tx.scroll_into_view("shader-name");
-            }));
-    }
-    if s.available().is_some_and(|p| !crate::bundle::path(p)) {
-        if !s.editor.open || (s.editor.is_copy() && !s.editor.dirty()) {
-            library_actions =
-                library_actions.child(button(k, "Edit Shader", ButtonVariant::Neutral, |s, tx| {
-                    if s.editor.open {
-                        tx.focus("shader-source", true);
-                        tx.scroll_into_view("shader-source");
-                    } else {
-                        s.sync_editor(true);
-                    }
-                }));
-        }
-    }
-    library_actions = library_actions.child(button(
-        k,
-        "Manage folders",
-        ButtonVariant::Neutral,
-        |s, tx| {
+        library_actions = library_actions.child(compact_button(k, "New Shader", |s, tx| {
             s.copy_request = None;
             s.copy_notice.clear();
-            s.folders.open = true;
+            s.saved_shader_notice.clear();
+            s.editor.begin_new();
             s.sync_live_preview();
-            tx.focus("choose-folder", true);
-        },
-    ));
-    library_actions = library_actions.child(button(
+            tx.focus("shader-name", true);
+            tx.scroll_into_view("shader-name");
+        }));
+    }
+    library_actions = library_actions.child(compact_button(k, "Manage folders", |s, tx| {
+        s.copy_request = None;
+        s.copy_focus = false;
+        s.copy_notice.clear();
+        s.folders.open = true;
+        s.sync_live_preview();
+        tx.focus("choose-folder", true);
+    }));
+    library_actions = library_actions.child(compact_button(
         k,
         "Open in file browser",
-        ButtonVariant::Neutral,
         crate::folders::open_in_file_browser,
     ));
     if crate::editor::can_move(s) {
-        library_actions = library_actions.child(button(
+        library_actions = library_actions.child(compact_button(
             k,
             "Move to .deleted",
-            ButtonVariant::Neutral,
             crate::editor::confirm_move,
         ));
     }
@@ -1536,15 +1604,22 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     if !s.saved_shader_notice.is_empty() {
         library = library.child(caption(&s.saved_shader_notice).live_region(LiveRegion::Polite));
     }
-    if s.editor.open {
-        // Keep the code field short enough to reveal above the footer. Height
-        // is in zoomed points, so this also covers enlarged text.
-        let reserved = if compact { 132. } else { 226. };
-        let source_height = (height - reserved).clamp(84., 256.);
-        library = library.child(crate::editor::view(s, k, source_height));
-    }
+    library
+}
+
+fn compact_button(k: &Kit, label: &str, act: fn(&mut Settings, &mut Tx)) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .on_press_tx(act)
+        .build(k)
+        .key(label)
+        .press_on_return()
+}
+
+fn brightness(s: &Settings, k: &Kit) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let mut brightness = col().w_full().gap(space::S1).child(
-        button(k, "Wallpaper brightness", ButtonVariant::Neutral, |s, _| {
+        compact_button(k, "Wallpaper brightness", |s, _| {
             s.brightness_open = !s.brightness_open
         })
         .expanded(s.brightness_open),
@@ -1582,27 +1657,12 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     )),
             );
     }
-    let draft = s
-        .draft
-        .as_ref()
-        .map(|p| {
-            s.listing
-                .labels
-                .get(p)
-                .map(String::as_str)
-                .unwrap_or_else(|| name(p))
-        })
-        .or_else(|| s.confirmed_shader.as_deref().map(name))
-        .unwrap_or("None");
-    let mut actions = row().gap(space::S2).flex_wrap();
-    if s.retry && !s.quiet.blocks_playback() {
-        actions = actions.child(button(k, "Retry", ButtonVariant::Neutral, |s, _| {
-            s.send(Action::Retry)
-        }));
-    }
-    let window_actions = window_actions(k);
-    let section = || col().w_full().gap(space::S1);
-    let mut startup = section().child(heading("Startup"));
+    brightness
+}
+
+fn startup(s: &Settings, k: &Kit) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let mut startup = col().w_full().gap(space::S1);
     if s.login.managed_tray {
         startup = startup.child(caption(crate::login::MANAGED_TRAY_NOTICE));
     }
@@ -1626,7 +1686,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .press_on_return(),
         );
     }
-    let startup = startup
+    startup
         .child(
             text(&s.login_notice)
                 .wrap()
@@ -1650,28 +1710,138 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             Quiet::Unavailable => {
                 "Quiet mode status is unavailable. Wallpaper and previews won’t start."
             }
-        }));
-    let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
-        .child(crate::displays::view(s, k))
-        .child(crate::screensaver_settings::view(s, k))
-        .child(crate::lock_export::settings(s, k))
-        .child(brightness)
-        .children(s.supports_wallpaper_audio.then(|| section().child(heading("Audio")).child(audio_controls(s, k))
-            .child(caption("System playback monitors output audio. Microphone and System + Microphone require explicit confirmation on each start or restore."))))
-        .child(startup);
-    let content = if s.page == Page::Library {
-        library.w_full().min_w(0.).px(gutter).py(space::S3)
+        }))
+}
+
+fn fold(
+    k: &Kit,
+    label: &str,
+    open: bool,
+    summary: &str,
+    toggle: fn(&mut Settings, &mut Tx),
+    body: impl FnOnce() -> El,
+) -> El {
+    let header = if open {
+        format!("-  {label}")
     } else {
-        options.w_full()
+        format!("+  {label} · {summary}")
     };
-    let scroll = || {
-        s.page
-            .panel()
-            .grow(1.)
-            .min_h(0.)
-            .scroll(ScrollSpec::default())
-            .child(content)
+    col()
+        .w_full()
+        .min_w(0.)
+        .gap(space::S1)
+        .child(
+            compact_button(k, &header, toggle)
+                .key(label)
+                .label(label)
+                .description(if open { "" } else { summary })
+                .expanded(open)
+                .w_full()
+                .justify_start(),
+        )
+        .children(open.then(body))
+}
+
+fn details(s: &Settings, k: &Kit, height: f32) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let hardware = || {
+        col()
+            .gap(space::S1)
+            .child(crate::displays::view(s, k))
+            .child(brightness(s, k))
     };
+    let audio = || {
+        col().gap(space::S1)
+            .children(s.supports_wallpaper_audio.then(|| audio_controls(s, k)))
+            .children((s.supports_wallpaper_audio && s.audio != AudioMode::Off).then(|| {
+                caption("Playback monitors system output. Microphone requires confirmation each time wallpaper starts.")
+            }))
+            .children(crate::shader_preferences::view(s, k))
+            .children(crate::audio_editor::item_view(s, k))
+    };
+    let editor = || {
+        if s.editor.open {
+            crate::editor::view(s, k, (height - 226.).clamp(84., 256.))
+        } else {
+            caption(&s.copy_notice)
+        }
+    };
+    let screensaver = || {
+        col()
+            .gap(space::S2)
+            .child(
+                compact_button(k, "Use as screensaver", |s, _| s.use_as_screensaver())
+                    .disabled(s.available().is_none()),
+            )
+            .children((!s.screensaver_notice.is_empty()).then(|| {
+                caption(&s.screensaver_notice)
+                    .key("screensaver-status")
+                    .live_region(LiveRegion::Polite)
+            }))
+            .child(crate::screensaver_settings::view(s, k))
+            .child(crate::lock_export::library(s, k))
+            .child(crate::lock_export::settings(s, k))
+    };
+    col()
+        .w_full()
+        .min_w(0.)
+        .gap(space::S2)
+        .child(preview_card(s, k))
+        .child(fold(
+            k,
+            "Hardware & Displays",
+            s.folds.hardware,
+            s.output
+                .as_ref()
+                .map_or("Choose displays", DisplayTarget::label),
+            |s, _| s.folds.hardware = !s.folds.hardware,
+            hardware,
+        ))
+        .child(fold(
+            k,
+            "Shader & Audio",
+            s.folds.audio,
+            if s.supports_wallpaper_audio {
+                crate::audio_preferences::label(s.audio)
+            } else {
+                "Shader preferences"
+            },
+            |s, _| s.folds.audio = !s.folds.audio,
+            audio,
+        ))
+        .child(fold(
+            k,
+            "Code Editor",
+            s.editor.open || s.copy_focus,
+            "GLSL source",
+            crate::editor::toggle,
+            editor,
+        ))
+        .child(fold(
+            k,
+            "Screensaver & Lock Screen",
+            s.folds.screensaver,
+            "Idle and still export",
+            |s, _| s.folds.screensaver = !s.folds.screensaver,
+            screensaver,
+        ))
+        .child(fold(
+            k,
+            "App & Startup",
+            s.folds.startup,
+            if s.quiet.blocks_playback() {
+                "Quiet mode"
+            } else {
+                "Tray and Quiet mode"
+            },
+            |s, _| s.folds.startup = !s.folds.startup,
+            || startup(s, k),
+        ))
+}
+
+fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let draft = s.selected().map_or("None", |p| shader_label(s, p));
     let target = s.output.as_ref().map_or("None", DisplayTarget::label);
     let audio_summary = if s.supports_wallpaper_audio {
         format!(
@@ -1686,7 +1856,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .child(
             text(format!("Draft: {draft}"))
                 .wrap()
-                .font(type_::TITLE)
+                .font(k.ty.body_medium)
                 .color(k.c.text_base),
         )
         .child(caption(&format!(
@@ -1699,15 +1869,10 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             missing.display()
         )));
     }
-    if s.confirmed_shader.is_some() {
-        draft = draft.child(caption(
-            "Using the saved shader. Choose a shader in Library to switch.",
-        ));
-    }
     let current = col()
         .gap(space::S1)
         .child(
-            heading(if let Some(mode) = s.live_microphone() {
+            text(if let Some(mode) = s.live_microphone() {
                 if mode == AudioMode::Microphone {
                     "Running: Microphone capture requested"
                 } else {
@@ -1722,6 +1887,8 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     Playback::Idle => "Wallpaper status",
                 }
             })
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
             .wrap()
             .live_region(LiveRegion::Polite),
         )
@@ -1749,48 +1916,191 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     } else {
         col().w_full().gap(space::S2).child(draft).child(current)
     };
-    let footer = col().w_full().px(gutter).py(space::S3).gap(space::S2)
-        .fill(k.c.bg_base).border_sides([1.,0.,0.,0.],k.c.border_muted)
-        .child(summary)
-        .child(caption("Display, audio or brightness changes restart the renderer and may briefly interrupt the wallpaper."));
     let controls = row()
-        .w_full()
-        .justify_between()
+        .justify_end()
         .gap(space::S2)
         .flex_wrap()
-        .child(actions)
-        .child(window_actions);
-    // Keep a tall summary from covering focused fields in a small viewport.
-    // Apply stays in the toolbar while the page below it scrolls.
-    if compact && s.page == Page::Library && preview.is_some() && height >= 260. {
-        // At enlarged text sizes scroll the tall summary, not the action row.
-        window.child(scroll().child(footer)).child(
-            controls
-                .px(gutter)
-                .py(space::S2)
-                .fill(k.c.bg_base)
-                .border_sides([1., 0., 0., 0.], k.c.border_muted),
+        .children(
+            (s.retry && !s.quiet.blocks_playback())
+                .then(|| compact_button(k, "Retry", |s, _| s.send(Action::Retry))),
         )
-    } else if compact {
-        window.child(scroll().child(footer.child(controls)))
+        .child(window_actions(k));
+    let footer = col()
+        .w_full()
+        .px(gutter)
+        .py(space::S1)
+        .gap(space::S1)
+        .fill(k.c.bg_base)
+        .border_sides([1., 0., 0., 0.], k.c.border_muted);
+    if width >= 800. {
+        footer.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(space::S3)
+                .child(summary.grow(1.).min_w(0.))
+                .child(controls),
+        )
     } else {
-        window.child(scroll()).child(footer.child(controls))
+        footer.child(summary).child(controls.w_full())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn press(rt: &mut rune::Runtime<Settings>, key: rune::Key) {
+        rt.key(rune::KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+    }
+
+    fn click(rt: &mut rune::Runtime<Settings>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+    }
+
     #[test]
-    fn microphone_stop_is_in_every_page_accessibility_tree() {
-        for (page, folders, online) in [
-            (Page::Library, false, false),
-            (Page::Library, true, false),
-            (Page::Library, false, true),
-            (Page::Settings, false, false),
+    fn wide_default_workspace_exposes_displays_and_audio_without_scrolling() {
+        let s = Settings {
+            output: Some(DisplayTarget::Named("HEADLESS-1".into())),
+            outputs: vec!["HEADLESS-1".into(), "HEADLESS-2".into()],
+            supports_wallpaper_audio: true,
+            preview_enabled: true,
+            window_open: true,
+            preview_notice: "Starting silent live preview…".into(),
+            status: "Idle. Choose a shader and apply.".into(),
+            ..Default::default()
+        };
+        // Leave room for the window decorations in the 900×650 Sway fixture.
+        let mut rt = rune::Runtime::new(s, view, (900., 610.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("library-search").unwrap().0 < rt.find("shader-preview").unwrap().0);
+        click(&mut rt, "display-policy:all");
+        assert_eq!(rt.state.output, Some(DisplayTarget::All));
+        click(&mut rt, "display-choice:HEADLESS-2");
+        assert_eq!(
+            rt.state.output,
+            Some(DisplayTarget::Named("HEADLESS-2".into()))
+        );
+        click(&mut rt, "audio-choice:System playback");
+        assert_eq!(rt.state.audio, AudioMode::SystemPlayback);
+        assert!(rt.find("shader-source").is_none());
+        assert!(rt.find("screensaver-now").is_none());
+        assert!(rt.find("quiet-mode").is_none());
+    }
+
+    #[test]
+    fn compact_workspace_keeps_footer_reachable_with_a_microphone_banner() {
+        let s = Settings {
+            supports_wallpaper_audio: true,
+            microphone_prompt: Some((7, AudioMode::Microphone, "music on DP-1".into())),
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(s, view, (540., 350.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        for key in [
+            "Cancel",
+            "confirm-microphone:7",
+            "library-search",
+            "renderer-status",
+            "Hide settings",
+            "Quit Papertoy Desktop",
+        ] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(x > 0. && x < 540. && y > 0. && y < 350., "{key}: {x}, {y}");
+        }
+        assert!(rt.find("shader-preview").unwrap().1 > rt.find("library-search").unwrap().1);
+    }
+
+    #[test]
+    fn library_search_filters_live_by_label_and_filename_and_can_clear() {
+        let a = PathBuf::from("/a/raw.GLSL");
+        let b = PathBuf::from("/b/other.glsl");
+        let mut s = Settings::default();
+        s.refresh(Arc::new(Listing {
+            files: vec![a.clone(), b.clone()],
+            labels: [(a.clone(), "Northern Lights".into())].into(),
+            ..Default::default()
+        }));
+        let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("shader-source").is_none());
+        click(&mut rt, "library-search");
+        rt.paste("nORTHERN");
+        rt.frame(0.);
+        assert!(rt.find(a.to_str().unwrap()).is_some());
+        assert!(rt.find(b.to_str().unwrap()).is_none());
+        click(&mut rt, "clear-library-search");
+        assert!(rt.find(b.to_str().unwrap()).is_some());
+        rt.paste("RAW.glsl");
+        rt.frame(0.);
+        assert!(rt.find(a.to_str().unwrap()).is_some());
+        assert!(rt.find(b.to_str().unwrap()).is_none());
+        click(&mut rt, "clear-library-search");
+        rt.paste("absent");
+        rt.frame(0.);
+        assert!(rt.find(a.to_str().unwrap()).is_none());
+        assert!(rt.find(b.to_str().unwrap()).is_none());
+        assert!(rt.find("library-search-empty").is_some());
+        click(&mut rt, "clear-library-search");
+        assert!(rt.find("library-search-empty").is_none());
+        click(&mut rt, b.to_str().unwrap());
+        assert_eq!(rt.state.draft, Some(b));
+        assert!(!rt.state.editor.open);
+        assert!(rt.find("unsaved-edits-banner").is_none());
+    }
+
+    #[test]
+    fn enabling_audio_defaults_to_pulse_zoom_but_respects_explicit_recipes_and_responses() {
+        let mut rt = rune::Runtime::new(
+            Settings::default(),
+            |s, _| audio_controls(s, crate::appearance::kit(true, false)),
+            (800., 600.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, "audio-choice:System playback");
+        assert_eq!(rt.state.recipe, AudioRecipe::PulseZoom);
+        click(&mut rt, "recipe-choice:Shader only");
+        click(&mut rt, "audio-choice:Microphone");
+        assert_eq!(rt.state.recipe, AudioRecipe::ShaderOnly);
+        click(&mut rt, "recipe-choice:Soft Glow");
+        click(&mut rt, "audio-choice:System + Microphone");
+        assert_eq!(rt.state.recipe, AudioRecipe::SoftGlow);
+        click(&mut rt, "audio-choice:Off");
+        assert_eq!(rt.state.recipe, AudioRecipe::ShaderOnly);
+        for controls in [
+            papertoy_profile_store::AudioControls {
+                time_reactive: true,
+                ..Default::default()
+            },
+            papertoy_profile_store::AudioControls {
+                visual_reactive: true,
+                ..Default::default()
+            },
+            papertoy_profile_store::AudioControls {
+                bind_audio_channel0: true,
+                ..Default::default()
+            },
         ] {
             let mut s = Settings {
-                page,
+                audio_draft: controls.into(),
+                ..Default::default()
+            };
+            s.set_audio_mode(AudioMode::SystemPlayback);
+            assert_eq!(s.recipe, AudioRecipe::ShaderOnly);
+        }
+    }
+    #[test]
+    fn microphone_stop_is_in_every_workspace_accessibility_tree() {
+        for (folders, online) in [(false, false), (true, false), (false, true)] {
+            let mut s = Settings {
                 playback: Playback::Running,
                 running_audio: Some(AudioMode::SystemAndMicrophone),
                 ..Default::default()
@@ -1800,6 +2110,8 @@ mod tests {
             let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
             rt.frame(0.);
             assert!(rt.find("playback").is_some());
+            assert!(rt.find("renderer-status").is_some());
+            assert_eq!(rt.find("Apply wallpaper").is_none(), folders || online);
             assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.label()
                 == Some(
                     "System + Microphone capture requested. Stop microphone & pause wallpaper"
@@ -1858,36 +2170,54 @@ mod tests {
     }
     #[test]
     fn microphone_prompt_requires_a_distinct_keyboard_action() {
-        use rune::{Env, Key, KeyEvent, Runtime};
-        for confirm in [false, true] {
+        use rune::{Env, Key, Runtime};
+        for target in ["playback", "Cancel", "confirm-microphone:7"] {
             let (worker, jobs) = std::sync::mpsc::sync_channel(1);
             let s = Settings {
                 worker: Some(worker),
                 generation: 7,
+                playback: Playback::Running,
+                running_audio: Some(AudioMode::Microphone),
                 microphone_prompt: Some((7, AudioMode::Microphone, "music on DP-1".into())),
                 ..Default::default()
             };
             let mut rt = Runtime::new(s, view, (760., 600.), Env::new(true, 1.));
             rt.frame(0.);
-            let mut press = |key| {
-                rt.key(KeyEvent {
-                    key,
-                    mods: Default::default(),
-                });
-                rt.frame(0.);
-            };
-            press(Key::Tab);
-            if confirm {
-                press(Key::Tab);
+            for key in [
+                "settings",
+                "microphone-banner",
+                "playback",
+                "library-search",
+                "renderer-status",
+            ] {
+                assert!(rt.find(key).is_some(), "missing {key}");
             }
+            assert!(rt.find("Apply wallpaper").is_none());
+            press(&mut rt, Key::Enter);
+            assert!(
+                jobs.try_recv().is_err(),
+                "unfocused Return must not confirm"
+            );
+            assert!(rt.state.microphone_prompt.is_some());
+            press(&mut rt, Key::Tab);
+            assert_eq!(rt.presented_focus_key(), Some("playback"));
+            if target != "playback" {
+                press(&mut rt, Key::Tab);
+                assert_eq!(rt.presented_focus_key(), Some("Cancel"));
+                if target == "confirm-microphone:7" {
+                    press(&mut rt, Key::Tab);
+                }
+            }
+            assert_eq!(rt.presented_focus_key(), Some(target));
             assert!(jobs.try_recv().is_err());
-            press(Key::Enter);
+            press(&mut rt, Key::Enter);
             let Job(8, action, 0) = jobs.try_recv().unwrap() else {
                 panic!()
             };
             assert!(match action {
-                Action::ConfirmMicrophone(7) => confirm,
-                Action::CancelMicrophone => !confirm,
+                Action::ConfirmMicrophone(7) => target == "confirm-microphone:7",
+                Action::CancelMicrophone => target == "Cancel",
+                Action::Pause => target == "playback",
                 _ => false,
             });
             assert!(rt.state.microphone_prompt.is_none());
@@ -2117,7 +2447,7 @@ mod tests {
         assert!(s.copy_notice.contains("Read-only") && !s.editor.open && rx.try_recv().is_err());
     }
     #[test]
-    fn automatic_editor_loads_only_the_current_selection() {
+    fn collapsed_editor_prefetch_never_opens_and_ignores_old_selection() {
         let root = tempfile::tempdir().unwrap();
         let a = root.path().join("A.glsl");
         let b = root.path().join("B.glsl");
@@ -2137,7 +2467,7 @@ mod tests {
         let Command::EditCopy(old) = rx.try_recv().unwrap() else {
             panic!("expected the automatic source request")
         };
-        s.choose_shader(b.clone());
+        crate::editor::select(&mut s, &mut Tx::default(), b.clone());
         let Command::EditCopy(current) = rx.try_recv().unwrap() else {
             panic!("expected the source request for the new selection")
         };
@@ -2155,7 +2485,11 @@ mod tests {
             crate::shader_files::read(root.path(), &b),
         );
         assert!(s.editor.matches(&b));
+        assert!(!s.editor.open);
+        assert!(crate::editor::banner(&s, crate::appearance::kit(true, false)).is_none());
         assert!(!s.editor.dirty());
+        s.sync_editor(true);
+        assert!(s.editor.open);
     }
 
     #[test]

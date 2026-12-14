@@ -4,12 +4,20 @@ use crate::{
     preference_store::{PreferenceStore, Preferences},
     render_preferences::source_key,
 };
-use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe};
+use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe, AudioVisualStyle};
 pub const MODES: [(&str, AudioMode); 4] = [
     ("Off", AudioMode::Off),
     ("System playback", AudioMode::SystemPlayback),
     ("Microphone", AudioMode::Microphone),
     ("System + Microphone", AudioMode::SystemAndMicrophone),
+];
+pub const RECIPES: [(&str, AudioRecipe); 6] = [
+    ("Shader only", AudioRecipe::ShaderOnly),
+    ("Soft Glow", AudioRecipe::SoftGlow),
+    ("Pulse Zoom", AudioRecipe::PulseZoom),
+    ("Heat Shift", AudioRecipe::HeatShift),
+    ("Impact Flash", AudioRecipe::ImpactFlash),
+    ("Shock Ring", AudioRecipe::ShockRing),
 ];
 pub fn label(mode: AudioMode) -> &'static str {
     MODES.into_iter().find(|(_, m)| *m == mode).unwrap().0
@@ -35,6 +43,10 @@ pub struct Override {
     pub visual_reactive: Option<bool>,
     pub visual_strength_percent: Option<u16>,
     pub recipe_strength_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_style: Option<AudioVisualStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_audio_channel0: Option<bool>,
 }
 
 impl Override {
@@ -51,6 +63,8 @@ impl Override {
             recipe_strength_percent: self
                 .recipe_strength_percent
                 .unwrap_or(base.recipe_strength_percent),
+            visual_style: self.visual_style.unwrap_or(base.visual_style),
+            bind_audio_channel0: self.bind_audio_channel0.unwrap_or(base.bind_audio_channel0),
         }
     }
 }
@@ -63,7 +77,7 @@ pub fn resolve(global: Global, item: Override) -> (AudioMode, AudioRecipe, Audio
     }
     let recipe = item.recipe.unwrap_or(global.recipe);
     let mut controls = item.merge(global.controls);
-    if recipe != AudioRecipe::SoftGlow {
+    if recipe == AudioRecipe::ShaderOnly {
         controls.recipe_strength_percent = defaults.recipe_strength_percent;
     }
     if !controls.time_reactive {
@@ -71,6 +85,7 @@ pub fn resolve(global: Global, item: Override) -> (AudioMode, AudioRecipe, Audio
     }
     if !controls.visual_reactive {
         controls.visual_strength_percent = defaults.visual_strength_percent;
+        controls.visual_style = defaults.visual_style;
     }
     (audio, recipe, controls)
 }
@@ -205,6 +220,7 @@ mod tests {
                 visual_reactive: false,
                 visual_strength_percent: 350,
                 recipe_strength_percent: 43,
+                ..Default::default()
             },
         };
         store.save_global(global).unwrap();
@@ -299,6 +315,44 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn visual_style_and_channel_binding_persist_and_merge_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile");
+        let path = Path::new("/music.glsl");
+        let global = Global {
+            audio: AudioMode::SystemPlayback,
+            recipe: AudioRecipe::ShockRing,
+            controls: AudioControls {
+                visual_style: AudioVisualStyle::Heat,
+                bind_audio_channel0: true,
+                recipe_strength_percent: 23,
+                ..Default::default()
+            },
+        };
+        let item = Override {
+            visual_reactive: Some(true),
+            visual_style: Some(AudioVisualStyle::Drift),
+            bind_audio_channel0: Some(false),
+            ..Default::default()
+        };
+        Store::load(&dir)
+            .save_with_item(global, path, item)
+            .unwrap();
+        let store = Store::load(&dir);
+        let global = store.global().unwrap();
+        assert_eq!(global.controls.visual_style, AudioVisualStyle::Heat);
+        assert_eq!(store.item(path), item);
+        let (mode, recipe, controls) = resolve(global, store.item(path));
+        assert_eq!(controls.visual_style, AudioVisualStyle::Drift);
+        assert!(!controls.bind_audio_channel0);
+        assert_eq!(controls.recipe_strength_percent, 23);
+        controls.validate(mode, recipe).unwrap();
+        let (_, _, dormant) = resolve(global, Override::default());
+        assert_eq!(dormant.visual_style, AudioVisualStyle::Blend);
+        assert!(dormant.bind_audio_channel0);
+    }
+
     #[test]
     fn invalid_preferences_are_not_silently_overwritten() {
         let tmp = tempfile::tempdir().unwrap();

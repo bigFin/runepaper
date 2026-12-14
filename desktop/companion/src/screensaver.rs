@@ -15,7 +15,8 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
+    sync::{Arc, Mutex},
 };
 
 pub const SNAPSHOT: &str = "screensaver.glsl";
@@ -296,6 +297,37 @@ struct Prepared {
     args: Vec<OsString>,
 }
 
+fn prepare_renderer(
+    opts: Options,
+    dir: Option<&File>,
+    quiet_file: Option<File>,
+    manual: bool,
+) -> io::Result<Prepared> {
+    let (file, key) = selection(dir, &opts.fallback)?;
+    let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
+    let render = dir.map_or(defaults, |dir| {
+        crate::render_preferences::screensaver_from_dir(dir, key.as_deref()).unwrap_or_else(|error| {
+            eprintln!("PaperToy screensaver: Cannot read render preferences: {error}. Using built-in screensaver defaults.");
+            defaults
+        })
+    });
+    let shader = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let mut args = renderer_args(opts.outputs, render, OsStr::new(&shader));
+    if manual {
+        args.insert(1, "--dismiss-on-input".into());
+    }
+    if is_bundle(&file)? {
+        args.insert(args.len() - 1, "--bundle".into());
+    }
+    Ok(Prepared {
+        renderer: opts.renderer,
+        quiet_profile: quiet::profile_path(&opts.dir),
+        file,
+        quiet_file,
+        args,
+    })
+}
+
 fn prepare(
     opts: Options,
     runtime: Option<OsString>,
@@ -314,28 +346,7 @@ fn prepare(
     if !enabled_in(dir.as_ref())? {
         return Ok(None);
     }
-    let (file, key) = selection(dir.as_ref(), &opts.fallback)?;
-    let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
-    let render = dir.as_ref().map_or(defaults, |dir| {
-        crate::render_preferences::screensaver_from_dir(dir, key.as_deref()).unwrap_or_else(
-            |error| {
-                eprintln!("PaperToy screensaver: Cannot read render preferences: {error}. Using built-in screensaver defaults.");
-                defaults
-            },
-        )
-    });
-    let shader = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let mut args = renderer_args(opts.outputs, render, OsStr::new(&shader));
-    if is_bundle(&file)? {
-        args.insert(args.len() - 1, "--bundle".into());
-    }
-    Ok(Some(Prepared {
-        renderer: opts.renderer,
-        quiet_profile: quiet::profile_path(&opts.dir),
-        file,
-        quiet_file,
-        args,
-    }))
+    prepare_renderer(opts, dir.as_ref(), quiet_file, false).map(Some)
 }
 
 pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -354,30 +365,149 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     else {
         return Ok(());
     };
-    let fd = prepared.file.as_raw_fd();
-    let quiet_fd = prepared.quiet_file.as_ref().map(AsRawFd::as_raw_fd);
-    let mut cmd = Command::new(prepared.renderer);
-    cmd.env_remove("PAPERTOY_MANAGED")
-        // Keep checking the configured path even if it didn't exist at
-        // launch. The original OFF inode cannot be recycled while held open.
-        .arg("--internal-quiet-profile")
-        .arg(prepared.quiet_profile)
-        .arg("--internal-quiet-baseline")
-        .arg(quiet_fd.map_or_else(|| "absent".into(), |fd| fd.to_string()))
-        .args(prepared.args);
-    // SAFETY: fcntl is async-signal-safe and both read-only FDs remain
-    // owned across exec. No filename lookup can race the selected shader.
-    unsafe {
-        cmd.pre_exec(move || {
-            for fd in [Some(fd), quiet_fd].into_iter().flatten() {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+    Err(prepared.command().exec())
+}
+
+impl Prepared {
+    fn command(&self) -> Command {
+        let fd = self.file.as_raw_fd();
+        let quiet_fd = self.quiet_file.as_ref().map(AsRawFd::as_raw_fd);
+        let mut cmd = Command::new(&self.renderer);
+        cmd.env_remove("PAPERTOY_MANAGED")
+            // Keep checking the configured path even if it didn't exist at
+            // launch. The original OFF inode cannot be recycled while held open.
+            .arg("--internal-quiet-profile")
+            .arg(&self.quiet_profile)
+            .arg("--internal-quiet-baseline")
+            .arg(quiet_fd.map_or_else(|| "absent".into(), |fd| fd.to_string()))
+            .args(&self.args);
+        // SAFETY: fcntl is async-signal-safe and both read-only FDs remain
+        // owned across exec. No filename lookup can race the selected shader.
+        unsafe {
+            cmd.pre_exec(move || {
+                for fd in [Some(fd), quiet_fd].into_iter().flatten() {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        cmd
+    }
+}
+
+pub(super) const MANUAL_QUIET_NOTICE: &str = "Turn off Quiet mode before starting the screensaver.";
+
+#[derive(Clone, Default)]
+pub(super) struct Manual(Arc<Mutex<ManualProcess>>);
+
+#[derive(Default)]
+struct ManualProcess {
+    child: Option<Child>,
+    closed: bool,
+}
+
+impl Manual {
+    pub fn start(
+        &self,
+        renderer: &Path,
+        path: &Path,
+        outputs: Vec<String>,
+    ) -> Result<String, String> {
+        self.stop();
+        let start = || -> io::Result<Option<Prepared>> {
+            let dir = open_profile(path)?;
+            let (quiet, quiet_file) = quiet::snapshot_in(dir.as_ref())?;
+            if quiet.enabled {
+                return Ok(None);
+            }
+            // PaperToy 0d27429 only permits --all-displays in managed wallpaper
+            // mode. A screensaver must name each current connector as an overlay.
+            if outputs.is_empty() || outputs.iter().any(|name| !crate::wire::valid_output(name)) {
+                return Err(io::Error::other("no usable display connectors"));
+            }
+            let examples = crate::catalog::EXAMPLES
+                .unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/examples"));
+            let opts = Options {
+                renderer: renderer.into(),
+                dir: path.into(),
+                fallback: Path::new(examples).join("Tidelines.glsl"),
+                outputs: outputs.into_iter().collect(),
+            };
+            prepare_renderer(opts, dir.as_ref(), quiet_file, true).map(Some)
+        };
+        let error = |e: io::Error| format!("Could not start screensaver: {e}.");
+        let prepared = start().map_err(error)?.ok_or(MANUAL_QUIET_NOTICE)?;
+        let mut process = self.0.lock().unwrap();
+        if process.closed {
+            return Err("Quitting; screensaver not started.".into());
+        }
+        let mut command = prepared.command();
+        let parent = std::process::id();
+        // SAFETY: the hook uses only syscalls and checks for parent death
+        // before the signal was installed. The controller thread owns the child.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
                     return Err(io::Error::last_os_error());
                 }
-            }
-            Ok(())
-        });
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        process.child = Some(command.spawn().map_err(error)?);
+        Ok("Screensaver started. Move the pointer or press a key to dismiss it.".into())
     }
-    Err(cmd.exec())
+
+    pub fn poll(&self) -> Option<String> {
+        let mut process = self.0.lock().unwrap();
+        let child = process.child.as_mut()?;
+        match child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => {
+                process.child.take();
+                Some(if status.success() {
+                    String::new()
+                } else {
+                    format!("Screensaver stopped: {status}.")
+                })
+            }
+            Err(e) => {
+                process.stop();
+                Some(format!("Could not check screensaver process: {e}."))
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        self.0.lock().unwrap().stop();
+    }
+
+    // Rune exits the whole process after its Quit callback; the worker may not
+    // get another turn. Serialize with spawn and close admission before killing.
+    pub fn shutdown(&self) {
+        let mut process = self.0.lock().unwrap();
+        process.closed = true;
+        process.stop();
+    }
+}
+
+impl ManualProcess {
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ManualProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg(test)]

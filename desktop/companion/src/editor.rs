@@ -18,7 +18,7 @@ const NAME_HELP: &str = "Use 1–80 characters: A–Z, a–z, digits, spaces, hy
 
 #[derive(Clone)]
 enum Leave {
-    Library,
+    Close,
     Quit,
     Select(PathBuf),
 }
@@ -153,7 +153,8 @@ pub fn open_copy(
     }
     s.copy_request = None;
     let focus = std::mem::take(&mut s.copy_focus);
-    if s.available() != Some(path.as_ref()) || s.editor.open || s.folders.open {
+    if s.available() != Some(path.as_ref()) || s.editor.open || s.folders.open || s.shadertoy.active
+    {
         s.copy_notice.clear();
         return;
     }
@@ -165,10 +166,10 @@ pub fn open_copy(
                 copy_path: Some(path),
                 original: Some(snapshot),
                 source: TextEdit::new(source),
-                open: true,
+                open: focus,
                 ..Editor::default()
             };
-            if focus && s.window_open && s.page == crate::settings::Page::Library {
+            if focus && s.window_open {
                 tx.focus("shader-source", true);
                 tx.scroll_into_view("shader-source");
             }
@@ -235,15 +236,16 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
     }
     s.editor = Editor::default();
     s.sync_live_preview();
-    if matches!(target, Leave::Library) {
-        s.sync_editor(false);
-    }
     match target {
-        Leave::Library if copied && s.available().is_some() => tx.focus("Edit Shader", true),
-        Leave::Library => tx.focus("New Shader", true),
+        Leave::Close => {
+            s.sync_editor(false);
+            tx.focus("Code Editor", true);
+        }
         Leave::Quit => tx.quit(),
         Leave::Select(path) => {
             let key = path.to_string_lossy().into_owned();
+            s.shadertoy.leave();
+            s.folders.open = false;
             s.choose_shader(path);
             tx.scroll_into_view(key.clone());
             tx.focus(key, true);
@@ -253,18 +255,30 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
 fn request_leave(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.editor.invalidate();
     if s.editor.dirty() {
-        s.page = crate::settings::Page::Library;
         s.shadertoy.leave();
-        // The folder manager replaces the Library view, including the prompt.
-        // Reveal the confirmation without discarding either draft.
+        // Reveal the editor behind the banner without discarding either draft.
         s.folders.open = false;
         s.editor.open = true;
         s.editor.leave = Some(target);
         s.sync_live_preview();
         tx.focus("keep-editing", true);
-        tx.scroll_into_view("keep-editing");
     } else {
         finish(s, tx, target);
+    }
+}
+pub(super) fn toggle(s: &mut Settings, tx: &mut Tx) {
+    if s.editor.open {
+        request_leave(s, tx, Leave::Close);
+    } else if s.copy_focus {
+        // The catalog can finish loading the snapshot for the library's Move action,
+        // but the reply must not reopen the fold after the user closes it.
+        s.copy_focus = false;
+    } else {
+        s.sync_editor(true);
+        if s.editor.open {
+            tx.focus("shader-source", true);
+            tx.scroll_into_view("shader-source");
+        }
     }
 }
 pub fn request_quit(s: &mut Settings, tx: &mut Tx) {
@@ -311,6 +325,12 @@ fn format(s: &mut Settings, _: &mut Tx) {
     }
 }
 fn save(s: &mut Settings, tx: &mut Tx) {
+    if save_new(s) {
+        finish(s, tx, Leave::Close);
+    }
+}
+
+fn save_new(s: &mut Settings) -> bool {
     let stem = &s.editor.name.text;
     match create(&s.library, stem, &s.editor.source.text) {
         Ok(()) => {
@@ -318,7 +338,7 @@ fn save(s: &mut Settings, tx: &mut Tx) {
                 format!("Saved {stem}.glsl to the library. Wallpaper unchanged.");
             // A first file in a previously empty library is not consent to select it.
             s.preserve_empty_draft = s.draft.is_none();
-            finish(s, tx, Leave::Library);
+            true
         }
         Err(e) => {
             s.editor.notice = match e.kind() {
@@ -331,6 +351,7 @@ fn save(s: &mut Settings, tx: &mut Tx) {
                     s.library.display()
                 ),
             };
+            false
         }
     }
 }
@@ -349,13 +370,20 @@ fn mutation_target(s: &Settings) -> Option<(&Path, &Path, &Snapshot)> {
 }
 
 fn save_existing(s: &mut Settings, _: &mut Tx) {
+    write_existing(s);
+}
+
+fn write_existing(s: &mut Settings) -> bool {
     let Some((root, path, snapshot)) = mutation_target(s) else {
         s.editor.notice =
             "The original is unavailable for editing. You can still save a copy.".into();
-        return;
+        return false;
     };
     if s.editor.copy_source.as_deref() == Some(s.editor.source.text.as_str()) {
-        return;
+        s.editor.notice =
+            "No source changes to save in place. Use Save a copy to write the new file name."
+                .into();
+        return false;
     }
     let path = path.to_path_buf();
     match shader_files::save(root, &path, snapshot, &s.editor.source.text) {
@@ -366,10 +394,12 @@ fn save_existing(s: &mut Settings, _: &mut Tx) {
             s.editor.notice.clear();
             s.editor.invalidate();
             s.mark_shader_saved(path);
+            true
         }
         Err(e) => {
             s.editor.notice =
                 format!("Could not save: {e} Your draft is still open. To keep it, save a copy.");
+            false
         }
     }
 }
@@ -401,7 +431,7 @@ fn move_shader(s: &mut Settings, tx: &mut Tx) {
             tx.focus("Open in file browser", true);
             tx.scroll_into_view("Open in file browser");
         }
-        Err(e) => s.editor.notice = format!("Could not move the shader: {e}"),
+        Err(e) => s.copy_notice = format!("Could not move the shader: {e}"),
     }
 }
 fn action(
@@ -423,23 +453,12 @@ fn action(
         .key(key)
         .press_on_return()
 }
-pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
-    let copying = s.editor.copy_source.is_some();
-    let editable = mutation_target(s).is_some();
+pub(super) fn banner(s: &Settings, k: &Kit) -> Option<El> {
     let body = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
-    let mut page = col().w_full().py(space::S3).gap(space::S2).child(
-        text(if copying {
-            "Selected shader source"
-        } else {
-            "New Shader"
-        })
-        .role("heading")
-        .font(type_::TITLE)
-        .color(k.c.text_base),
-    );
+    let surface = crate::settings::banner_surface(k);
     if s.editor.confirm_move && can_move(s) {
         let (root, path, _) = mutation_target(s).expect("same selected shader");
-        page = page.child(body(&format!(
+        return Some(surface.key("move-shader-banner").child(body(&format!(
             "Move {} into {}? You can move it back in the file browser. This won’t change the running wallpaper.",
             path.display(), root.join(".deleted").display(),
         ))).child(row().gap(space::S2).flex_wrap()
@@ -448,38 +467,73 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                 tx.focus("Move to .deleted", true);
                 tx.scroll_into_view("Move to .deleted");
             }))
-            .child(action(k, "Move shader", "confirm-move-shader", false, move_shader)));
-    } else if let Some(target) = &s.editor.leave {
-        page = page
-            .child(body(
-                "Discard your unsaved shader? Neither the file name nor the source has been saved.",
-            ))
+            .child(action(k, "Move shader", "confirm-move-shader", false, move_shader))));
+    }
+    let target = s.editor.leave.as_ref().filter(|_| s.editor.dirty())?;
+    let named = !s.editor.name.text.is_empty();
+    let can_save = named || mutation_target(s).is_some();
+    let (save, discard) = match (target, named && s.editor.is_copy()) {
+        (Leave::Close, true) => ("Save copy & close", "Discard & close"),
+        (Leave::Close, false) => ("Save & close", "Discard & close"),
+        (Leave::Quit, true) => ("Save copy & quit", "Discard & quit"),
+        (Leave::Quit, false) => ("Save & quit", "Discard & quit"),
+        (Leave::Select(_), true) => ("Save copy & switch", "Discard & switch"),
+        (Leave::Select(_), false) => ("Save & switch", "Discard & switch"),
+    };
+    Some(
+        surface
+            .key("unsaved-edits-banner")
+            .child(body("You have unsaved shader edits.").live_region(LiveRegion::Polite))
+            .children((!s.editor.notice.is_empty()).then(|| {
+                body(&s.editor.notice)
+                    .key("leave-notice")
+                    .live_region(LiveRegion::Polite)
+            }))
             .child(
                 row()
                     .gap(space::S2)
                     .flex_wrap()
-                    .child(action(k, "Keep editing", "keep-editing", true, |s, tx| {
-                        s.editor.leave = None;
-                        tx.focus("shader-source", true);
-                    }))
-                    .child(action(
-                        k,
-                        match target {
-                            Leave::Library => "Discard and return",
-                            Leave::Quit => "Discard and quit",
-                            Leave::Select(_) => "Discard and switch",
-                        },
-                        "discard",
-                        false,
-                        |s, tx| {
-                            if let Some(target) = s.editor.leave.take() {
+                    .children(can_save.then(|| {
+                        action(k, save, "save-and-leave", true, |s, tx| {
+                            let Some(target) = s.editor.leave.clone() else {
+                                return;
+                            };
+                            let saved = if s.editor.name.text.is_empty() {
+                                write_existing(s)
+                            } else {
+                                save_new(s)
+                            };
+                            if saved {
                                 finish(s, tx, target);
                             }
-                        },
-                    )),
-            );
-    } else {
-        page = page
+                        })
+                    }))
+                    .child(action(k, discard, "discard", false, |s, tx| {
+                        if let Some(target) = s.editor.leave.take() {
+                            finish(s, tx, target);
+                        }
+                    }))
+                    .child(action(k, "Keep editing", "keep-editing", false, |s, tx| {
+                        s.editor.leave = None;
+                        s.shadertoy.leave();
+                        s.folders.open = false;
+                        s.editor.open = true;
+                        s.sync_live_preview();
+                        tx.focus("shader-source", true);
+                        tx.scroll_into_view("shader-source");
+                    })),
+            ),
+    )
+}
+
+pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
+    let copying = s.editor.copy_source.is_some();
+    let editable = mutation_target(s).is_some();
+    let body = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
+    col().key("library-editor").w_full().py(space::S2).gap(space::S2).child(
+        text(if copying { "Selected shader source" } else { "New Shader" })
+            .role("heading").font(type_::TITLE).color(k.c.text_base),
+    )
             .child(
                 TextInput::new(&s.editor.name)
                     .label("File name")
@@ -489,7 +543,7 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                     .on_change(|s: &mut Settings, _| s.editor.notice.clear())
                     .on_focus_change(|_: &mut Settings, focused, tx| {
                         if focused {
-                            tx.scroll_into_view_in("library-page", "shader-name");
+                            reveal(tx, "shader-name");
                         }
                     })
                     .build(k)
@@ -515,7 +569,7 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                     })
                     .on_focus_change(|_: &mut Settings, focused, tx| {
                         if focused {
-                            tx.scroll_into_view_in("library-page", "shader-source");
+                            reveal(tx, "shader-source");
                         }
                     })
                     .build(k)
@@ -540,10 +594,10 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                     )
                     .child(action(
                         k,
-                        "Back to library",
+                        "Close editor",
                         "editor-back",
                         false,
-                        |s, tx| request_leave(s, tx, Leave::Library),
+                        |s, tx| request_leave(s, tx, Leave::Close),
                     )),
             )
             .child(body(if editable {
@@ -562,14 +616,219 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                 body(&s.editor.notice)
                     .key("editor-notice")
                     .live_region(LiveRegion::Polite),
-            );
-    }
-    page.key("library-editor")
+            )
+}
+
+fn reveal(tx: &mut Tx, key: &'static str) {
+    // The code field has its own scroll surface. Reveal the field in the
+    // surrounding pane rather than scrolling the field's contents.
+    tx.scroll_into_view_in("details-scroll", key);
+    tx.scroll_into_view_in("compact-scroll", key);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switch_fixture(root: &Path) -> (Settings, PathBuf, PathBuf) {
+        let a = root.join("A.glsl");
+        let b = root.join("B.glsl");
+        fs::write(&a, "original A").unwrap();
+        fs::write(&b, "original B").unwrap();
+        let mut s = Settings {
+            library: root.into(),
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(crate::catalog::Listing {
+            files: vec![a.clone(), b.clone()],
+            ..Default::default()
+        }));
+        (s, a, b)
+    }
+
+    fn click(rt: &mut rune::Runtime<Settings>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+    }
+
+    #[test]
+    fn save_and_switch_from_top_banner_writes_before_switching() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, a, b) = switch_fixture(root.path());
+        let request = Arc::new(a.clone());
+        s.copy_request = Some(request.clone());
+        s.copy_focus = true;
+        open_copy(
+            &mut s,
+            &mut Tx::default(),
+            request,
+            shader_files::read(root.path(), &a),
+        );
+        s.editor.source = TextEdit::new("edited A");
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, b.to_str().unwrap());
+        assert_eq!(rt.state.draft.as_ref(), Some(&a));
+        let (_, banner_y) = rt.find("unsaved-edits-banner").unwrap();
+        assert!(banner_y < rt.find("shader-preview").unwrap().1);
+        for label in ["Save & switch", "Discard & switch", "Keep editing"] {
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label)),
+                "missing {label}"
+            );
+        }
+        rt.update(|s, _| crate::shadertoy::switch(s, true));
+        rt.frame(0.);
+        assert!(rt.state.shadertoy.active);
+        click(&mut rt, "keep-editing");
+        assert!(!rt.state.shadertoy.active);
+        assert!(rt.state.editor.open && rt.state.editor.dirty());
+        rt.paste("kept editing");
+        rt.frame(0.);
+        let edited = rt.state.editor.source.text.clone();
+        assert!(edited.contains("kept editing"), "source must have focus");
+        click(&mut rt, b.to_str().unwrap());
+        click(&mut rt, "save-and-leave");
+        assert_eq!(fs::read_to_string(&a).unwrap(), edited);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "original B");
+        assert_eq!(rt.state.draft, Some(b));
+        assert!(!rt.state.editor.open && !rt.state.editor.dirty());
+        assert!(rt.find("unsaved-edits-banner").is_none());
+    }
+
+    #[test]
+    fn save_named_copy_and_switch_preserves_read_only_and_writable_originals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o444, 0o644] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut s, a, b) = switch_fixture(root.path());
+            fs::set_permissions(&a, fs::Permissions::from_mode(mode)).unwrap();
+            let request = Arc::new(a.clone());
+            s.copy_request = Some(request.clone());
+            s.copy_focus = true;
+            open_copy(
+                &mut s,
+                &mut Tx::default(),
+                request,
+                shader_files::read(root.path(), &a),
+            );
+            assert_eq!(mutation_target(&s).is_some(), mode == 0o644);
+            s.editor.source = TextEdit::new("personal edits");
+            s.editor.name = TextEdit::new("B");
+            let mut rt = rune::Runtime::new(
+                s,
+                crate::settings::view,
+                (900., 650.),
+                rune::Env::new(true, 1.),
+            );
+            rt.frame(0.);
+            click(&mut rt, b.to_str().unwrap());
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Save copy & switch"))
+            );
+            click(&mut rt, "save-and-leave");
+            assert_eq!(rt.state.draft.as_ref(), Some(&a));
+            assert_eq!(rt.state.editor.source.text, "personal edits");
+            assert_eq!(rt.state.editor.name.text, "B");
+            assert!(rt.state.editor.open && rt.state.editor.leave.is_some());
+            assert!(rt.state.editor.notice.contains("already exists"));
+            assert!(rt.find("leave-notice").is_some());
+            assert_eq!(fs::read_to_string(&b).unwrap(), "original B");
+            rt.state.editor.name = TextEdit::new("Personal");
+            click(&mut rt, "save-and-leave");
+            assert_eq!(rt.state.draft, Some(b));
+            assert!(rt.find("unsaved-edits-banner").is_none());
+            assert_eq!(fs::read_to_string(&a).unwrap(), "original A");
+            assert_eq!(
+                fs::read_to_string(root.path().join("Personal.glsl")).unwrap(),
+                "personal edits"
+            );
+        }
+    }
+
+    #[test]
+    fn save_and_leave_collision_keeps_new_draft_and_banner_until_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let (s, a, b) = switch_fixture(root.path());
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, "New Shader");
+        assert!(rt.state.editor.open);
+        rt.paste("A");
+        rt.frame(0.);
+        assert_eq!(rt.state.editor.name.text, "A", "file name must have focus");
+        click(&mut rt, b.to_str().unwrap());
+        click(&mut rt, "save-and-leave");
+        assert_eq!(rt.state.draft.as_ref(), Some(&a));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "original A");
+        assert!(rt.state.editor.open && rt.state.editor.dirty());
+        assert!(rt.state.editor.notice.contains("already exists"));
+        assert!(rt.find("leave-notice").is_some());
+        rt.state.editor.name = TextEdit::new("Unique");
+        click(&mut rt, "save-and-leave");
+        assert_eq!(
+            fs::read_to_string(root.path().join("Unique.glsl")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(rt.state.draft, Some(b));
+        assert!(rt.find("unsaved-edits-banner").is_none());
+    }
+
+    #[test]
+    fn move_can_be_confirmed_or_cancelled_with_editor_collapsed() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, a, _) = switch_fixture(root.path());
+        let request = Arc::new(a.clone());
+        s.copy_request = Some(request.clone());
+        open_copy(
+            &mut s,
+            &mut Tx::default(),
+            request,
+            shader_files::read(root.path(), &a),
+        );
+        assert!(can_move(&s) && !s.editor.open);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, "Move to .deleted");
+        assert!(rt.find("move-shader-banner").is_some());
+        assert!(rt.find("shader-source").is_none());
+        click(&mut rt, "cancel-move-shader");
+        assert!(a.exists());
+        assert!(rt.find("move-shader-banner").is_none());
+        click(&mut rt, "Move to .deleted");
+        click(&mut rt, "confirm-move-shader");
+        assert!(!a.exists());
+        assert_eq!(
+            fs::read_to_string(root.path().join(".deleted/A.glsl")).unwrap(),
+            "original A"
+        );
+        assert!(rt.find("move-shader-banner").is_none());
+    }
 
     #[test]
     fn shadertoy_switch_preserves_local_draft_dirty_text_and_diagnostics() {
@@ -610,6 +869,7 @@ mod tests {
         }));
         let request = Arc::new(path.clone());
         s.copy_request = Some(request.clone());
+        s.copy_focus = true;
         let mut tx = Tx::default();
         open_copy(&mut s, &mut tx, request, shader_files::read(dir, &path));
         assert!(s.editor.open && mutation_target(&s).is_none());
@@ -739,7 +999,7 @@ mod tests {
         assert_eq!(s.preview_notice, notice);
         assert!(notice.starts_with("Live preview"));
 
-        finish(&mut s, &mut Tx::default(), Leave::Library);
+        finish(&mut s, &mut Tx::default(), Leave::Close);
         assert!(s.preview_image.is_none());
         assert!(matches!(
             s.live_generation.as_ref().map(|generation| &generation.document),
@@ -798,7 +1058,7 @@ mod tests {
             "compile error Showing the previous frame."
         );
         assert!(s.preview_image.is_some());
-        finish(&mut s, &mut Tx::default(), Leave::Library);
+        finish(&mut s, &mut Tx::default(), Leave::Close);
         assert!(s.preview_image.is_none());
     }
 

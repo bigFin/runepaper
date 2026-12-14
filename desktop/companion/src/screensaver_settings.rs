@@ -6,7 +6,7 @@ use crate::{
     screensaver::ScreensaverState,
     settings::Settings,
 };
-use rune::{El, LiveRegion, TextEdit, col, row, text};
+use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 pub struct Draft {
@@ -108,22 +108,39 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             caption(&s.screensaver_toggle_notice)
                 .key("screensaver-toggle-notice")
                 .live_region(LiveRegion::Polite)
-        }));
+        }))
+        .children((!s.manual_screensaver_notice.is_empty()).then(|| {
+            caption(&s.manual_screensaver_notice)
+                .key("manual-screensaver-notice")
+                .live_region(LiveRegion::Polite)
+        }))
+        .child(
+            row()
+                .flex_wrap()
+                .gap(space::S2)
+                .child(
+                    Button::new(s.screensaver_enabled.toggle_label())
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(s.playback_switch_disabled())
+                        .on_press(Settings::toggle_screensaver_enabled)
+                        .build(k)
+                        .key("screensaver-toggle")
+                        .press_on_return(),
+                )
+                .child(
+                    Button::new("Start screensaver now")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(s.quiet.blocks_playback())
+                        .on_press(Settings::start_screensaver_now)
+                        .build(k)
+                        .key("screensaver-now")
+                        .press_on_return(),
+                ),
+        );
     if !d.open {
         return section;
     }
     section
-        .child(
-            row().child(
-                Button::new(s.screensaver_enabled.toggle_label())
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(s.playback_switch_disabled())
-                    .on_press(Settings::toggle_screensaver_enabled)
-                    .build(k)
-                    .key("screensaver-toggle")
-                    .press_on_return(),
-            ),
-        )
         .child(caption(
             "Used the next time the screensaver starts. Presets save a percentage of each display's native size. Blank FPS uses the display rate.",
         ))

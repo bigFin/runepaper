@@ -12,6 +12,20 @@ protocol = 2 if sys.argv[-2] == '--bundle' else 1
 pid = os.getpid()
 wire = struct.Struct('>2sBBQI')
 
+if '--screensaver' in sys.argv:
+    assert os.getenv('PAPERTOY_MANAGED') is None
+    manual_pid_file = root / 'manual-pid'
+    if manual_pid_file.exists():
+        assert not Path('/proc', manual_pid_file.read_text()).exists(), 'overlapping manual screensavers'
+    (root / 'manual-argv').write_text('\n'.join(sys.argv[1:-1]))
+    (root / 'manual-source').write_bytes(Path(sys.argv[-1]).read_bytes())
+    staged = root / 'manual-ready'
+    staged.write_text(str(pid))
+    staged.replace(manual_pid_file)
+    while not (root / 'dismiss-manual').exists():
+        time.sleep(0.005)
+    sys.exit(0)
+
 def send(op, request):
     sys.stdout.buffer.write(wire.pack(b'PT', protocol, op, request, 0))
     sys.stdout.buffer.flush()

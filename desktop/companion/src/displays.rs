@@ -213,7 +213,22 @@ pub fn view(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
     let editing = s.editing_name.as_ref();
     let d = editing.map_or(&s.display_draft, |n| &s.override_drafts[n]);
-    let mut targets = row().flex_wrap().gap(space::S2);
+    let mut targets = row()
+        .flex_wrap()
+        .gap(space::S2)
+        .role("group")
+        .label("Apply to");
+    if !s.editing_overrides {
+        targets = targets.child(
+            choice(
+                k,
+                "All Displays",
+                s.output == Some(DisplayTarget::All),
+                |s| set_target(s, DisplayTarget::All),
+            )
+            .key("display-policy:all"),
+        );
+    }
     for output in &s.outputs {
         let target = DisplayTarget::Named(output.clone());
         targets = targets.child(choice(
@@ -233,19 +248,23 @@ pub fn view(s: &Settings, k: &Kit) -> El {
         targets = targets.child(caption(&format!("Unavailable: {target} (still selected)")));
     }
     let reference = editing.map_or_else(|| s.wallpaper_reference(), |n| s.connector_reference(n));
-    let mut sizes = col().gap(space::S1).child(quality_selector(
-        k,
-        "display-quality",
-        if editing.is_some() {
-            "Inherit size"
-        } else {
-            "Native"
-        },
-        d.quality,
-        &d.size.text,
-        reference,
-        set_quality,
-    ));
+    let mut sizes = col()
+        .gap(space::S1)
+        .role("group")
+        .label("Render resolution")
+        .child(quality_selector(
+            k,
+            "display-quality",
+            if editing.is_some() {
+                "Inherit size"
+            } else {
+                "Native"
+            },
+            d.quality,
+            &d.size.text,
+            reference,
+            set_quality,
+        ));
     if d.quality == Quality::Custom {
         sizes = sizes.child(
             TextInput::new(&d.size)
@@ -260,6 +279,8 @@ pub fn view(s: &Settings, k: &Kit) -> El {
     }
     let mut rates = row()
         .flex_wrap()
+        .role("group")
+        .label("Frame rate")
         .gap(8.)
         .child(choice(
             k,
@@ -316,19 +337,8 @@ pub fn view(s: &Settings, k: &Kit) -> El {
         }
         selector = selector.child(connectors);
     } else {
-        selector = selector
-            .child(
-                choice(
-                    k,
-                    "All Displays",
-                    s.output == Some(DisplayTarget::All),
-                    |s| set_target(s, DisplayTarget::All),
-                )
-                .key("display-policy:all"),
-            )
-            .child(targets);
         if s.output == Some(DisplayTarget::All) {
-            selector = selector.child(
+            targets = targets.child(
                 choice_with_tx(k, "Overrides", false, |s, tx| {
                     s.editing_overrides = true;
                     tx.focus("display-overrides", true);
@@ -336,51 +346,23 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .key("display-overrides"),
             );
         }
+        selector = selector.child(targets);
     }
     col()
         .w_full()
         .gap(space::S1)
-        .child(
-            text("Display settings")
-                .role("heading")
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
-        )
-        .child(caption(if s.editing_overrides {
-            "Per-display overrides · choose a connector to edit"
-        } else {
-            "Apply to"
-        }))
+        .children(s.editing_overrides.then(|| caption("Per-display overrides · choose a connector to edit")))
         .child(selector)
-        .child(
-            row()
-                .flex_wrap()
-                .gap(space::S6)
-                .child(
-                    col()
-                        .gap(space::S1)
-                        .child(caption("Render resolution"))
-                        .child(sizes),
-                )
-                .child(
-                    col()
-                        .gap(space::S1)
-                        .child(caption("Frame rate"))
-                        .child(rates),
-                ),
-        )
+        .child(sizes)
+        .child(rates)
         .children(editing.is_none().then(|| {
-            col().gap(space::S1)
-                .child(
-                    row().flex_wrap().gap(space::S2)
-                        .child(choice(k, "Use shader preferences", s.render_policy == Policy::UseShader, |s| {
-                            s.render_policy = Policy::UseShader;
-                        }))
-                        .child(choice(k, "Override with display defaults", s.render_policy == Policy::Override, |s| {
-                            s.render_policy = Policy::Override;
-                        })),
-                )
-                .child(caption("Missing shader preferences use the display defaults. Per-display overrides take priority. Resolution does not change the monitor mode."))
+            row().flex_wrap().gap(space::S2)
+                .child(choice(k, "Use shader preferences", s.render_policy == Policy::UseShader, |s| {
+                    s.render_policy = Policy::UseShader;
+                }).description("Use display defaults when the shader has no preferences. Per-display overrides take priority."))
+                .child(choice(k, "Override with display defaults", s.render_policy == Policy::Override, |s| {
+                    s.render_policy = Policy::Override;
+                }).description("Use the display defaults instead of shader preferences. This does not change the monitor mode."))
         }))
 }
 

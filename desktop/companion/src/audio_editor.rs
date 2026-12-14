@@ -6,7 +6,7 @@ use crate::{
     render_preferences::source_key,
     settings::{Preference, Settings},
 };
-use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe};
+use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe, AudioVisualStyle};
 use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::{collections::BTreeMap, path::Path};
@@ -39,6 +39,8 @@ impl From<AudioControls> for Draft {
             time_strength_percent: Some(c.time_strength_percent),
             visual_strength_percent: Some(c.visual_strength_percent),
             recipe_strength_percent: Some(c.recipe_strength_percent),
+            visual_style: Some(c.visual_style),
+            bind_audio_channel0: Some(c.bind_audio_channel0),
             ..Default::default()
         }
         .into()
@@ -68,13 +70,19 @@ fn percent(field: &TextEdit, max: u16) -> Result<Option<u16>, &'static str> {
         .filter(|n| *n <= max && raw.bytes().all(|b| b.is_ascii_digit()))
         .map(Some)
         .ok_or(if max == 100 {
-            "Enter a whole Soft Glow strength from 0 to 100%."
+            "Enter a whole playback effect strength from 0 to 100%."
         } else {
             "Enter whole time and visual strengths from 0 to 1000%."
         })
 }
 
 impl Draft {
+    pub(super) fn has_global_response(&self) -> bool {
+        self.choices.time_reactive == Some(true)
+            || self.choices.visual_reactive == Some(true)
+            || self.choices.bind_audio_channel0 == Some(true)
+    }
+
     fn item(&self) -> Result<Override, &'static str> {
         Ok(Override {
             time_strength_percent: percent(&self.time, 1000)?,
@@ -82,6 +90,14 @@ impl Draft {
             recipe_strength_percent: percent(&self.glow, 100)?.map(|n| n as u8),
             ..self.choices
         })
+    }
+
+    fn item_for(&self, path: &Path) -> Result<Override, &'static str> {
+        let mut item = self.item()?;
+        if crate::bundle::path(path) {
+            item.bind_audio_channel0 = None;
+        }
+        Ok(item)
     }
 
     pub fn global(&self, audio: AudioMode, recipe: AudioRecipe) -> Result<Global, &'static str> {
@@ -119,9 +135,11 @@ impl Draft {
                 recipe_strength_percent: value(
                     &self.glow,
                     100,
-                    recipe == AudioRecipe::SoftGlow,
+                    recipe != AudioRecipe::ShaderOnly,
                     defaults.recipe_strength_percent.into(),
                 )? as u8,
+                visual_style: self.choices.visual_style.unwrap_or_default(),
+                bind_audio_channel0: self.choices.bind_audio_channel0.unwrap_or_default(),
             },
         })
     }
@@ -159,7 +177,7 @@ impl Settings {
             source_key(&path).and_then(|key| self.audio_editor.drafts.get(key))
         {
             let item = draft
-                .item()
+                .item_for(&path)
                 .map_err(|why| format!("Shader audio overrides: {why}"))?;
             self.audio_preferences.save_with_item(global, &path, item)?;
             item
@@ -167,7 +185,11 @@ impl Settings {
             self.audio_preferences.save_global(global)?;
             self.audio_preferences.item(&path)
         };
-        Ok(crate::audio_preferences::resolve(global, item))
+        let (mode, recipe, mut controls) = crate::audio_preferences::resolve(global, item);
+        if crate::bundle::path(&path) {
+            controls.bind_audio_channel0 = false;
+        }
+        Ok((mode, recipe, controls))
     }
 }
 
@@ -246,13 +268,13 @@ fn strength(
         )
 }
 
-fn responses(k: &Kit, key: Option<&str>, draft: &Draft, glow: bool) -> El {
+fn responses(k: &Kit, key: Option<&str>, draft: &Draft, effect: bool, channel0: bool) -> El {
     let mut panel = col().gap(space::S2);
-    if glow || key.is_some() {
+    if effect || key.is_some() {
         panel = panel.child(strength(
             k,
             key,
-            "Soft Glow strength (0–100%)",
+            "Playback effect strength (0–100%)",
             &draft.glow,
             |d| &mut d.glow,
         ));
@@ -284,19 +306,50 @@ fn responses(k: &Kit, key: Option<&str>, draft: &Draft, glow: bool) -> El {
         |c, v| c.visual_reactive = v,
     ));
     if key.is_some() || draft.choices.visual_reactive == Some(true) {
-        panel = panel.child(strength(
+        panel = panel
+            .child(options(
+                k,
+                key,
+                "Visual style",
+                draft.choices.visual_style,
+                [
+                    ("Blend", AudioVisualStyle::Blend),
+                    ("Pulse", AudioVisualStyle::Pulse),
+                    ("Drift", AudioVisualStyle::Drift),
+                    ("Strobe", AudioVisualStyle::Strobe),
+                    ("Heat", AudioVisualStyle::Heat),
+                ],
+                |c, v| c.visual_style = v,
+            ))
+            .child(strength(
+                k,
+                key,
+                "Visual strength (0–1000%)",
+                &draft.visual,
+                |d| &mut d.visual,
+            ));
+    }
+    if channel0 {
+        panel = panel.child(options(
             k,
             key,
-            "Visual strength (0–1000%)",
-            &draft.visual,
-            |d| &mut d.visual,
+            "Bind audio to channel 0 (GLSL only)",
+            draft.choices.bind_audio_channel0,
+            switches,
+            |c, v| c.bind_audio_channel0 = v,
         ));
     }
     panel
 }
 
 pub fn global_view(s: &Settings, k: &Kit) -> El {
-    responses(k, None, &s.audio_draft, s.recipe == AudioRecipe::SoftGlow)
+    responses(
+        k,
+        None,
+        &s.audio_draft,
+        s.recipe != AudioRecipe::ShaderOnly,
+        true,
+    )
 }
 
 fn toggle(s: &mut Settings, key: &str) {
@@ -323,7 +376,7 @@ fn save(s: &mut Settings, key: &str, reset: bool) {
     let item = if reset {
         Ok(Override::default())
     } else {
-        draft.item()
+        draft.item_for(Path::new(key))
     };
     draft.notice = match item
         .map_err(String::from)
@@ -383,13 +436,16 @@ pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
             Some(key),
             "Playback effect",
             draft.choices.recipe,
-            [
-                ("Shader only", AudioRecipe::ShaderOnly),
-                ("Soft Glow", AudioRecipe::SoftGlow),
-            ],
+            crate::audio_preferences::RECIPES,
             |c, v| c.recipe = v,
         ))
-        .child(responses(k, Some(key), draft, false));
+        .child(responses(
+            k,
+            Some(key),
+            draft,
+            false,
+            !crate::bundle::path(Path::new(key)),
+        ));
     let mut actions = row().flex_wrap().gap(space::S2);
     for (name, reset) in [("Save audio overrides", false), ("Reset to defaults", true)] {
         let path = key.to_owned();
@@ -547,6 +603,58 @@ mod tests {
         let prefs = Store::load(&dir);
         assert_eq!(prefs.item(Path::new(A)), Override::default());
         assert_eq!(prefs.item(Path::new(B)).time_reactive, Some(true));
+    }
+
+    #[test]
+    fn bundle_overrides_hide_channel0_and_normalize_it_without_changing_glsl_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let (mut s, _) = fixture(&dir);
+        let bundle = "/one/Feedback.ptbundle";
+        s.choose_shader(bundle.into());
+        s.audio_draft.choices.bind_audio_channel0 = Some(true);
+        s.audio_preferences
+            .save_item(
+                Path::new(bundle),
+                Override {
+                    bind_audio_channel0: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Check the unopened override, then check the expanded UI and save path.
+        assert!(!s.save_audio_for_apply().unwrap().2.bind_audio_channel0);
+        toggle(&mut s, bundle);
+        let mut rt = Runtime::new(
+            s,
+            |s, _| item_view(s, crate::appearance::kit(true, false)).unwrap(),
+            (760., 900.),
+            Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        assert!(rt.find("audio-Time response:On").is_some());
+        assert!(rt.accessibility_tree().nodes.iter().all(|(_, n)| {
+            !n.label()
+                .is_some_and(|label| label.contains("Bind audio to channel 0"))
+        }));
+        assert!(
+            !rt.state
+                .save_audio_for_apply()
+                .unwrap()
+                .2
+                .bind_audio_channel0
+        );
+        let prefs = Store::load(&dir);
+        assert_eq!(prefs.item(Path::new(bundle)).bind_audio_channel0, None);
+        assert!(prefs.global().unwrap().controls.bind_audio_channel0);
+        rt.state.choose_shader(A.into());
+        assert!(
+            rt.state
+                .save_audio_for_apply()
+                .unwrap()
+                .2
+                .bind_audio_channel0
+        );
     }
 
     #[test]

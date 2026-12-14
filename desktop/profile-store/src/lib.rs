@@ -123,6 +123,10 @@ pub enum AudioRecipe {
     #[default]
     ShaderOnly,
     SoftGlow,
+    PulseZoom,
+    HeatShift,
+    ImpactFlash,
+    ShockRing,
 }
 impl AudioRecipe {
     fn is_shader_only(&self) -> bool {
@@ -130,9 +134,30 @@ impl AudioRecipe {
     }
     pub fn validate(self, mode: AudioMode) -> Result<(), &'static str> {
         if self != Self::ShaderOnly && mode == AudioMode::Off {
-            return Err("Soft Glow requires enabled audio.");
+            return Err(if self == Self::SoftGlow {
+                "Soft Glow requires enabled audio."
+            } else {
+                "Playback effects require enabled audio."
+            });
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AudioVisualStyle {
+    #[default]
+    Blend,
+    Pulse,
+    Drift,
+    Strobe,
+    Heat,
+}
+
+impl AudioVisualStyle {
+    fn is_blend(&self) -> bool {
+        *self == Self::Blend
     }
 }
 
@@ -144,6 +169,10 @@ pub struct AudioControls {
     pub visual_reactive: bool,
     pub visual_strength_percent: u16,
     pub recipe_strength_percent: u8,
+    #[serde(default, skip_serializing_if = "AudioVisualStyle::is_blend")]
+    pub visual_style: AudioVisualStyle,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_audio_channel0: bool,
 }
 
 impl Default for AudioControls {
@@ -154,6 +183,8 @@ impl Default for AudioControls {
             visual_reactive: false,
             visual_strength_percent: 100,
             recipe_strength_percent: 70,
+            visual_style: AudioVisualStyle::Blend,
+            bind_audio_channel0: false,
         }
     }
 }
@@ -168,7 +199,7 @@ impl AudioControls {
             return Err("Time and visual strengths must be between 0 and 1000%.");
         }
         if self.recipe_strength_percent > 100 {
-            return Err("Soft Glow strength must be between 0 and 100%.");
+            return Err("Playback effect strength must be between 0 and 100%.");
         }
         Ok(())
     }
@@ -179,10 +210,13 @@ impl AudioControls {
         if audio == AudioMode::Off && !self.is_default() {
             return Err("Audio controls require enabled audio.");
         }
-        if recipe != AudioRecipe::SoftGlow
+        if recipe == AudioRecipe::ShaderOnly
             && self.recipe_strength_percent != Self::default().recipe_strength_percent
         {
-            return Err("Custom glow strength requires Soft Glow.");
+            return Err("Custom effect strength requires a playback effect.");
+        }
+        if !self.visual_reactive && self.visual_style != AudioVisualStyle::Blend {
+            return Err("A custom visual style requires visual audio response.");
         }
         Ok(())
     }
@@ -402,7 +436,12 @@ pub struct LegacyGlsl<'a> {
 }
 impl ConfirmedProfile {
     pub fn legacy_glsl(&self) -> Option<LegacyGlsl<'_>> {
-        self.glsl().filter(|g| !g.audio.uses_microphone())
+        self.glsl().filter(|g| {
+            !g.audio.uses_microphone()
+                && matches!(g.recipe, AudioRecipe::ShaderOnly | AudioRecipe::SoftGlow)
+                && g.audio_controls.visual_style == AudioVisualStyle::Blend
+                && !g.audio_controls.bind_audio_channel0
+        })
     }
     /// Borrow standalone GLSL, including v2 capture intent.
     pub fn glsl(&self) -> Option<LegacyGlsl<'_>> {
@@ -613,7 +652,11 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
     let (revision, profile) = match version {
         1 => {
             let doc: DocumentV1 = toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
-            (doc.revision, doc.last_confirmed.into())
+            let profile = ConfirmedProfile::from(doc.last_confirmed);
+            if profile.legacy_glsl().is_none() {
+                return Err(corrupt("unsupported v1 audio settings"));
+            }
+            (doc.revision, profile)
         }
         2 => {
             let doc: DocumentV2<ConfirmedProfile> =

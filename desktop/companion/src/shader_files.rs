@@ -63,7 +63,9 @@ fn fd_path(file: &File) -> PathBuf {
 
 fn direct_name<'a>(root: &Path, path: &'a Path) -> io::Result<&'a OsStr> {
     if path.parent() == Some(root)
-        && path.extension() == Some(OsStr::new("glsl"))
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("glsl"))
         && let Some(name) = path.file_name()
     {
         return Ok(name);
@@ -492,6 +494,23 @@ mod tests {
         save(root, &path, &saved, "edited again").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "edited again");
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn opens_saves_and_moves_a_writable_uppercase_glsl_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let path = root.join("Example.GLSL");
+        fs::write(&path, "original").unwrap();
+        let initial = read(root, &path).unwrap();
+        assert!(initial.writable());
+        assert_eq!(initial.source().unwrap(), "original");
+        let saved = save(root, &path, &initial, "edited").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+        let recovery = move_to_deleted(root, &path, &saved).unwrap();
+        assert_eq!(recovery, root.join(".deleted/Example.GLSL"));
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(recovery).unwrap(), "edited");
     }
 
     #[test]

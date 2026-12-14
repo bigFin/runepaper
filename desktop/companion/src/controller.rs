@@ -54,6 +54,7 @@ pub enum Action {
     ),
     UseAsScreensaver(PathBuf),
     SetScreensaverEnabled(bool),
+    StartScreensaverNow(Vec<String>),
     Retry,
 }
 pub struct Job(pub u64, pub Action, pub u64);
@@ -175,6 +176,7 @@ pub struct Report {
     pub id: u64,
     pub text: String,
     pub screensaver: bool,
+    pub manual_screensaver: bool,
     pub screensaver_enabled: Option<ScreensaverState>,
     pub restored: Option<RestoredDraft>,
     pub restored_bundle: Option<store::BundleRef>,
@@ -254,6 +256,7 @@ pub struct Controller {
     dir: PathBuf,
     stop: Arc<AtomicBool>,
     renderer: Option<Renderer>,
+    manual_screensaver: screensaver::Manual,
     saved: Option<SavedProfile>,
     restored: Option<RestoredDraft>,
     restored_brightness: Option<u8>,
@@ -365,6 +368,7 @@ impl Controller {
             dir,
             stop,
             renderer: None,
+            manual_screensaver: Default::default(),
             saved: None,
             restored: None,
             restored_brightness: None,
@@ -384,6 +388,9 @@ impl Controller {
     }
     pub fn quiet(&self) -> Quiet {
         self.quiet.state
+    }
+    pub fn manual_screensaver(&self) -> screensaver::Manual {
+        self.manual_screensaver.clone()
     }
     pub fn screensaver_enabled(&self) -> ScreensaverState {
         self.screensaver_enabled
@@ -519,6 +526,7 @@ impl Controller {
             return None;
         }
         self.quiet_applied_epoch = self.quiet.epoch;
+        self.manual_screensaver.stop();
         self.microphone_prompt = None;
         // A different Off record can mean we missed a whole On/Off cycle.
         // Don't keep an old renderer or allow Retry to replay anything parked.
@@ -544,6 +552,22 @@ impl Controller {
     fn refresh_quiet(&mut self) -> Option<String> {
         self.quiet.refresh(&self.dir, true);
         self.reconcile_quiet()
+    }
+    fn start_screensaver_now(
+        &self,
+        outputs: Vec<String>,
+        quiet_epoch: u64,
+    ) -> Result<String, String> {
+        if self.quiet().blocks_playback() {
+            return Err(screensaver::MANUAL_QUIET_NOTICE.into());
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return Err("Quitting; screensaver not started.".into());
+        }
+        if quiet_epoch != self.quiet.epoch {
+            return Err("Quiet mode changed. Start the screensaver again when ready.".into());
+        }
+        self.manual_screensaver.start(&self.bin, &self.dir, outputs)
     }
     fn set_quiet(&mut self, enabled: bool) -> Result<String, String> {
         self.set_quiet_with(enabled, crate::quiet::set_enabled)
@@ -693,6 +717,9 @@ impl Controller {
                 Ok("Paused. Resume uses the saved wallpaper; your draft is unchanged.".into())
             }
             Action::SetQuiet(enabled) => self.set_quiet(enabled),
+            Action::StartScreensaverNow(_) => {
+                unreachable!("handled without touching wallpaper state")
+            }
             Action::Resume => {
                 let gate = self.playback_gate()?;
                 if self.recovery && self.defer_restore {
@@ -748,7 +775,7 @@ impl Controller {
                 render,
                 audio,
                 recipe,
-                audio_controls,
+                mut audio_controls,
                 overrides,
                 brightness,
             ) => {
@@ -828,6 +855,10 @@ impl Controller {
                         shader.content.clone()
                     }
                 };
+                // Bundle channels come from the manifest, not the GLSL preference.
+                if matches!(content, store::PaperToyContent::Bundle { .. }) {
+                    audio_controls.bind_audio_channel0 = false;
+                }
                 let profile = ConfirmedProfile {
                     selected_output: output,
                     render,
@@ -1353,13 +1384,35 @@ impl Controller {
             quiet_epoch: self.quiet.epoch,
             quiet_event,
             screensaver: false,
+            manual_screensaver: false,
             screensaver_enabled: None,
         }
     }
     pub fn run(mut self, inbox: Receiver<Job>, mut emit: impl FnMut(Report)) {
         let mut id = 0;
         while !self.stop.load(Ordering::Acquire) {
+            if let Some(text) = self.manual_screensaver.poll() {
+                emit(Report {
+                    text,
+                    manual_screensaver: true,
+                    ..Default::default()
+                });
+            }
             let text = match inbox.recv_timeout(QUIET_POLL) {
+                Ok(Job(_, Action::StartScreensaverNow(outputs), quiet_epoch)) => {
+                    if let Some(text) = self.refresh_quiet() {
+                        emit(self.report(id, text, true));
+                    }
+                    let text = self
+                        .start_screensaver_now(outputs, quiet_epoch)
+                        .unwrap_or_else(|e| e);
+                    emit(Report {
+                        text,
+                        manual_screensaver: true,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 Ok(Job(_, Action::UseAsScreensaver(path), _)) => {
                     // A save has its own status and must not retag unsolicited
                     // renderer events as replies to the screensaver action.
@@ -1423,5 +1476,6 @@ impl Controller {
             };
             emit(self.report(id, text, false));
         }
+        self.manual_screensaver.shutdown();
     }
 }

@@ -22,8 +22,8 @@ if [ "$#" != 0 ]; then
   bundle=(--bundle)
 fi
 device=
+gpu_bound=false
 if [ "$mode" = --preview-live-auto-glsl ]; then
-  mode=--preview-live-glsl
   for node in /dev/dri/renderD*; do
     [ -c "$node" ] && [ -r "$node" ] && [ -w "$node" ] || continue
     # Don't guess which GPU to use on multi-GPU machines.
@@ -45,16 +45,27 @@ if [ -n "$device" ]; then
           --ro-bind "$gpu" "$gpu" \
           --symlink "$metadata" "$link" \
           --symlink "$metadata" "/sys/dev/char/$major_minor"
-        mode=--preview-live-gpu-glsl
+        gpu_bound=true
       fi
       ;;
   esac
 fi
-if [ "$mode" != --preview-live-gpu-glsl ]; then
+if [ "$gpu_bound" = false ]; then
   set -- --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv GALLIUM_DRIVER llvmpipe
 fi
+# Some Shadertoy-style sources read undefined locals, including loop counters.
+# Give those deterministic values in previews so Mesa cannot get
+# stuck on a counter that never advances. Leave validation/playback unchanged.
 case "$mode" in
-  --preview-live-glsl|--preview-live-gpu-glsl) command=(@renderer@ "$mode") ;;
+  --preview-*) set -- "$@" --setenv glsl_zero_init true ;;
+esac
+case "$mode" in
+  --preview-live-auto-glsl)
+    if [ "$gpu_bound" = true ]; then
+      command=(@renderer@ --preview-live-gpu-glsl)
+    else
+      command=(@renderer@ --preview-live-glsl)
+    fi ;;
   --format-glsl) command=(@formatter@ --format /proc/self/fd/0) ;;
 esac
 command+=("${bundle[@]}")
@@ -62,5 +73,5 @@ exec @bwrap@ --die-with-parent --new-session --unshare-all --clearenv \
   --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --dir /run \
   --chdir / --setenv HOME /tmp --setenv TMPDIR /tmp \
   --setenv __EGL_VENDOR_LIBRARY_FILENAMES @mesaVendor@ \
-  --setenv MESA_SHADER_CACHE_DISABLE true --setenv LP_NUM_THREADS 1 \
+  --setenv MESA_SHADER_CACHE_DISABLE true --setenv LP_NUM_THREADS 4 \
   "$@" -- "${command[@]}"

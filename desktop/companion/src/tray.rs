@@ -124,6 +124,8 @@ pub fn audio_menu(
     items.extend([
         TrayItem::action("screensaver", screensaver_enabled.toggle_label()).enabled(!pending),
         TrayItem::action("quiet", quiet.toggle_label()).enabled(!pending || can_interrupt),
+        TrayItem::action("screensaver-now", "Start screensaver now")
+            .enabled(!quiet.blocks_playback()),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Papertoy Desktop"),
     ]);
@@ -165,6 +167,9 @@ pub fn create(
             }),
             TrayEvent::Menu(id) if id == "screensaver" => {
                 app.update(|s, _| s.toggle_screensaver_enabled())
+            }
+            TrayEvent::Menu(id) if id == "screensaver-now" => {
+                app.update(|s, _| s.start_screensaver_now())
             }
             TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
             TrayEvent::Menu(id) if id == "quit" => {
@@ -538,6 +543,26 @@ mod tests {
                 assert_eq!(
                     paused[3],
                     TrayItem::action("quiet", "Turn off Quiet mode").enabled(!pending)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_screensaver_is_available_only_when_quiet_is_off() {
+        for quiet in [Quiet::Off, Quiet::On, Quiet::Unavailable] {
+            for pending in [false, true] {
+                assert!(
+                    menu(
+                        Playback::Running,
+                        quiet,
+                        ScreensaverState::Disabled,
+                        pending
+                    )
+                    .contains(
+                        &TrayItem::action("screensaver-now", "Start screensaver now")
+                            .enabled(quiet == Quiet::Off)
+                    )
                 );
             }
         }

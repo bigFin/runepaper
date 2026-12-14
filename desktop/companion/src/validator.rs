@@ -396,7 +396,8 @@ pub fn format(helper: &Path, source: &str) -> Result<String, String> {
     if source.len() > MAX_SOURCE {
         return Err("Source exceeds the 1 MiB formatting limit.".into());
     }
-    let reply = run(helper, source, TIMEOUT, "--format-glsl", MAX_SOURCE)
+    let source = normalize_for_format(source);
+    let reply = run(helper, &source, TIMEOUT, "--format-glsl", MAX_SOURCE)
         .map_err(|e| format!("Formatting unavailable: {e}."))?;
     if !reply.full_input || !reply.status.success() {
         let log = String::from_utf8_lossy(&reply.diagnostics);
@@ -407,12 +408,84 @@ pub fn format(helper: &Path, source: &str) -> Result<String, String> {
     String::from_utf8(reply.stdout).map_err(|_| "Formatter returned invalid text.".into())
 }
 
+fn normalize_for_format(source: &str) -> String {
+    source
+        .chars()
+        .filter_map(|c| match c {
+            '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' => None,
+            '\u{a0}' => Some(' '),
+            _ => Some(c),
+        })
+        .collect()
+}
+
+fn preview_diagnostic(raw: &[u8]) -> Option<String> {
+    let log = String::from_utf8_lossy(raw);
+    let mut lines = log.lines().map(str::trim);
+    let line = lines
+        .clone()
+        .find(|l| l.starts_with("Note: No mainImage"))
+        .or_else(|| {
+            lines.find(|l| {
+                let message = if l.starts_with('[') {
+                    l.split_once("] ").map_or(*l, |(_, message)| message)
+                } else {
+                    l
+                };
+                message.starts_with("error: fragment compile:")
+                    || message.starts_with("error: program link:")
+            })
+        });
+    // PT1 still previews can fail in the renderer's normal draw path, which
+    // prefixes the useful driver lines with a multi-line generic explanation.
+    let render_diagnostic = || {
+        for (heading, prefix) in [
+            ("\nShader log:\n", "error: fragment compile:"),
+            ("\nProgram log:\n", "error: program link:"),
+        ] {
+            if let Some((_, body)) = log.split_once(heading) {
+                let mut entries = body.lines().map(str::trim).filter(|l| !l.is_empty());
+                if let Some(detail) = entries
+                    .clone()
+                    .find(|l| l.contains("error:") || l.starts_with("ERROR:"))
+                    .or_else(|| entries.next())
+                {
+                    return Some(format!("{prefix} {detail}"));
+                }
+            }
+        }
+        None
+    };
+    let rendered = line.is_none().then(render_diagnostic).flatten();
+    let line = line.or(rendered.as_deref()).or_else(|| {
+        log.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("Preview unavailable:") || *l == "Invalid bundle.")
+    })?;
+    let mut chars = line.chars().filter(|c| !c.is_control());
+    let mut concise: String = chars.by_ref().take(400).collect();
+    if chars.next().is_some() {
+        concise.push('…');
+    }
+    Some(concise)
+}
+
+fn preview_error(e: io::Error) -> String {
+    if e.kind() == io::ErrorKind::TimedOut {
+        "Preview timed out (heavy shader — still valid to apply).".into()
+    } else {
+        format!("Preview unavailable: {e}.")
+    }
+}
+
 fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {
-    if r.full_input && r.status.code() == Some(2) && r.stdout.is_empty() {
-        return Err(format!(
-            "Preview could not compile this shader. Use Validate for details. {}",
-            String::from_utf8_lossy(&r.diagnostics).trim()
-        ));
+    if !r.status.success() {
+        if let Some(message) = preview_diagnostic(&r.diagnostics) {
+            return Err(message);
+        }
+        if r.status.code() == Some(2) {
+            return Err("Preview could not compile this shader. Use Validate for details.".into());
+        }
     }
     if r.full_input
         && r.status.success()
@@ -451,13 +524,7 @@ pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String>
             PREVIEW_HEADER.len() + PREVIEW_BYTES,
             cancelled,
         )
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                "Preview unavailable: rendering timed out.".into()
-            } else {
-                format!("Preview unavailable: {e}.")
-            }
-        })?,
+        .map_err(preview_error)?,
     )
 }
 
@@ -667,6 +734,56 @@ mod tests {
     fn missing_compiler_is_not_invalid_glsl() {
         assert!(
             validate(Path::new("/nonexistent"), "shader").starts_with("Validation unavailable")
+        );
+    }
+    #[test]
+    fn formatting_normalizes_invisible_characters_without_changing_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("format");
+        let python = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        fs::write(&helper, format!("#!{}\nimport sys\nassert sys.argv[1:] == ['--format-glsl']\nsys.stdout.buffer.write(sys.stdin.buffer.read())\n", String::from_utf8_lossy(&python.stdout).trim())).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            format(
+                &helper,
+                "\u{feff}void\u{a0}mainImage\u{200b}(\u{200c})\r\n\u{200d}\n// café"
+            )
+            .unwrap(),
+            "void mainImage()\r\n\n// café"
+        );
+    }
+
+    #[test]
+    fn still_preview_errors_show_only_actionable_diagnostics() {
+        let failed = |log: &str| Reply {
+            status: std::process::ExitStatus::from_raw(2 << 8),
+            full_input: true,
+            stdout: Vec::new(),
+            diagnostics: log.as_bytes().to_vec(),
+            last_discarded: None,
+        };
+        for diagnostic in [
+            "error: fragment compile: 0:12(1): syntax error",
+            "[Image] error: program link: unresolved symbol",
+        ] {
+            let log = format!("papertoy-preview/1: llvmpipe\n{diagnostic}\nfollow-up\n");
+            assert_eq!(preview_frame(failed(&log)).unwrap_err(), diagnostic);
+        }
+        assert_eq!(
+            preview_frame(failed("papertoy-preview/1: llvmpipe\nerror: failed to compile shader!\nThis might mean the shader is broken\n\nShader log:\n0:11(2): warning: unused variable\n0:12(1): error: syntax error\n")).unwrap_err(),
+            "error: fragment compile: 0:12(1): error: syntax error",
+        );
+        let note = "Note: No mainImage(out vec4, in vec2) entry point found (this looks like a Common/helper shader file).";
+        let log = format!(
+            "papertoy-preview/1: llvmpipe\nerror: fragment compile: no matching function\n{note}\n"
+        );
+        assert_eq!(preview_frame(failed(&log)).unwrap_err(), note);
+        assert_eq!(
+            preview_error(io::ErrorKind::TimedOut.into()),
+            "Preview timed out (heavy shader — still valid to apply)."
         );
     }
 }

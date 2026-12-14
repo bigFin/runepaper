@@ -178,14 +178,17 @@ PanelWindow {
     exe = a.renderer.with_name('.papertoy-wrapped')
     def wallpaper_children(owner):
         return [p for p in direct(owner) if Path(f'/proc/{p}/exe').resolve() == exe]
-    def renderer(owner, mode):
+    def renderer(owner, mode, output=F['PEER']):
         def sample():
             matches = wallpaper_children(owner)
             require(len(matches) <= 1, 'duplicate renderers')
             if matches:
                 p, = matches
                 args = list(map(os.fsdecode, Path(f'/proc/{p}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')))
-                require(args[1:-1] == [mode, '--output', F['PEER']], f'wrong renderer args: {args}')
+                want = [mode, '--output', output] if output else ['--all-displays', mode]
+                if mode == '--audio-reactive':
+                    want += ['--audio-recipe', 'pulse-zoom', '--audio-recipe-strength', '0.7']
+                require(args[1:-1] == want, f'wrong renderer args: {args}')
                 recorder = None
                 if mode == '--audio-reactive':
                     graph = {n['id']: n for n in json.loads(d.run('pw-dump'))}
@@ -218,10 +221,18 @@ PanelWindow {
                 raw = saved.read_bytes()
                 data = tomllib.loads(raw.decode())
                 if data['revision'] == rev:
-                    want = dict(shader_path=str(shader), shader_source=shader.read_text(), selected_output=F['PEER'])
+                    content = dict(shader_path=str(shader), shader_source=shader.read_text())
+                    want = dict(selected_output=F['PEER'])
                     if playback:
-                        want['audio'] = 'system-playback'
-                    require(data == dict(version=1, revision=rev, last_confirmed=want), f'wrong profile: {data}')
+                        want['engine'] = dict(kind='paper-toy', brightness=100,
+                            content=dict(kind='glsl', **content),
+                            audio=dict(mode='system-playback', recipe='pulse-zoom', controls=dict(
+                                time_reactive=False, time_strength_percent=135,
+                                visual_reactive=False, visual_strength_percent=100, recipe_strength_percent=70)))
+                    else:
+                        want.update(content)
+                    require(data == dict(version=2 if playback else 1, revision=rev, last_confirmed=want),
+                            f'wrong profile: {data}')
                     (d.logs / f'profile-{rev}.toml').write_bytes(raw)
                     return raw
         return until(f'confirmed revision {rev}', sample)
@@ -260,7 +271,9 @@ PanelWindow {
             (d.logs / 'branded-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
             receipt(d, 'branded tray icon', width=width, height=height, icon_name=name)
         F['push'](d, 'choose-magenta', 'Magenta')
-        F['push'](d, 'settings-tab', 'Settings')
+        # These controls must be clickable in the initial 900×650 workspace
+        # without opening a tab or scrolling either column.
+        F['push'](d, 'all-displays', 'All Displays')
         F['push'](d, 'target', F['PEER'])
         F['push'](d, 'apply-off', 'Apply wallpaper')
         F['pixels'](d, 'off-frame', F['PEER'], F['COLORS']['Magenta'])
@@ -388,7 +401,6 @@ PanelWindow {
         # No Library choice during this launch: a display-only Apply must not
         # use Cyan (the first file) or re-read the now-edited Magenta on disk.
         shader.write_bytes(cyan)
-        F['push'](d, 'restored-settings-tab', 'Settings')
         F['push'](d, 'all-after-restore', 'All Displays')
         F['push'](d, 'apply-display-only', 'Apply wallpaper')
         A['linked'](d, monitor)
@@ -401,7 +413,8 @@ PanelWindow {
         before['last_confirmed']['selected_output'] = {'policy': 'all'}
         require(after == before and shader.read_bytes() == cyan,
                 'settings-only Apply did not preserve the saved shader snapshot')
-        (child,) = direct(owner)
+        # The unified workspace can keep an independent preview helper alive.
+        child = renderer(owner, '--audio-reactive', output=None)
         pids.append(child)
         quit(owner, child)
     if a.with_tray:
