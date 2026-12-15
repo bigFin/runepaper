@@ -103,7 +103,7 @@ def linked(d, endpoint):
 
 
 @contextlib.contextmanager
-def renderer(d, label, args, *, managed=False, all_displays=False, extra=None):
+def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, binary=None):
     env = {**d.env, **(extra or {}), 'WAYLAND_DEBUG': 'client'}
     if managed:
         env['PAPERTOY_MANAGED'] = '1'
@@ -112,7 +112,7 @@ def renderer(d, label, args, *, managed=False, all_displays=False, extra=None):
     log = d.logs / (label + '.log')
     with log.open('wb') as err:
         target = ['--all-displays', '--resolution', '160x90', '--frame-rate', '10'] if all_displays else ['--output', OUTPUT]
-        p = sp.Popen([d.args.binary, *target, *args], cwd=d.cwd, env=env, stdin=sp.PIPE,
+        p = sp.Popen([binary or d.args.binary, *target, *args], cwd=d.cwd, env=env, stdin=sp.PIPE,
                      stdout=sp.PIPE, stderr=err, start_new_session=True)
         assert p.stdin is not None and p.stdout is not None
         try:
@@ -195,6 +195,35 @@ def run(d):
     play = ['--audio-reactive']
     with contextlib.ExitStack() as app, contextlib.ExitStack() as audio:
         endpoints = private_audio(d, audio)
+        missing_binary = d.args.binary
+        missing_env = {}
+        if d.args.audio_wrapper:
+            # Like the pinned renderer's privacy fixture, test Test beat with
+            # recorder tools available. The Nix wrapper adds them back to PATH
+            # even when testing a missing recorder, so isolate just that case.
+            env = dict(d.env)
+            if d.args.egl_vendor:
+                env['__EGL_VENDOR_LIBRARY_FILENAMES'] = str(d.args.egl_vendor)
+            with watch(d, 'test-beat', silent=True), sp.Popen(
+                    [d.args.binary, '--preview-live-glsl', '--preview-test-beat',
+                     '01640300054b008700640000', '--preview-test-beat-channel0', '--preview-meter'],
+                    env=env, cwd=d.cwd, stdin=sp.PIPE, stdout=sp.PIPE) as preview:
+                try:
+                    preview.stdin.write(shader.read_bytes())
+                    preview.stdin.close()
+                    require(select.select([preview.stdout], [], [], 8)[0], 'Test beat timeout')
+                    require(preview.stdout.readline() == b'papertoy-live/2 384 216 rgba8 meter8\n',
+                            'missing metered preview')
+                    for _ in range(3):
+                        frame = preview.stdout.read(8 + 384 * 216 * 4)
+                        require(len(frame) == 331784 and frame[7] == 255, 'incomplete or inactive Test beat')
+                    proc = Path(f'/proc/{preview.pid}')
+                    missing_binary = (proc / 'exe').resolve(strict=True)
+                    for item in (proc / 'environ').read_bytes().split(b'\0'):
+                        if item.startswith(b'LD_LIBRARY_PATH='):
+                            missing_env['LD_LIBRARY_PATH'] = os.fsdecode(item.split(b'=', 1)[1])
+                finally:
+                    preview.kill()
         def quiet(label, args, **opts):
             with watch(d, label, silent=True), renderer(d, label, args, **opts):
                 time.sleep(.5)
@@ -211,7 +240,7 @@ def run(d):
         helpers = d.root / 'helpers'
         helpers.mkdir()
         (helpers / 'wpctl').symlink_to(shutil.which('wpctl'))
-        quiet('missing-recorder', [*play, shader], extra={'PATH': str(helpers)})
+        quiet('missing-recorder', [*play, shader], binary=missing_binary, extra={**missing_env, 'PATH': str(helpers)})
         require(b'pw-record was not found' in (d.logs / 'missing-recorder.log').read_bytes(), 'missing-recorder not exercised; use a non-audio-wrapper binary')
         with watch(d, 'demo-default', [monitor(A)]), renderer(d, 'demo-default', ['--demo']):
             linked(d, monitor(A))
@@ -251,6 +280,8 @@ def run(d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('binary', type=lambda s: Path(s).resolve(strict=True))
+    ap.add_argument('--audio-wrapper', action='store_true',
+                    help='test the Nix audio wrapper, using its exact ELF alone for missing-recorder')
     ap.add_argument('--egl-vendor', type=lambda s: Path(s).resolve(strict=True))
     ap.add_argument('--evidence', type=Path)
     args = ap.parse_args()

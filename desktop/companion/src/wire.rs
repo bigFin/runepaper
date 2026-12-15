@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(8);
 const LOG_BYTES: usize = 4096;
 pub const READY: u8 = 0x80;
+pub const READY_PARAMS: u8 = 0x84;
+pub const PARAMS_PREPARED: u8 = 0x85;
+pub const OP_SET_PARAMS: u8 = 0x04;
+pub const OP_APPLY_WITH_PARAMS: u8 = 0x05;
+pub const INVALID_PARAMS: u8 = 0x97;
+pub const PARAM_RESOURCE_LIMIT: u8 = 0x98;
 pub const SWAPPED: u8 = 0x81;
 pub const FINALIZED: u8 = 0x82;
 pub const ROLLED_BACK: u8 = 0x83;
@@ -29,6 +35,46 @@ pub const LIMIT_HINT: &str =
 pub const OUTPUT_LOST: u8 = 0xff;
 fn loss(version: u8) -> u8 {
     if version == 2 { WAITING } else { 0x96 }
+}
+
+pub fn encode_render_params(
+    brightness: u8,
+    recipe: store::AudioRecipe,
+    controls: store::AudioControls,
+) -> [u8; 12] {
+    use store::{AudioRecipe, AudioVisualStyle};
+    let style = match controls.visual_style {
+        AudioVisualStyle::Blend => 0,
+        AudioVisualStyle::Pulse => 1,
+        AudioVisualStyle::Drift => 2,
+        AudioVisualStyle::Strobe => 3,
+        AudioVisualStyle::Heat => 4,
+    };
+    let effect = match recipe {
+        AudioRecipe::ShaderOnly => 0,
+        AudioRecipe::SoftGlow => 1,
+        AudioRecipe::PulseZoom => 2,
+        AudioRecipe::HeatShift => 3,
+        AudioRecipe::ImpactFlash => 4,
+        AudioRecipe::ShockRing => 5,
+    };
+    let flags = u8::from(controls.time_reactive) | (u8::from(controls.visual_reactive) << 1);
+    let [t0, t1] = controls.time_strength_percent.to_be_bytes();
+    let [v0, v1] = controls.visual_strength_percent.to_be_bytes();
+    [
+        1,
+        brightness,
+        flags,
+        style,
+        effect,
+        controls.recipe_strength_percent,
+        t0,
+        t1,
+        v0,
+        v1,
+        0,
+        0,
+    ]
 }
 
 pub fn valid_output(s: &str) -> bool {
@@ -161,7 +207,15 @@ fn header(version: u8, op: u8, id: u64, len: u32) -> [u8; 16] {
     h[12..].copy_from_slice(&len.to_be_bytes());
     h
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum ContentId {
+    Glsl(blake3::Hash),
+    Bundle(store::BundleRef),
+}
+
 pub struct Renderer {
+    pub supports_params: bool,
+    pub content_id: ContentId,
     pub version: u8,
     pub brightness: u8,
     pub output: DisplayTarget,
@@ -200,6 +254,14 @@ pub(super) struct Shader<'a> {
     pub brightness: u8,
 }
 impl<'a> Shader<'a> {
+    pub fn content_id(&self) -> ContentId {
+        match self.content {
+            PaperToyContent::Glsl { shader_source, .. } => {
+                ContentId::Glsl(blake3::hash(shader_source.as_bytes()))
+            }
+            PaperToyContent::Bundle { snapshot, .. } => ContentId::Bundle(snapshot.clone()),
+        }
+    }
     pub fn version(&self) -> u8 {
         match self.content {
             PaperToyContent::Glsl { .. } => 1,
@@ -340,6 +402,7 @@ impl Renderer {
         cmd.arg(file.path())
             .process_group(0)
             .env("PAPERTOY_MANAGED", "1")
+            .env("PAPERTOY_MANAGED_PARAMS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -372,6 +435,8 @@ impl Renderer {
         let rx = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         let mut r = Self {
+            supports_params: false,
+            content_id: shader.content_id(),
             version: shader.version(),
             brightness: shader.brightness,
             output: source.selected_output.clone(),
@@ -418,6 +483,7 @@ impl Renderer {
                     io::Error::other(format!("{e}. {reason}"))
                 }
             })?;
+        r.supports_params = op == READY_PARAMS;
         Ok((r, op))
     }
     pub fn detail(&self) -> String {
@@ -487,7 +553,16 @@ impl Renderer {
         } else {
             store::MAX_SHADER_SOURCE_BYTES
         };
-        if id == 0 || !matches!(op, 1..=3) || (op == 1) == bytes.is_empty() || bytes.len() > limit {
+        let valid = match op {
+            1 => (1..=limit).contains(&bytes.len()),
+            2 | 3 => bytes.is_empty(),
+            OP_SET_PARAMS => self.supports_params && bytes.len() == 12,
+            OP_APPLY_WITH_PARAMS => {
+                self.supports_params && (13..=limit + 12).contains(&bytes.len())
+            }
+            _ => false,
+        };
+        if id == 0 || !valid {
             return Err(io::Error::other("invalid renderer request"));
         }
         for part in [&header(self.version, op, id, bytes.len() as u32)[..], bytes] {
@@ -644,6 +719,53 @@ fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_params_match_papertoy_records() {
+        use store::{AudioRecipe::*, AudioVisualStyle::*};
+        for (effect, recipe) in [
+            ShaderOnly,
+            SoftGlow,
+            PulseZoom,
+            HeatShift,
+            ImpactFlash,
+            ShockRing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (style, visual_style) in [Blend, Pulse, Drift, Strobe, Heat].into_iter().enumerate()
+            {
+                for flags in 0..4 {
+                    let controls = store::AudioControls {
+                        time_reactive: flags & 1 != 0,
+                        visual_reactive: flags & 2 != 0,
+                        time_strength_percent: 135,
+                        visual_strength_percent: 1000,
+                        visual_style,
+                        recipe_strength_percent: 33,
+                        bind_audio_channel0: true,
+                    };
+                    assert_eq!(
+                        encode_render_params(78, recipe, controls),
+                        [
+                            1,
+                            78,
+                            flags,
+                            style as u8,
+                            effect as u8,
+                            33,
+                            0,
+                            135,
+                            3,
+                            232,
+                            0,
+                            0
+                        ]
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn versions_and_terminal_statuses_are_session_scoped() {
         for version in [1, 2] {

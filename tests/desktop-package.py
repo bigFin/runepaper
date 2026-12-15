@@ -2,7 +2,7 @@
 """Install a built desktop output in a fresh Nix profile; start by desktop ID on private Sway.
 
 Use the exact renderer path in the installed desktop wrapper. The private test needs
-headless Sway, grim, tesseract, gtk-launch, D-Bus, PipeWire and WirePlumber. Optionally pass
+headless Sway, grim, tesseract, wtype, gtk-launch, D-Bus, PipeWire and WirePlumber. Optionally pass
 --egl-vendor and --vulkan-icd for software rendering, and --with-tray for Swaybar.
 """
 import argparse
@@ -182,6 +182,13 @@ PanelWindow {
     def recording_streams():
         return [n for n in json.loads(d.run('pw-dump'))
                 if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
+    def recorder_pid(child):
+        graph = {n['id']: n for n in json.loads(d.run('pw-dump'))}
+        stream, = [n['info']['props'] for n in graph.values()
+                   if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
+        pid = int(graph[int(stream['client.id'])]['info']['props']['pipewire.sec.pid'])
+        require(pid in direct(child), 'record node was not opened by the packaged renderer')
+        return pid
     def renderer(owner, mode, output=F['PEER']):
         def sample():
             matches = wallpaper_children(owner)
@@ -193,13 +200,7 @@ PanelWindow {
                 if mode == '--audio-reactive':
                     want += ['--audio-recipe', 'pulse-zoom', '--audio-recipe-strength', '0.7']
                 require(args[1:-1] == want, f'wrong renderer args: {args}')
-                recorder = None
-                if mode == '--audio-reactive':
-                    graph = {n['id']: n for n in json.loads(d.run('pw-dump'))}
-                    stream, = [n['info']['props'] for n in graph.values()
-                               if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
-                    recorder = int(graph[int(stream['client.id'])]['info']['props']['pipewire.sec.pid'])
-                    require(recorder in direct(p), 'record node was not opened by the packaged renderer')
+                recorder = recorder_pid(p) if mode == '--audio-reactive' else None
                 receipt(d, 'owned renderer', controller=owner, pid=p, executable=str(exe), argv=args,
                         recorder=recorder, recorder_exe=os.readlink(f'/proc/{recorder}/exe') if recorder else None)
                 return p
@@ -505,6 +506,35 @@ PanelWindow {
                     f'microphone swap changed renderer {[mic_child]} to {after_children} '
                     f'or capture streams {mic_streams} to {after_streams}')
             receipt(d, 'microphone shader swapped in place', pid=mic_child, streams=mic_streams)
+
+            def check_live(label, gain, name, color):
+                F['push'](d, label, 'Apply wallpaper')
+                F['pixels'](d, label + '-frame', F['PEER'], color)
+                S['status'](d, label + '-confirmed', 'Confirmed ' + name)
+                engine = tomllib.loads(saved.read_text())['last_confirmed']['engine']
+                require(engine['brightness'] == gain and engine['audio']['recipe'] == 'shader-only'
+                        and engine['audio']['mode'] == 'microphone'
+                        and Path(engine['content']['shader_path']).stem == name, f'wrong live settings: {engine}')
+                require(wallpaper_children(owner) == [mic_child] and streams() == mic_streams
+                        and recorder_pid(mic_child) == recorder, 'live controls replaced PaperToy or the recorder')
+                receipt(d, label + ' confirmed without a new prompt', pid=mic_child,
+                        recorder=recorder, streams=mic_streams, brightness=gain, recipe='shader-only', shader=name)
+
+            recorder = recorder_pid(mic_child)
+            receipt(d, 'before live controls', pid=mic_child, recorder=recorder, streams=mic_streams)
+            # Expose the recipe row and numeric editor without changing display policy.
+            window = f'[con_id={F["window"](d)["id"]}]'
+            F['sway'](d, window, 'resize set 1200 750, move position center')
+            F['push'](d, 'choose-shader-only', 'Shader only')
+            F['push'](d, 'expand-brightness', 'Wallpaper brightness')
+            F['push'](d, 'edit-brightness', '100')
+            d.run('wtype', '-s', '150', '-k', 'End', '-k', 'BackSpace', '-k', 'BackSpace', '-k', 'BackSpace', '60')
+            check_live('live-recipe-brightness', 60, 'Cyan', (0, 153, 153))
+            F['push'](d, 'reset-brightness', 'Reset to 100%')
+            choose('select-combined', 'Magenta')
+            check_live('live-shader-and-reset', 100, 'Magenta', F['COLORS']['Magenta'])
+            F['push'](d, 'collapse-brightness', 'Wallpaper brightness')
+            F['sway'](d, window, 'resize set 900 650, move position center')
 
             F['push'](d, 'stop-synthetic-mic', 'Stop microphone & pause wallpaper')
             until('microphone and renderer stopped', lambda: not live(mic_child) and not streams())

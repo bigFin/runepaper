@@ -209,6 +209,40 @@ fn set_capped(s: &mut Settings, value: bool) {
     }
 }
 
+fn orientation_warning(s: &Settings) -> Option<String> {
+    let defaults = s.display_draft.preferences().ok()?;
+    let mismatch = |(name, [width, height]): (&str, [u32; 2])| {
+        let connector = s
+            .override_drafts
+            .get(name)
+            .map(Draft::preferences)
+            .transpose()
+            .ok()?;
+        let [w, h] = s.effective_render(defaults, connector).resolution?;
+        let orientation = if width < height && w > h {
+            "portrait"
+        } else if width > height && w < h {
+            "landscape"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "PaperToy stretches {w}×{h} to fill {name} ({width}×{height}). Use Native, Balanced (75%), Economy (50%) or matching {orientation} dimensions."
+        ))
+    };
+    if let Some(name) = &s.editing_name {
+        return mismatch(s.connector_reference(name)?);
+    }
+    match s.output.as_ref()? {
+        DisplayTarget::Named(name) => mismatch(s.connector_reference(name)?),
+        DisplayTarget::All => s
+            .outputs
+            .iter()
+            .filter_map(|name| s.connector_reference(name))
+            .find_map(mismatch),
+    }
+}
+
 pub fn view(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
     let editing = s.editing_name.as_ref();
@@ -275,6 +309,13 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .on_change(|s: &mut Settings, _| mark_render_edit(s))
                 .build(k)
                 .key("render-size"),
+        );
+    }
+    if let Some(warning) = orientation_warning(s) {
+        sizes = sizes.child(
+            caption(&warning)
+                .key("orientation-warning")
+                .live_region(rune::LiveRegion::Polite),
         );
     }
     let mut rates = row()
@@ -378,6 +419,98 @@ mod tests {
             scale: 2.,
             primary,
         }
+    }
+
+    #[test]
+    fn named_portrait_override_takes_priority_over_landscape_defaults() {
+        let mut s = Settings {
+            output: Some(DisplayTarget::Named("DP-1".into())),
+            display_draft: custom("1920x1080"),
+            ..Default::default()
+        };
+        discover(&[monitor("DP-1", (1440, 3440), true)]).install(&mut s);
+        assert!(orientation_warning(&s).is_some());
+        for draft in [
+            Draft {
+                quality: Quality::Balanced,
+                ..Default::default()
+            },
+            custom("720x1280"),
+        ] {
+            s.override_drafts.insert("DP-1".into(), draft);
+            assert!(orientation_warning(&s).is_none());
+        }
+    }
+
+    #[test]
+    fn shader_recommendation_can_introduce_or_suppress_orientation_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shader = tmp.path().join("example.glsl");
+        let mut s = Settings {
+            output: Some(DisplayTarget::Named("DP-1".into())),
+            confirmed_shader: Some(shader.clone()),
+            render_preferences: crate::render_preferences::Store::load(&tmp.path().join("private")),
+            ..Default::default()
+        };
+        discover(&[monitor("DP-1", (1440, 3440), true)]).install(&mut s);
+        s.render_preferences
+            .save_recommendation(&shader, custom("1920x1080").preferences().unwrap())
+            .unwrap();
+        assert!(orientation_warning(&s).unwrap().contains("1920×1080"));
+        s.render_policy = Policy::Override;
+        assert!(orientation_warning(&s).is_none());
+
+        s.display_draft = custom("1920x1080");
+        s.render_preferences
+            .save_recommendation(&shader, custom("720x1280").preferences().unwrap())
+            .unwrap();
+        assert!(orientation_warning(&s).is_some());
+        s.render_policy = Policy::UseShader;
+        assert!(orientation_warning(&s).is_none());
+    }
+
+    fn custom(size: &str) -> Draft {
+        Draft {
+            quality: Quality::Custom,
+            size: TextEdit::new(size),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fixed_sizes_warn_only_for_opposite_orientations_including_overrides() {
+        let mut s = Settings {
+            output: Some(DisplayTarget::Named("DP-1".into())),
+            ..Default::default()
+        };
+        discover(&[
+            monitor("DP-1", (1440, 3440), true),
+            monitor("DP-2", (1920, 1080), false),
+        ])
+        .install(&mut s);
+        s.display_draft = custom("1920x1080");
+        let warning = orientation_warning(&s).unwrap();
+        assert!(warning.contains("DP-1") && warning.contains("portrait"));
+        for draft in [
+            custom("720x1280"),
+            custom("1920x"),
+            custom("720x720"),
+            Draft::default(),
+        ] {
+            s.display_draft = draft;
+            assert!(orientation_warning(&s).is_none());
+        }
+        s.display_draft = custom("1920x1080");
+        s.output = Some(DisplayTarget::All);
+        assert!(orientation_warning(&s).is_some());
+        s.override_drafts.insert("DP-1".into(), custom("720x1280"));
+        assert!(orientation_warning(&s).is_none());
+        s.editing_name = Some("DP-2".into());
+        assert!(orientation_warning(&s).is_none());
+        s.override_drafts.insert("DP-2".into(), custom("720x1280"));
+        assert!(orientation_warning(&s).unwrap().contains("landscape"));
+        s.editing_name = Some("disconnected".into());
+        assert!(orientation_warning(&s).is_none());
     }
 
     #[test]

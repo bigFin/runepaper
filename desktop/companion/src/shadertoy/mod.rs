@@ -14,7 +14,6 @@ use std::sync::{
 
 #[derive(Default)]
 pub struct Browser {
-    pub active: bool,
     pub ui: Option<AppHandle<Settings>>,
     worker: Option<SyncSender<client::Search>>,
     pending: Option<Arc<AtomicBool>>,
@@ -55,7 +54,6 @@ impl Browser {
         self.notice.clear();
     }
     pub fn leave(&mut self) {
-        self.active = false;
         self.cancel();
         self.deselect();
         self.key_input = TextEdit::default();
@@ -143,7 +141,7 @@ impl Browser {
         else {
             return;
         };
-        match worker.map(|tx| tx.try_send(Request::Shadertoy(source, token.clone()))) {
+        match worker.map(|tx| tx.try_send(Request::Import(source, token.clone()))) {
             Some(Ok(())) => self.submitted_validation = true,
             Some(Err(TrySendError::Full(_))) => (), // retried on the next validator completion
             _ => {
@@ -185,28 +183,17 @@ impl Browser {
     }
 }
 
-pub fn switch(s: &mut Settings, online: bool) {
+pub fn enter(s: &mut Settings) {
     let b = &mut s.shadertoy;
-    if online == b.active {
-        return;
-    }
-    if online {
-        b.active = true;
-        if b.key.is_none() {
-            match key_store::load(&s.profile_dir) {
-                Ok(key) => {
-                    b.remembered = key.is_some();
-                    b.key = key
-                }
-                Err(_) => b.notice = "Cannot read shadertoy.key. Check profile permissions.".into(),
+    if b.key.is_none() {
+        match key_store::load(&s.profile_dir) {
+            Ok(key) => {
+                b.remembered = key.is_some();
+                b.key = key
             }
+            Err(_) => b.notice = "Cannot read shadertoy.key. Check profile permissions.".into(),
         }
-    } else {
-        b.leave();
-        s.sync_editor(false);
     }
-    s.reset_preview();
-    s.sync_live_preview();
 }
 
 fn use_key(s: &mut Settings, remember: bool) {
@@ -259,23 +246,8 @@ fn select(s: &mut Settings, card: Arc<compat::Card>) {
     b.selected = Some(card);
     s.request_preview();
 }
-fn blocked(s: &Settings) -> Option<&'static str> {
-    if s.editor.open && s.editor.dirty() {
-        Some("Save or discard your Local edits before applying.")
-    } else if s.quiet.blocks_playback() || s.quiet_starting {
-        Some("Turn Quiet mode off to apply.")
-    } else if s.microphone_prompt.is_some() {
-        Some("Confirm or cancel the microphone request first.")
-    } else if s.apply_pending() {
-        Some("Wait for the current wallpaper operation.")
-    } else if s.output.is_none() {
-        Some("Choose a display under Hardware & Displays in Local first.")
-    } else {
-        None
-    }
-}
 fn save(s: &mut Settings, apply: bool) {
-    if apply && let Some(reason) = blocked(s) {
+    if apply && let Some(reason) = s.import_apply_blocked() {
         s.shadertoy.notice = reason.into();
         return;
     }
@@ -287,9 +259,7 @@ fn save(s: &mut Settings, apply: bool) {
         Ok(path) => {
             b.notice = format!("Saved {}. Wallpaper unchanged.", path.display());
             if apply {
-                b.leave();
-                s.choose_shader(path.clone());
-                s.apply_draft(Some((path, digest)));
+                s.apply_import(path, digest);
             }
             s.catalog_command(Command::Open);
         }
@@ -318,6 +288,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
     let mut panel = col()
         .gap(space::S2)
         .w_full()
+        .child(note("Live browsing requires a personal Shadertoy API key. Community works offline without a key."))
         .child(note(
             "Uses the Shadertoy.com API. Only shaders published as Public + API appear here.",
         ))
@@ -459,6 +430,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                     .pixels_fit(frame, rune::SurfaceFit::Fit),
             );
         }
+        detail = detail.children(crate::settings::preview_meter(s, k));
         if !s.preview_notice.is_empty() {
             detail = detail.child(note(&s.preview_notice))
         }
@@ -470,11 +442,11 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                     }))
                     .child(action(
                         "Save & Apply",
-                        b.validated.is_none() || blocked(s).is_some(),
+                        b.validated.is_none() || s.import_apply_blocked().is_some(),
                         |s| save(s, true),
                     )),
             );
-            if let Some(reason) = blocked(s) {
+            if let Some(reason) = s.import_apply_blocked() {
                 detail = detail.child(note(reason))
             }
         }
@@ -499,6 +471,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
 mod tests {
     use super::*;
     use crate::controller::{Action, Job, Playback, Quiet, ShaderSource};
+    use crate::settings::Workspace;
     use serde_json::json;
     use std::{fs, sync::mpsc::sync_channel};
 
@@ -514,13 +487,13 @@ mod tests {
             profile_dir: tmp.path().join("profile"),
             ..Default::default()
         };
-        switch(&mut s, true);
+        s.switch_workspace(Workspace::Shadertoy);
         s.shadertoy.key_input = TextEdit::new("TestSecret");
         use_key(&mut s, false);
         assert!(!s.profile_dir.exists());
         assert!(s.shadertoy.key_input.text.is_empty());
-        switch(&mut s, false);
-        switch(&mut s, true);
+        s.switch_workspace(Workspace::Local);
+        s.switch_workspace(Workspace::Shadertoy);
         assert_eq!(s.shadertoy.key.as_deref(), Some("TestSecret"));
         use_key(&mut s, true);
         assert_eq!(fs::read_dir(&s.profile_dir).unwrap().count(), 1);
@@ -634,7 +607,7 @@ mod tests {
             ..Default::default()
         };
         s.load_audio(global);
-        switch(&mut s, true);
+        s.switch_workspace(Workspace::Shadertoy);
         let card = compat::parse(
             json!({
                 "info":{"id":"abc123","name":"Storm","username":"Jane"},
@@ -644,7 +617,7 @@ mod tests {
         )
         .unwrap();
         select(&mut s, Arc::new(card));
-        let Request::Shadertoy(bytes, token) = requests.try_recv().unwrap() else {
+        let Request::Import(bytes, token) = requests.try_recv().unwrap() else {
             panic!()
         };
         save(&mut s, true);
@@ -679,10 +652,10 @@ mod tests {
             ..Default::default()
         };
         let card = fixture();
-        s.shadertoy.active = true;
+        s.switch_workspace(Workspace::Shadertoy);
         s.shadertoy.cards.push(card.clone());
         select(&mut s, card.clone());
-        let Request::Shadertoy(_, token) = requests.try_recv().unwrap() else {
+        let Request::Import(_, token) = requests.try_recv().unwrap() else {
             panic!("selection did not request validation");
         };
         s.shadertoy.validated(token, Ok(()));
@@ -701,7 +674,7 @@ mod tests {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.);
-            assert!(rt.state.shadertoy.active);
+            assert_eq!(rt.state.workspace, Workspace::Shadertoy);
             assert!(Arc::ptr_eq(
                 rt.state.shadertoy.selected.as_ref().unwrap(),
                 &card
@@ -739,7 +712,7 @@ mod tests {
             output: Some(papertoy_profile_store::DisplayTarget::All),
             ..Default::default()
         };
-        switch(&mut s, true);
+        s.switch_workspace(Workspace::Shadertoy);
         assert!(s.shadertoy.worker.is_none() && !s.shadertoy.show_all);
         let card = fixture();
         let token = Arc::new(AtomicBool::new(false));
@@ -756,7 +729,7 @@ mod tests {
         );
         assert!(requests.try_recv().is_err() && s.live_generation.is_none());
         select(&mut s, card.clone());
-        let Request::Shadertoy(source, token) = requests.try_recv().unwrap() else {
+        let Request::Import(source, token) = requests.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!(&*source, card.artifact.as_ref().unwrap().bytes());
@@ -781,6 +754,7 @@ mod tests {
                     digest,
                 },
                 Some(&source),
+                crate::live_preview::Mode::Silent,
             )))
             .unwrap();
         assert!(Arc::ptr_eq(&same, s.live_generation.as_ref().unwrap()));
@@ -815,16 +789,16 @@ mod tests {
             validator: Some(tx),
             ..Default::default()
         };
-        switch(&mut s, true);
+        s.switch_workspace(Workspace::Shadertoy);
         select(&mut s, fixture());
-        let Request::Shadertoy(_, stale) = rx.try_recv().unwrap() else {
+        let Request::Import(_, stale) = rx.try_recv().unwrap() else {
             panic!()
         };
         select(&mut s, fixture());
         assert!(stale.load(Ordering::Acquire));
         s.shadertoy.validated(stale, Ok(()));
         assert!(s.shadertoy.validated.is_none());
-        let Request::Shadertoy(_, active) = rx.try_recv().unwrap() else {
+        let Request::Import(_, active) = rx.try_recv().unwrap() else {
             panic!()
         };
         s.shadertoy.validated(active, Err("remote error".into()));
@@ -834,6 +808,6 @@ mod tests {
         s.preview_window_closed();
         assert!(pending.load(Ordering::Acquire));
         s.shadertoy.finish(pending, Err("stale"));
-        assert!(s.shadertoy.notice.is_empty() && !s.shadertoy.active);
+        assert!(s.shadertoy.notice.is_empty() && s.workspace == Workspace::Local);
     }
 }

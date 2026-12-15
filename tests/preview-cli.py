@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check packaged silent still and live previews without a Wayland session."""
+"""Check packaged still, silent live and simulated live previews without Wayland."""
 
 import argparse
 import os
@@ -69,6 +69,33 @@ def exact(stream, length, timeout=8):
     return bytes(data)
 
 
+params = '016400000046008700640000'
+beat = ['--preview-test-beat', params]
+channel = '--preview-test-beat-channel0'
+meter = '--preview-meter'
+bad = []
+for mode in ('--validate-glsl', '--preview-glsl', '--preview-still', '--preview-live',
+             '--export-still', '--export-still-glsl', '--format-glsl'):
+    prefix = [mode, '100', '100'] if mode.startswith('--export') else [mode]
+    bad.extend(prefix + flags for flags in (beat, [channel], [meter]))
+for mode in ('--preview-live-glsl', '--preview-live-auto-glsl'):
+    bad.extend([mode, *flags] for flags in (
+        [channel], [*beat, channel, '--bundle'], [meter, meter], beat * 2,
+        [*beat, channel, channel], ['--bundle', '--bundle'], ['--preview-test-beat']))
+    bad.extend([mode, '--preview-test-beat', value] for value in (
+        params[:-1], params + '0', 'G' + params[1:], '02' + params[2:], params[:-1] + '1'))
+for flags in bad:
+    result = subprocess.run([helper, *flags], input=animation, capture_output=True, timeout=4)
+    assert result.returncode == 3 and not result.stdout and not result.stderr, (flags, result)
+print(f"PASS: {len(bad)} invalid and non-live simulated audio options rejected")
+
+meter_header = b"papertoy-live/2 384 216 rgba8 meter8\n"
+meter_shader = b"""void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(iAudioLevel, iAudioBass, iAudioMid, 1.);
+    if (p.x > 1.) c = vec4(iAudioTreble, iAudioBeat, iAudioImpact, 1.);
+    if (p.x > 2.) c = vec4(iAudioEnergy, iAudioActive, float(iChannelResolution[0].x == 512.), 1.);
+}
+"""
 for mode in ("--preview-live-glsl", "--preview-live-auto-glsl"):
     # A file lets us inspect driver diagnostics after terminating a streaming
     # process without a PIPE that can fill while we wait for its frames.
@@ -91,6 +118,29 @@ for mode in ("--preview-live-glsl", "--preview-live-auto-glsl"):
         if expected:
             assert ('llvmpipe' in backend) == (expected == 'software'), backend
     print(f"PASS: {mode} advances time and frame with silent audio ({backend})")
+    for flags in ([meter], [*beat, meter, channel]):
+        with subprocess.Popen([helper, mode, *flags], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as live:
+            try:
+                live.stdin.write(meter_shader)
+                live.stdin.close()
+                assert exact(live.stdout, len(meter_header)) == meter_header
+                samples = set()
+                for _ in range(4):
+                    sample = exact(live.stdout, 8)
+                    frame = exact(live.stdout, 384 * 216 * 4)
+                    assert frame[3::4] == b'\xff' * (384 * 216)
+                    rgb = frame[:3] + frame[4:7] + frame[8:10]
+                    assert all(abs(x-y) <= 1 for x, y in zip(sample, rgb)), (sample, rgb)
+                    if channel in flags:
+                        assert sample[7] == frame[10] == 255
+                    else:
+                        assert sample == bytes(8)
+                    samples.add(sample)
+                assert (len(samples) > 1) == (channel in flags)
+            finally:
+                live.terminate()
+    print(f"PASS: {mode} silent meter, Test beat channel 0 and all eight synchronized values")
 
 unformatted = b"void mainImage(out vec4 c,in vec2 p){c=vec4(1);}\n"
 formatted = subprocess.run(

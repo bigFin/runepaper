@@ -16,11 +16,36 @@ case "$mode" in
     shift 2 ;;
   *) exit 3 ;;
 esac
-bundle=()
-if [ "$#" != 0 ]; then
-  [ "$#" = 1 ] && [ "$1" = --bundle ] || exit 3
-  bundle=(--bundle)
-fi
+options=()
+bundle=false beat=false channel=false meter=false
+while [ "$#" != 0 ]; do
+  if [ "$1" = --bundle ]; then
+    [ "$bundle" = false ] || exit 3
+    bundle=true
+  else
+    case "$mode" in
+      --preview-live-glsl|--preview-live-auto-glsl) ;;
+      *) exit 3 ;;
+    esac
+    case "$1" in
+      --preview-test-beat)
+        [[ $beat = false && $# -ge 2 && $2 =~ ^[0-9a-fA-F]{24}$ ]] || exit 3
+        beat=true
+        options+=("$1")
+        shift ;;
+      --preview-test-beat-channel0)
+        [ "$channel" = false ] || exit 3
+        channel=true ;;
+      --preview-meter)
+        [ "$meter" = false ] || exit 3
+        meter=true ;;
+      *) exit 3 ;;
+    esac
+  fi
+  options+=("$1")
+  shift
+done
+[[ $channel = false || ( $beat = true && $bundle = false ) ]] || exit 3
 device=
 gpu_bound=false
 if [ "$mode" = --preview-live-auto-glsl ]; then
@@ -68,7 +93,7 @@ case "$mode" in
     fi ;;
   --format-glsl) command=(@formatter@ --format /proc/self/fd/0) ;;
 esac
-command+=("${bundle[@]}")
+command+=("${options[@]}")
 exec @bwrap@ --die-with-parent --new-session --unshare-all --clearenv \
   --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --dir /run \
   --chdir / --setenv HOME /tmp --setenv TMPDIR /tmp \

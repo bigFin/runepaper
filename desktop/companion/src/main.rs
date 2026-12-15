@@ -4,6 +4,8 @@ mod audio_editor;
 mod audio_preferences;
 mod bundle;
 mod catalog;
+mod common_import;
+mod community;
 mod controller;
 mod displays;
 mod editor;
@@ -365,13 +367,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || {
             while !stopping.load(Ordering::Acquire) {
                 match validate_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(validator::Request::Shadertoy(source, token)) => {
+                    Ok(validator::Request::Import(source, token)) => {
                         let result = preview_helper
                             .as_ref()
                             .ok_or_else(|| "Validation needs the packaged sandbox.".to_owned())
                             .and_then(|helper| validator::validate_import(helper, &source, &token));
                         updates.update(move |s, _| {
-                            s.shadertoy.validated(token, result);
+                            match s.workspace {
+                                settings::Workspace::Community => {
+                                    community::validated(s, token, result)
+                                }
+                                settings::Workspace::Shadertoy => {
+                                    s.shadertoy.validated(token, result)
+                                }
+                                _ => (),
+                            }
+                            s.sync_live_preview();
+                        });
+                    }
+                    Ok(validator::Request::Project(project)) => {
+                        let result = preview_helper
+                            .as_ref()
+                            .ok_or_else(|| "Validation needs the packaged sandbox.".to_owned())
+                            .and_then(|helper| project.validate(helper));
+                        updates.update(move |s, tx| {
+                            common_import::finish(s, tx, project, result);
                             s.sync_live_preview();
                         });
                     }

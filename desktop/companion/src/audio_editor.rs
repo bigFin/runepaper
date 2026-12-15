@@ -165,31 +165,61 @@ impl Settings {
             .unwrap_or(self.audio)
     }
 
+    fn audio_choices(&self, path: Option<&Path>) -> Result<(Global, Option<Override>), String> {
+        let global = self.audio_draft.global(self.audio, self.recipe)?;
+        let item = path
+            .and_then(|path| {
+                source_key(path)
+                    .and_then(|key| self.audio_editor.drafts.get(key))
+                    .map(|draft| draft.item_for(path))
+            })
+            .transpose()
+            .map_err(|why| format!("Shader audio overrides: {why}"))?;
+        Ok((global, item))
+    }
+
+    fn resolve_choices(
+        &self,
+        path: Option<&Path>,
+        global: Global,
+        item: Option<Override>,
+    ) -> (AudioMode, AudioRecipe, AudioControls) {
+        let item = item
+            .or_else(|| path.map(|p| self.audio_preferences.item(p)))
+            .unwrap_or_default();
+        let (mode, recipe, mut controls) = crate::audio_preferences::resolve(global, item);
+        if path.is_some_and(crate::bundle::path) {
+            controls.bind_audio_channel0 = false;
+        }
+        (mode, recipe, controls)
+    }
+
+    // Community, remote and new documents have no Local override. Never
+    // borrow the selection behind their workspace or persist a preview edit.
+    pub(super) fn preview_draft(
+        &self,
+        path: Option<&Path>,
+    ) -> Result<(AudioMode, AudioRecipe, AudioControls, u8), String> {
+        let (global, item) = self.audio_choices(path)?;
+        let (mode, recipe, controls) = self.resolve_choices(path, global, item);
+        Ok((mode, recipe, controls, self.brightness.percent()?))
+    }
+
     pub(super) fn save_audio_for_apply(
         &mut self,
     ) -> Result<(AudioMode, AudioRecipe, AudioControls), String> {
-        let global = self.audio_draft.global(self.audio, self.recipe)?;
         let path = self
             .selected()
             .cloned()
             .ok_or("Choose a shader before applying audio settings.")?;
-        let item = if let Some(draft) =
-            source_key(&path).and_then(|key| self.audio_editor.drafts.get(key))
-        {
-            let item = draft
-                .item_for(&path)
-                .map_err(|why| format!("Shader audio overrides: {why}"))?;
+        let (global, item) = self.audio_choices(Some(&path))?;
+        let resolved = self.resolve_choices(Some(&path), global, item);
+        if let Some(item) = item {
             self.audio_preferences.save_with_item(global, &path, item)?;
-            item
         } else {
             self.audio_preferences.save_global(global)?;
-            self.audio_preferences.item(&path)
-        };
-        let (mode, recipe, mut controls) = crate::audio_preferences::resolve(global, item);
-        if crate::bundle::path(&path) {
-            controls.bind_audio_channel0 = false;
         }
-        Ok((mode, recipe, controls))
+        Ok(resolved)
     }
 }
 
@@ -226,7 +256,8 @@ fn options<T: Copy + Eq + 'static, const N: usize>(
         let path = key.map(str::to_owned);
         buttons = buttons.child(
             choice(k, name, current == value, move |s| {
-                set(&mut edit(s, path.as_deref()).choices, value)
+                set(&mut edit(s, path.as_deref()).choices, value);
+                s.refresh_test_beat();
             })
             .label(format!("{label}: {name}"))
             .key(format!("audio-{label}:{name}")),
@@ -262,6 +293,7 @@ fn strength(
                 })
                 .on_change(move |s: &mut Settings, _| {
                     edit(s, changed.as_deref());
+                    s.refresh_test_beat();
                 })
                 .build(k)
                 .key(format!("audio-{label}")),
@@ -389,6 +421,7 @@ fn save(s: &mut Settings, key: &str, reset: bool) {
         Ok(()) => "Audio overrides saved. Wallpaper unchanged.".into(),
         Err(err) => err,
     };
+    s.refresh_test_beat();
 }
 
 pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
@@ -504,6 +537,41 @@ mod tests {
         }));
         s.choose_shader(A.into());
         (s, jobs)
+    }
+
+    #[test]
+    fn preview_resolves_unsaved_overrides_without_changing_off_or_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("preferences");
+        let (mut s, jobs) = fixture(&dir);
+        s.audio = AudioMode::Off;
+        s.audio_draft.choices.bind_audio_channel0 = Some(true);
+        s.brightness.0 = TextEdit::new("61");
+        toggle(&mut s, A);
+        let d = edit(&mut s, Some(A));
+        d.choices.audio = Some(AudioMode::Microphone);
+        d.choices.recipe = Some(AudioRecipe::HeatShift);
+        d.glow = TextEdit::new("55");
+        let (mode, recipe, controls, gain) = s.preview_draft(Some(Path::new(A))).unwrap();
+        assert_eq!(
+            (mode, recipe, gain),
+            (AudioMode::Microphone, AudioRecipe::HeatShift, 61)
+        );
+        assert!(controls.bind_audio_channel0);
+        assert_eq!(controls.recipe_strength_percent, 55);
+        for path in [None, Some(Path::new(B))] {
+            assert_eq!(
+                s.preview_draft(path).unwrap(),
+                (
+                    AudioMode::Off,
+                    AudioRecipe::ShaderOnly,
+                    AudioControls::default(),
+                    61
+                )
+            );
+        }
+        assert_eq!(s.audio, AudioMode::Off);
+        assert!(!dir.exists() && jobs.try_recv().is_err());
     }
 
     fn apply(s: &mut Settings, jobs: &Receiver<Job>, path: &str, confirmed: bool) -> Vec<String> {

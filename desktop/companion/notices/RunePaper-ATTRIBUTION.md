@@ -17,6 +17,11 @@ private media, user data, or release automation.
   (GPL-3.0-only). It matches PaperToy's `src/tidelines.glsl` at the source
   revision, SHA-256
   `73bdb285fa192348e5c978a1537181940b7add03e02b9ed14635425ee664da72`.
+- `desktop/companion/community/` contains five original RunePaper shaders:
+  `DriftField.glsl`, `JadeRibbons.glsl`, `RuneDodeca.glsl`, `SolarisRings.glsl`
+  and `TideCaustics.glsl` (GPL-3.0-only). These are unchanged from
+  `desktop/companion/examples/` at RunePaper revision `137d4b4`. They are
+  embedded for offline browsing, not installed as Local library examples.
 - `desktop/companion/src/art/` originally carried the imported PaperToy mark
   and regeneration stylesheet (`208bbc1ea67833fc10fafc8462a9503a915c0ab4`).
   RunePaper now replaces that mark with original GPL-3.0-only RunePaper

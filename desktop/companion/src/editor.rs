@@ -1,6 +1,6 @@
 //! A new document is not a wallpaper draft. Only Save touches the library.
 use crate::live_preview::Document;
-use crate::settings::Settings;
+use crate::settings::{Settings, Workspace};
 use crate::shader_files::{self, Snapshot};
 use rune::tok::{space, type_};
 use rune::{El, LiveRegion, TextEdit, Tx, col, row, text};
@@ -14,7 +14,7 @@ use std::{
 };
 
 const TEMPLATE: &str = include_str!("new-shader.glsl");
-const NAME_HELP: &str = "Use 1–80 characters: A–Z, a–z, digits, spaces, hyphens or underscores. Start with a letter or digit. No trailing space or .glsl extension.";
+const NAME_HELP: &str = "Use 1–80 characters: A–Z, a–z, digits, spaces, hyphens or underscores. Start with a letter or digit. No trailing space or file extension.";
 
 #[derive(Clone)]
 enum Leave {
@@ -153,7 +153,10 @@ pub fn open_copy(
     }
     s.copy_request = None;
     let focus = std::mem::take(&mut s.copy_focus);
-    if s.available() != Some(path.as_ref()) || s.editor.open || s.folders.open || s.shadertoy.active
+    if s.available() != Some(path.as_ref())
+        || s.editor.open
+        || s.folders.open
+        || s.workspace != Workspace::Local
     {
         s.copy_notice.clear();
         return;
@@ -202,7 +205,7 @@ pub(crate) fn create_bundle(root: &Path, stem: &str, bytes: &[u8]) -> io::Result
     crate::bundle::decode(bytes)?;
     create_file(root, stem, bytes, "ptbundle")
 }
-fn create_file(root: &Path, stem: &str, source: &[u8], ext: &str) -> io::Result<()> {
+pub(crate) fn check_stem(stem: &str) -> io::Result<()> {
     if stem.len() > 80
         || !stem.starts_with(|c: char| c.is_ascii_alphanumeric())
         || stem.ends_with(' ')
@@ -212,6 +215,10 @@ fn create_file(root: &Path, stem: &str, source: &[u8], ext: &str) -> io::Result<
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, NAME_HELP));
     }
+    Ok(())
+}
+fn create_file(root: &Path, stem: &str, source: &[u8], ext: &str) -> io::Result<()> {
+    check_stem(stem)?;
     // An existing non-directory at the root isn't a shader-name collision.
     fs::create_dir_all(root)
         .map_err(|e| io::Error::other(format!("Cannot open the library folder: {e}")))?;
@@ -244,7 +251,7 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
         Leave::Quit => tx.quit(),
         Leave::Select(path) => {
             let key = path.to_string_lossy().into_owned();
-            s.shadertoy.leave();
+            s.switch_workspace(Workspace::Local);
             s.folders.open = false;
             s.choose_shader(path);
             tx.scroll_into_view(key.clone());
@@ -255,7 +262,7 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
 fn request_leave(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.editor.invalidate();
     if s.editor.dirty() {
-        s.shadertoy.leave();
+        s.switch_workspace(Workspace::Local);
         // Reveal the editor behind the banner without discarding either draft.
         s.folders.open = false;
         s.editor.open = true;
@@ -515,7 +522,7 @@ pub(super) fn banner(s: &Settings, k: &Kit) -> Option<El> {
                     }))
                     .child(action(k, "Keep editing", "keep-editing", false, |s, tx| {
                         s.editor.leave = None;
-                        s.shadertoy.leave();
+                        s.switch_workspace(Workspace::Local);
                         s.folders.open = false;
                         s.editor.open = true;
                         s.sync_live_preview();
@@ -688,11 +695,11 @@ mod tests {
                 "missing {label}"
             );
         }
-        rt.update(|s, _| crate::shadertoy::switch(s, true));
+        rt.update(|s, _| s.switch_workspace(Workspace::Shadertoy));
         rt.frame(0.);
-        assert!(rt.state.shadertoy.active);
+        assert_eq!(rt.state.workspace, Workspace::Shadertoy);
         click(&mut rt, "keep-editing");
-        assert!(!rt.state.shadertoy.active);
+        assert_eq!(rt.state.workspace, Workspace::Local);
         assert!(rt.state.editor.open && rt.state.editor.dirty());
         rt.paste("kept editing");
         rt.frame(0.);
@@ -831,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn shadertoy_switch_preserves_local_draft_dirty_text_and_diagnostics() {
+    fn workspace_switch_preserves_local_draft_dirty_text_and_diagnostics() {
         let tmp = tempfile::tempdir().unwrap();
         let mut s = Settings {
             window_open: true,
@@ -842,8 +849,16 @@ mod tests {
         s.editor.begin_new();
         s.editor.source = TextEdit::new("unsaved changes");
         s.editor.validation = "local diagnostic".into();
-        for online in [true, false] {
-            crate::shadertoy::switch(&mut s, online);
+        for workspace in [
+            Workspace::Community,
+            Workspace::Shadertoy,
+            Workspace::Community,
+            Workspace::Local,
+            Workspace::Import,
+            Workspace::Local,
+        ] {
+            s.switch_workspace(workspace);
+            assert!(s.import_apply_blocked().unwrap().contains("edits"));
             assert!(s.editor.dirty() && s.editor.open);
             assert_eq!(s.editor.source.text, "unsaved changes");
             assert_eq!(s.editor.validation, "local diagnostic");
@@ -978,7 +993,13 @@ mod tests {
             * crate::validator::PREVIEW_HEIGHT as usize
             * 4;
         let pixels = || vec![255; frame_len];
-        s.live_frame(initial.clone(), Ok(pixels()));
+        s.live_frame(
+            initial.clone(),
+            Ok(crate::live_preview::Frame {
+                pixels: pixels(),
+                meter: None,
+            }),
+        );
 
         s.editor.source = TextEdit::new("void mainImage(");
         s.sync_live_preview();
@@ -993,7 +1014,13 @@ mod tests {
 
         s.editor.source = TextEdit::new("void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }");
         s.sync_live_preview();
-        s.live_frame(s.live_generation.clone().unwrap(), Ok(pixels()));
+        s.live_frame(
+            s.live_generation.clone().unwrap(),
+            Ok(crate::live_preview::Frame {
+                pixels: pixels(),
+                meter: None,
+            }),
+        );
         let notice = s.preview_notice.clone();
         s.live_frame(broken, Err("stale compile error".into()));
         assert_eq!(s.preview_notice, notice);

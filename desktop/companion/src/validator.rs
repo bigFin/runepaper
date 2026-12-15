@@ -25,7 +25,8 @@ const PREVIEW_BYTES: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 
 
 pub enum Request {
     Validate(Arc<str>),
-    Shadertoy(Arc<[u8]>, Arc<AtomicBool>),
+    Import(Arc<[u8]>, Arc<AtomicBool>),
+    Project(Arc<crate::common_import::Project>),
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
 }

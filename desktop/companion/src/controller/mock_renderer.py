@@ -14,6 +14,7 @@ wire = struct.Struct('>2sBBQI')
 
 if '--screensaver' in sys.argv:
     assert os.getenv('PAPERTOY_MANAGED') is None
+    assert os.getenv('PAPERTOY_MANAGED_PARAMS') is None
     manual_pid_file = root / 'manual-pid'
     if manual_pid_file.exists():
         assert not Path('/proc', manual_pid_file.read_text()).exists(), 'overlapping manual screensavers'
@@ -49,6 +50,7 @@ if previous.exists():
 previous.write_text(str(pid))
 shader = Path(sys.argv[-1])
 assert os.getenv('PAPERTOY_MANAGED') == '1'
+assert os.getenv('PAPERTOY_MANAGED_PARAMS') == '1'
 assert shader.parent == root and shader.suffix == ('.ptbundle' if protocol == 2 else '.glsl')
 (root / 'argv').write_text('\n'.join(sys.argv[1:-1]))
 (root / 'source').write_bytes(shader.read_bytes())
@@ -62,12 +64,34 @@ if '--audio-capture' in sys.argv and (root / 'mock-recorder').exists():
     recorder = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
                                 stdin=subprocess.PIPE)
     (root / 'recorder-pid').write_text(str(recorder.pid))
-send(0x80, 0)
+params = (root / 'params').exists()
+send(0x84 if params else 0x80, 0)
+pending = None
+last_id = 0
 while header := sys.stdin.buffer.read(wire.size):
     magic, version, op, request, size = wire.unpack(header)
     assert (magic, version) == (b'PT', protocol)
     body = sys.stdin.buffer.read(size)
-    if op == 1:
+    assert len(body) == size
+    if op in (1, 4, 5):
+        assert pending is None and request > last_id
+        last_id = request
+    if op in (4, 5):
+        assert params and (size == 12 if op == 4 else size > 12)
+        (root / 'trial-params').write_bytes(body[:12])
+        body = body[12:]
+        if (root / 'invalid-params').exists():
+            send(0x97, request)
+            continue
+        if (root / 'param-limit').exists():
+            send(0x98, request)
+            continue
+    if op == 4:
+        pending = request
+        gate('prepared')
+        send(0x85, request)
+    elif op in (1, 5):
+        assert body
         (root / 'apply-source').write_bytes(body)
         if body == b'lose':
             send(0x95 if protocol == 2 else 0x96, 0)
@@ -77,10 +101,12 @@ while header := sys.stdin.buffer.read(wire.size):
         elif body == b'reject':
             send(0x90, request)
         else:
+            pending = request
             gate('swapped')
             send(0x81, request)
     elif op in (2, 3):
-        assert not body
+        assert not body and request == pending
+        pending = None
         (root / ('finalized' if op == 2 else 'rolled-back')).touch()
         if op == 2 and (root / 'lose-finalize-reply').exists():
             sys.exit(4)

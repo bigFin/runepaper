@@ -1,10 +1,10 @@
 use crate::catalog::{Command, Listing};
 use crate::controller::{Action, Job, Playback, Quiet, Report, ShaderSource, name};
-use crate::live_preview::{Document, Generation};
+use crate::live_preview::{Document, Frame, Generation, Mode};
 use crate::render_preferences::{Policy, Store, Wallpaper};
 use crate::screensaver::ScreensaverState;
 use crate::validator::{self, Request, StillPreview};
-use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget};
+use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget, RenderPreferences};
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
@@ -54,7 +54,7 @@ impl Default for Folds {
     }
 }
 
-pub(super) struct BrightnessDraft(rune::TextEdit);
+pub(super) struct BrightnessDraft(pub(super) rune::TextEdit);
 impl Default for BrightnessDraft {
     fn default() -> Self {
         Self(rune::TextEdit::new(
@@ -63,7 +63,7 @@ impl Default for BrightnessDraft {
     }
 }
 impl BrightnessDraft {
-    fn percent(&self) -> Result<u8, &'static str> {
+    pub(super) fn percent(&self) -> Result<u8, &'static str> {
         let text = &self.0.text;
         let value = text
             .bytes()
@@ -86,6 +86,15 @@ pub(super) enum Preference {
 }
 type PreferenceEdits = [u64; 5];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Workspace {
+    #[default]
+    Local,
+    Community,
+    Shadertoy,
+    Import,
+}
+
 #[derive(Default)]
 pub(super) struct PreferenceDraftState {
     current: PreferenceEdits,
@@ -96,6 +105,9 @@ pub(super) struct PreferenceDraftState {
 #[derive(Default)]
 pub struct Settings {
     pub profile_dir: PathBuf,
+    pub(super) workspace: Workspace,
+    pub(super) community: crate::community::Browser,
+    pub(super) common_import: crate::common_import::Panel,
     pub shadertoy: crate::shadertoy::Browser,
     pub(super) folds: Folds,
     pub(super) library_search: rune::TextEdit,
@@ -105,6 +117,8 @@ pub struct Settings {
     pub live_preview: Option<crate::live_preview::Control>,
     pub(super) live_generation: Option<Arc<Generation>>,
     pub(super) still_only: bool,
+    pub(super) test_beat: bool,
+    pub(super) meter: Option<[rune::Pixels; 4]>,
     pub(super) window_open: bool,
     pub(super) preview_request: Option<Arc<StillPreview>>,
     pub(super) still_attempt: Option<Arc<StillPreview>>,
@@ -176,6 +190,49 @@ pub struct Settings {
     pub login_notice: String,
 }
 impl Settings {
+    pub(super) fn switch_workspace(&mut self, next: Workspace) {
+        if self.workspace == next {
+            return;
+        }
+        match self.workspace {
+            Workspace::Community => self.community.leave(),
+            Workspace::Shadertoy => self.shadertoy.leave(),
+            Workspace::Import => self.common_import.leave(),
+            Workspace::Local => (),
+        }
+        self.workspace = next;
+        self.reset_preview();
+        match next {
+            Workspace::Shadertoy => crate::shadertoy::enter(self),
+            Workspace::Local => self.sync_editor(false),
+            _ => (),
+        }
+        self.sync_live_preview();
+    }
+
+    pub(super) fn import_apply_blocked(&self) -> Option<&'static str> {
+        if self.editor.open && self.editor.dirty() {
+            Some("Save or discard your Local edits before applying.")
+        } else if self.quiet.blocks_playback() || self.quiet_starting {
+            Some("Turn Quiet mode off to apply.")
+        } else if self.microphone_prompt.is_some() {
+            Some("Confirm or cancel the microphone request first.")
+        } else if self.apply_pending() {
+            Some("Wait for the current wallpaper operation.")
+        } else if self.output.is_none() {
+            Some("Choose a display under Hardware & Displays in Local first.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn apply_import(&mut self, path: PathBuf, digest: blake3::Hash) {
+        self.switch_workspace(Workspace::Local);
+        self.library_search = Default::default();
+        self.choose_shader(path.clone());
+        self.apply_draft(Some((path, digest)));
+    }
+
     pub(super) fn invalidate_microphone_prompt(&mut self) {
         if self.status_kind.pending() && self.status_kind != StatusKind::CancelMicrophonePending {
             self.invalidated_prompt = Some(self.generation);
@@ -219,6 +276,7 @@ impl Settings {
             live.set(None);
         }
         self.live_generation = None;
+        self.meter = None;
         self.still_attempt = None;
         self.still_submitted = false;
         if let Some(request) = &self.preview_request {
@@ -231,15 +289,15 @@ impl Settings {
         if self.microphone_prompt.is_some() {
             self.send(Action::CancelMicrophone);
         }
-        self.shadertoy.leave();
         self.window_open = false;
+        self.switch_workspace(Workspace::Local);
         self.copy_request = None;
         self.copy_focus = false;
         self.reset_preview();
         self.sync_emblem();
     }
     pub(super) fn sync_editor(&mut self, focus: bool) {
-        if !self.window_open || self.folders.open || self.shadertoy.active {
+        if !self.window_open || self.folders.open || self.workspace != Workspace::Local {
             return;
         }
         let available = self.available().cloned();
@@ -339,8 +397,11 @@ impl Settings {
         self.quiet.blocks_playback() || self.quiet_starting || self.preview_needs_choice
     }
     fn preview_target(&self) -> Option<(Document, Option<&[u8]>)> {
-        if self.shadertoy.active {
-            return self.shadertoy.preview();
+        match self.workspace {
+            Workspace::Shadertoy => return self.shadertoy.preview(),
+            Workspace::Community => return self.community.preview(),
+            Workspace::Import => return None,
+            Workspace::Local => (),
         }
         if let Some(snapshot) = &self.confirmed_bundle
             && !self.editor.open
@@ -358,12 +419,51 @@ impl Settings {
                     .map(|path| (Document::Library(path.clone()), None))
             })
     }
+    pub(super) fn refresh_test_beat(&mut self) {
+        if self.test_beat {
+            self.sync_live_preview();
+        }
+    }
+    fn preview_mode(&self, document: &Document) -> Result<Mode, String> {
+        if !self.test_beat {
+            return Ok(Mode::Silent);
+        }
+        let path = match document {
+            Document::Library(path) => Some(path.as_path()),
+            Document::Snapshot(..) => self.selected().map(PathBuf::as_path),
+            _ => None,
+        };
+        let (_, recipe, controls, brightness) = self.preview_draft(path)?;
+        let params = crate::wire::encode_render_params(brightness, recipe, controls);
+        Ok(Mode::TestBeat {
+            params_hex: params.iter().map(|b| format!("{b:02x}")).collect(),
+            channel0: controls.bind_audio_channel0 && !matches!(document, Document::Snapshot(..)),
+        })
+    }
     pub fn sync_live_preview(&mut self) {
         let target = if !self.still_only && self.preview_visible() {
             self.preview_target()
         } else {
             None
         };
+        let mut invalid = None;
+        let target = target.and_then(|(document, source)| {
+            let mode = match self.preview_mode(&document) {
+                Ok(mode) => mode,
+                Err(message) => {
+                    invalid = Some(message);
+                    // Keep the last valid settings through an incomplete numeric edit.
+                    self.live_generation
+                        .as_ref()
+                        .filter(|g| {
+                            g.document == document && matches!(g.mode, Mode::TestBeat { .. })
+                        })?
+                        .mode
+                        .clone()
+                }
+            };
+            Some((document, source, mode))
+        });
         let next = self.live_preview.as_ref().and_then(|live| live.set(target));
         let unchanged = match (&self.live_generation, &next) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -385,7 +485,12 @@ impl Settings {
             if !same_document {
                 self.preview_image = None;
             }
-            self.preview_notice = if same_document {
+            if !same_document || !self.test_beat {
+                self.meter = None;
+            }
+            self.preview_notice = if self.test_beat && self.live_generation.is_some() {
+                "Preparing test beat…".into()
+            } else if same_document {
                 "Updating silent live preview…".into()
             } else if self.live_generation.is_some() {
                 "Starting silent live preview…".into()
@@ -393,12 +498,17 @@ impl Settings {
                 String::new()
             };
         }
+        if self.live_generation.is_none()
+            && let Some(message) = invalid
+        {
+            self.preview_notice = message;
+        }
         self.sync_still_preview();
     }
     pub fn live_frame(
         &mut self,
         generation: Arc<Generation>,
-        frame: Result<Vec<u8>, String>,
+        frame: Result<Frame, String>,
     ) -> bool {
         if !self
             .live_generation
@@ -408,14 +518,34 @@ impl Settings {
             return false;
         }
         match frame {
-            Ok(bytes) => {
-                const LIVE: &str = "Live preview · Silent; wallpaper unchanged.";
-                let rebuild = self.preview_image.is_none() || self.preview_notice != LIVE;
+            Ok(Frame { pixels, meter }) => {
+                let notice = if let Some([_, bass, mid, treble, beat, ..]) = meter {
+                    // Update the same retained surfaces as the shader. No tree
+                    // rebuild or live-region announcement on a meter tick.
+                    let bars = self
+                        .meter
+                        .get_or_insert_with(|| std::array::from_fn(|_| rune::Pixels::new()));
+                    for ((bar, level), color) in bars.iter().zip([bass, mid, treble, beat]).zip([
+                        [59, 196, 163, 255],
+                        [66, 163, 237, 255],
+                        [169, 132, 245, 255],
+                        [247, 152, 77, 255],
+                    ]) {
+                        let mut strip = [[76, 85, 101, 255]; 56];
+                        strip[..(usize::from(level) * 56 + 127) / 255].fill(color);
+                        bar.set(56, 6, strip.as_flattened().repeat(6));
+                    }
+                    "Test beat · 124 BPM · Simulated audio · No audio captured. Wallpaper unchanged."
+                } else {
+                    self.meter = None;
+                    "Live preview · Silent; wallpaper unchanged."
+                };
+                let rebuild = self.preview_image.is_none() || self.preview_notice != notice;
                 self.preview_image
                     .get_or_insert_with(rune::Pixels::new)
-                    .set(validator::PREVIEW_WIDTH, validator::PREVIEW_HEIGHT, bytes);
+                    .set(validator::PREVIEW_WIDTH, validator::PREVIEW_HEIGHT, pixels);
                 if rebuild {
-                    self.preview_notice = LIVE.into();
+                    self.preview_notice = notice.into();
                 }
                 rebuild
             }
@@ -781,6 +911,7 @@ impl Settings {
         }
         let quiet_changed = self.quiet_epoch != r.quiet_epoch;
         if quiet_changed {
+            self.community.cancel_apply();
             self.manual_screensaver_notice.clear();
         }
         self.retry = r.retry;
@@ -906,6 +1037,19 @@ impl Settings {
     pub(super) fn apply(&mut self, _: &mut Tx) {
         self.apply_draft(None);
     }
+    pub(super) fn effective_render(
+        &self,
+        defaults: RenderPreferences,
+        connector: Option<RenderPreferences>,
+    ) -> RenderPreferences {
+        let recommendation = self
+            .selected()
+            .map(|p| self.render_preferences.recommendation(p))
+            .unwrap_or_default();
+        let global = self.render_policy.resolve(defaults, recommendation);
+        connector.map_or(global, |p| crate::render_preferences::layer(global, p))
+    }
+
     pub(crate) fn apply_draft(&mut self, imported: Option<(PathBuf, blake3::Hash)>) {
         // Bootstrap must observe the saved revision before any draft is submitted.
         if self.apply_pending() || self.microphone_prompt.is_some() || self.quiet.blocks_playback()
@@ -961,20 +1105,14 @@ impl Settings {
             self.status(error.to_owned());
             return;
         }
-        let recommendation = self
-            .selected()
-            .map(|p| self.render_preferences.recommendation(p))
-            .unwrap_or_default();
         let policy = self.render_policy;
-        let global = policy.resolve(defaults, recommendation);
         // All Displays forwards the sparse overrides to the renderer. A
         // single connector gets the same precedence through its startup args.
-        let effective = match &output {
-            DisplayTarget::Named(name) => overrides
-                .get(name)
-                .map_or(global, |p| crate::render_preferences::layer(global, *p)),
-            DisplayTarget::All => global,
+        let connector = match &output {
+            DisplayTarget::Named(name) => overrides.get(name).copied(),
+            DisplayTarget::All => None,
         };
+        let effective = self.effective_render(defaults, connector);
         // Save the raw defaults separately from the resolved Apply snapshot.
         let (audio, recipe, controls) = if self.supports_wallpaper_audio {
             match self.save_audio_for_apply() {
@@ -1066,6 +1204,7 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
                 if s.recipe != recipe {
                     s.edit_preference(Preference::Audio);
                     s.recipe = recipe;
+                    s.refresh_test_beat();
                 }
             })
             .key(format!("recipe-choice:{label}")),
@@ -1096,6 +1235,7 @@ impl Settings {
             self.recipe = AudioRecipe::PulseZoom;
         }
         self.audio = mode;
+        self.refresh_test_beat();
     }
 }
 
@@ -1172,9 +1312,8 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             control
         });
     }
-    // The online pane has its own Save & Apply. Never offer to apply a
-    // different, hidden Local draft while the user is inspecting a result.
-    if s.microphone_prompt.is_none() && !s.folders.open && !s.shadertoy.active {
+    // Never offer to apply a hidden Local draft.
+    if s.microphone_prompt.is_none() && !s.folders.open && s.workspace == Workspace::Local {
         actions = actions.child(
             Button::new("Apply wallpaper")
                 .variant(ButtonVariant::Contrast)
@@ -1225,7 +1364,14 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let workspace = if s.folders.open {
         crate::folders::view(s, k, gutter)
-    } else if s.shadertoy.active {
+    } else if s.workspace == Workspace::Import {
+        col().scroll(ScrollSpec::default()).child(
+            crate::common_import::view(s, k)
+                .w_full()
+                .px(gutter)
+                .py(space::S3),
+        )
+    } else if s.workspace != Workspace::Local {
         col().scroll(ScrollSpec::default()).child(
             col()
                 .w_full()
@@ -1242,7 +1388,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         .child(library_source(s, k))
                         .child(live_preview_toggle(s, k)),
                 )
-                .child(crate::shadertoy::view(s, k, width >= LIBRARY_SPLIT_WIDTH)),
+                .child(if s.workspace == Workspace::Community {
+                    crate::community::view(s, k, width >= LIBRARY_SPLIT_WIDTH)
+                } else {
+                    crate::shadertoy::view(s, k, width >= LIBRARY_SPLIT_WIDTH)
+                }),
         )
     } else {
         let wide = width >= LIBRARY_SPLIT_WIDTH;
@@ -1253,7 +1403,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .px(gutter)
                 .py(space::S2)
                 .gap(space::S3)
-                .child(library.w(280.).min_w(280.).h_full().min_h(0.))
+                .child(library.w(296.).min_w(296.).h_full().min_h(0.))
                 .child(
                     col()
                         .key("details-scroll")
@@ -1356,31 +1506,73 @@ fn microphone_banner(s: &Settings, k: &Kit) -> Option<El> {
 }
 
 fn library_source(s: &Settings, k: &Kit) -> El {
+    const SOURCES: [Workspace; 3] = [Workspace::Local, Workspace::Community, Workspace::Shadertoy];
     SegmentedControl::new(
-        &["Local", "Shadertoy"],
-        Some(usize::from(s.shadertoy.active)),
+        &["Local", "Community", "Shadertoy"],
+        SOURCES.iter().position(|&source| source == s.workspace),
     )
     .label("Library source")
     .fit()
-    .on_pick(|s: &mut Settings, index, _| crate::shadertoy::switch(s, index == 1))
+    .on_pick(|s: &mut Settings, index, _| s.switch_workspace(SOURCES[index]))
     .build(k)
     .key("library-source")
 }
 
 fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
-    Button::new("Live preview")
+    let disabled = s.live_preview.is_none() || s.quiet.blocks_playback() || s.quiet_starting;
+    let active = !disabled && !s.still_only && !s.previews_suppressed();
+    let live = Button::new("Live preview")
         .variant(ButtonVariant::Neutral)
-        .disabled(s.live_preview.is_none() || s.quiet.blocks_playback() || s.quiet_starting)
-        .pressed(s.live_preview.is_some() && !s.still_only && !s.previews_suppressed())
+        .disabled(disabled)
+        .pressed(active)
         .on_press(|s: &mut Settings| {
             if !s.quiet.blocks_playback() && !s.quiet_starting {
                 s.still_only = !s.still_only && !s.preview_needs_choice;
+                if s.still_only {
+                    s.test_beat = false;
+                }
                 s.request_preview();
             }
         })
         .build(k)
         .key("Live preview")
-        .press_on_return()
+        .press_on_return();
+    let beat = Button::new("Test beat")
+        .variant(ButtonVariant::Neutral)
+        .disabled(disabled)
+        .pressed(active && s.test_beat)
+        .on_press(|s: &mut Settings| {
+            if !s.quiet.blocks_playback() && !s.quiet_starting {
+                s.test_beat = !s.test_beat || s.still_only || s.preview_needs_choice;
+                s.still_only = false;
+                s.request_preview();
+            }
+        })
+        .build(k)
+        .key("Test beat")
+        .press_on_return();
+    row().flex_wrap().gap(space::S1).child(live).child(beat)
+}
+
+pub(super) fn preview_meter(s: &Settings, k: &Kit) -> Option<El> {
+    let mut meter = row().key("beat-meter").gap(space::S2).flex_wrap();
+    for (label, pixels) in ["Bass", "Mid", "Treble", "Kick"]
+        .into_iter()
+        .zip(s.meter.as_ref()?)
+    {
+        meter = meter.child(
+            col()
+                .gap(space::S1)
+                .child(text(label).font(k.ty.ui).color(k.c.text_base))
+                .child(
+                    rune::el()
+                        .key(format!("meter-{label}"))
+                        .size(56., 6.)
+                        .pixels(pixels),
+                ),
+        );
+    }
+    Some(meter)
 }
 
 fn preview_card(s: &Settings, k: &Kit) -> El {
@@ -1448,6 +1640,7 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
                 })),
         )
     };
+    viewport = viewport.children(preview_meter(s, k));
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
@@ -1461,7 +1654,7 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
     viewport
 }
 
-fn shader_label<'a>(s: &'a Settings, path: &'a std::path::Path) -> &'a str {
+pub(super) fn shader_label<'a>(s: &'a Settings, path: &'a std::path::Path) -> &'a str {
     s.listing
         .labels
         .get(path)
@@ -1578,6 +1771,11 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
             tx.scroll_into_view("shader-name");
         }));
     }
+    library_actions = library_actions.child(compact_button(
+        k,
+        "Import Image + Common",
+        crate::common_import::open,
+    ));
     library_actions = library_actions.child(compact_button(k, "Manage folders", |s, tx| {
         s.copy_request = None;
         s.copy_focus = false;
@@ -1644,7 +1842,8 @@ fn brightness(s: &Settings, k: &Kit) -> El {
                             .width(Some(72.))
                             .on_edit(|s: &mut Settings| &mut s.brightness.0)
                             .on_change(|s: &mut Settings, _| {
-                                s.edit_preference(Preference::Brightness)
+                                s.edit_preference(Preference::Brightness);
+                                s.refresh_test_beat();
                             })
                             .build(k)
                             .key("brightness-percent"),
@@ -1657,6 +1856,7 @@ fn brightness(s: &Settings, k: &Kit) -> El {
                             if s.brightness.0.text != "100" {
                                 s.edit_preference(Preference::Brightness);
                                 s.brightness = Default::default();
+                                s.refresh_test_beat();
                             }
                         },
                     )),
@@ -2104,19 +2304,28 @@ mod tests {
     }
     #[test]
     fn microphone_stop_is_in_every_workspace_accessibility_tree() {
-        for (folders, online) in [(false, false), (true, false), (false, true)] {
+        for (folders, workspace) in [
+            (false, Workspace::Local),
+            (true, Workspace::Local),
+            (false, Workspace::Community),
+            (false, Workspace::Shadertoy),
+            (false, Workspace::Import),
+        ] {
             let mut s = Settings {
+                workspace,
                 playback: Playback::Running,
                 running_audio: Some(AudioMode::SystemAndMicrophone),
                 ..Default::default()
             };
             s.folders.open = folders;
-            s.shadertoy.active = online;
             let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
             rt.frame(0.);
             assert!(rt.find("playback").is_some());
             assert!(rt.find("renderer-status").is_some());
-            assert_eq!(rt.find("Apply wallpaper").is_none(), folders || online);
+            assert_eq!(
+                rt.find("Apply wallpaper").is_none(),
+                folders || workspace != Workspace::Local
+            );
             assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.label()
                 == Some(
                     "System + Microphone capture requested. Stop microphone & pause wallpaper"
@@ -2522,6 +2731,89 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(Request::Preview(req)) if req.document == Document::Library("/B.glsl".into()))
         );
+    }
+
+    #[test]
+    fn test_beat_from_still_keeps_off_and_syncs_meter_without_tick_rebuilds() {
+        let (control, _wake) = crate::live_preview::Control::channel();
+        let mut s = Settings {
+            live_preview: Some(control),
+            window_open: true,
+            still_only: true,
+            supports_wallpaper_audio: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        let mut rt = rune::Runtime::new(s, view, (1000., 820.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        click(&mut rt, "Test beat");
+        assert!(rt.state.test_beat && !rt.state.still_only);
+        assert_eq!(rt.state.audio, AudioMode::Off);
+        let initial = rt.state.live_generation.clone().unwrap();
+        assert_eq!(
+            initial.mode,
+            Mode::TestBeat {
+                params_hex: "016400000046008700640000".into(),
+                channel0: false
+            }
+        );
+        let frame = |bass| {
+            Ok(Frame {
+                pixels: vec![255; 384 * 216 * 4],
+                meter: Some([0, bass, 70, 120, 180, 0, 0, 255]),
+            })
+        };
+        assert!(rt.update_if(|s, _| s.live_frame(initial.clone(), frame(12))));
+        assert!(!rt.update_if(|s, _| s.live_frame(initial.clone(), frame(230))));
+        assert!(
+            rt.state
+                .preview_notice
+                .contains("124 BPM · Simulated audio · No audio captured.")
+        );
+        rt.frame(0.);
+        for label in ["Bass", "Mid", "Treble", "Kick"] {
+            assert!(rt.find(&format!("meter-{label}")).is_some());
+        }
+        rt.state.brightness.0 = rune::TextEdit::new("52");
+        rt.state.refresh_test_beat();
+        assert!(rt.state.preview_image.is_some());
+        assert!(!rt.state.live_frame(initial, frame(0)));
+        let updated = rt.state.live_generation.clone().unwrap();
+        assert!(
+            matches!(&updated.mode, Mode::TestBeat { params_hex, .. } if params_hex.starts_with("0134"))
+        );
+        rt.state.brightness.0 = rune::TextEdit::new("");
+        rt.state.refresh_test_beat();
+        assert!(Arc::ptr_eq(
+            rt.state.live_generation.as_ref().unwrap(),
+            &updated
+        ));
+        rt.state.brightness = Default::default();
+        click(&mut rt, "segment1");
+        click(&mut rt, "community-DriftField");
+        let community = rt.state.live_generation.clone().unwrap();
+        assert_eq!(community.document, Document::Community("DriftField"));
+        assert!(matches!(community.mode, Mode::TestBeat { .. }));
+        assert!(rt.update_if(|s, _| s.live_frame(community, frame(210))));
+        rt.frame(0.);
+        assert!(rt.find("meter-Kick").is_some());
+        click(&mut rt, "Test beat");
+        assert!(!rt.state.test_beat && rt.state.meter.is_none());
+        assert_eq!(
+            rt.state.live_generation.as_ref().unwrap().mode,
+            Mode::Silent
+        );
+        assert_eq!(rt.state.audio, AudioMode::Off);
+        rt.update(|s, _| {
+            s.quiet = Quiet::On;
+            s.sync_live_preview();
+        });
+        rt.frame(0.);
+        click(&mut rt, "Test beat");
+        assert!(!rt.state.test_beat && rt.state.live_generation.is_none());
     }
 
     #[test]

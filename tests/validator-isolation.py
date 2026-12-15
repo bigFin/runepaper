@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import select
 import subprocess
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -17,17 +18,35 @@ for label, source, code, mode, flags in [
     ('bad', good.replace(b'0.6', b'unknownColor'), 2, 'validate', ['--validate-glsl']),
     ('preview', good, 0, 'preview', ['--preview-glsl']),
     ('still', good, 0, 'still', ['--export-still-glsl', '321', '181']),
+    ('test-beat', good, 3, 'preview', ['--preview-live-glsl', '--preview-test-beat',
+                                        '016400000046008700640000', '--preview-test-beat-channel0',
+                                        '--preview-meter']),
 ]:
     trace = a.evidence/(label+'.trace')
-    result = subprocess.run(['strace','-f','-qq','-s','256','-e','trace=connect,openat,execve',
-                              '-o', trace, a.helper.resolve(), *flags], input=source,
-                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=8)
+    cmd = ['strace','-f','-qq','-s','256','-e','trace=connect,openat,execve',
+           '-o', trace, a.helper.resolve(), *flags]
+    if label == 'test-beat':
+        # Read one complete live frame, then close the consumer pipe. Inspect
+        # the entire trace including startup and teardown just as for stills.
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            proc.stdin.write(source)
+            proc.stdin.close()
+            assert select.select([proc.stdout], [], [], 8)[0]
+            assert proc.stdout.readline() == b'papertoy-live/2 384 216 rgba8 meter8\n'
+            assert proc.stdout.read(8)[7] == 255
+            assert len(proc.stdout.read(384 * 216 * 4)) == 384 * 216 * 4
+            proc.stdout.close()
+            result = subprocess.CompletedProcess(cmd, proc.wait(timeout=8), b'', proc.stderr.read())
+    else:
+        result = subprocess.run(cmd, input=source, capture_output=True, timeout=8)
     (a.evidence/(label+'.stderr')).write_bytes(result.stderr)
     rows = trace.read_text().splitlines()
     connects = [x for x in rows if 'connect(' in x]
     devices = [x for x in rows if re.search(r'openat\(.*"/dev/(?:snd|dri|nvidia)',x)]
-    assert result.returncode == code and f'papertoy-{mode}/1: llvmpipe'.encode() in result.stderr, result.stderr
-    if mode == 'preview':
+    assert result.returncode == code, result.stderr
+    assert f'papertoy-{mode}/1: llvmpipe'.encode() in result.stderr, result.stderr
+    if label == 'preview':
         header = b'papertoy-preview/1 384 216 rgba8\n'
         assert result.stdout.startswith(header) and len(result.stdout) == len(header) + 384 * 216 * 4
     elif mode == 'still':
@@ -41,5 +60,6 @@ for label, source, code, mode, flags in [
         r'\d+\s+connect\(\d+, \{sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"\}, \d+\)'
         r'\s+= -1 ENOENT \(No such file or directory\)', x)]
     assert connects == nscd_probes and all('"/dev/dri"' in x and '= -1 ENOENT' in x for x in devices), (connects,devices)
-    if code: assert b'1:3' in result.stderr and b'unknownColor' in result.stderr
-    print(json.dumps(dict(case=label,exit=code,desktop_or_network_connect_attempts=0,absent_nscd_probes=len(nscd_probes),device_opens=0,absent_dri_probes=len(devices),backend='llvmpipe')))
+    if label == 'bad': assert b'1:3' in result.stderr and b'unknownColor' in result.stderr
+    if label == 'test-beat': assert b'BrokenPipe' in result.stderr, result.stderr
+    print(json.dumps(dict(case=label,exit=result.returncode,desktop_or_network_connect_attempts=0,absent_nscd_probes=len(nscd_probes),device_opens=0,absent_dri_probes=len(devices),backend='llvmpipe')))

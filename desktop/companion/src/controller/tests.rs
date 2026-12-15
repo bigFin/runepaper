@@ -599,6 +599,176 @@ fn apply_from_pause_keeps_pause_on_failure_or_cancel_and_runs_new_wallpaper_on_s
 }
 
 #[test]
+fn negotiated_trials_reuse_microphone_and_only_confirm_finalized_settings() {
+    for bundle in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = quiet_fixture(root);
+        for flag in ["params", "mock-recorder"] {
+            fs::write(root.join(flag), "").unwrap();
+        }
+        let file = root.join(if bundle { "same.ptbundle" } else { "same.glsl" });
+        let write = |suffix: &str| {
+            let mut source = format!("shader {suffix}").into_bytes();
+            if bundle {
+                let (mut m, _) = crate::bundle::decode(&crate::bundle::fixture()).unwrap();
+                m.image.source.push_str(suffix);
+                source = m.encode(&[]).unwrap();
+            }
+            fs::write(&file, &source).unwrap();
+            source
+        };
+        let apply = |brightness, recipe, bind_audio_channel0| {
+            Action::Apply(
+                ShaderSource::Library(file.clone()),
+                DisplayTarget::All,
+                Default::default(),
+                AudioMode::Microphone,
+                recipe,
+                store::AudioControls {
+                    visual_reactive: true,
+                    visual_style: store::AudioVisualStyle::Heat,
+                    visual_strength_percent: 900,
+                    bind_audio_channel0,
+                    ..Default::default()
+                },
+                Default::default(),
+                brightness,
+            )
+        };
+        let read = |name| fs::read(root.join(name)).unwrap();
+        write("first");
+        assert!(
+            c.work(Job(1, apply(100, AudioRecipe::ShaderOnly, false), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        let ids = || [read("pid"), read("recorder-pid")];
+        let first = ids();
+        assert!(c.renderer.as_ref().unwrap().supports_params);
+        let update = |gain| apply(gain, AudioRecipe::HeatShift, false);
+        for (id, flag, message) in [
+            (3, "invalid-params", "rejected"),
+            (4, "param-limit", "resources"),
+        ] {
+            fs::write(root.join(flag), "").unwrap();
+            assert!(
+                c.work(Job(id, update(79), 0))
+                    .unwrap_err()
+                    .contains(message)
+            );
+            fs::remove_file(root.join(flag)).unwrap();
+            assert_eq!(c.renderer.as_ref().unwrap().brightness, 100);
+            assert_eq!(store::load(&c.dir).unwrap().unwrap().revision, 1);
+            assert_eq!(ids(), first);
+        }
+        c.work(Job(5, update(79), 0)).unwrap();
+        assert_eq!(
+            read("trial-params"),
+            [1, 79, 2, 4, 3, 70, 0, 135, 3, 132, 0, 0]
+        );
+        assert!(!root.join("apply-source").exists() && root.join("finalized").exists());
+        let second = write("second");
+        c.work(Job(6, update(42), 0)).unwrap();
+        assert_eq!(read("trial-params")[1], 42);
+        assert_eq!(read("apply-source"), second);
+        fs::remove_file(root.join("trial-params")).unwrap();
+        let third = write("third");
+        c.work(Job(7, update(42), 0)).unwrap();
+        assert_eq!(read("apply-source"), third);
+        assert!(!root.join("trial-params").exists());
+        fs::remove_file(root.join("finalized")).unwrap();
+        c.work(Job(8, update(42), 0)).unwrap();
+        assert!(!root.join("finalized").exists());
+        assert_eq!(ids(), first);
+        assert!(c.microphone_prompt.is_none());
+        assert_eq!(c.renderer.as_ref().unwrap().recipe, AudioRecipe::HeatShift);
+        if !bundle {
+            assert!(
+                c.work(Job(9, apply(42, AudioRecipe::HeatShift, true), 0))
+                    .unwrap_err()
+                    .contains("confirm microphone")
+            );
+            assert_eq!(ids(), first);
+        }
+    }
+}
+
+#[test]
+fn negotiated_save_conflict_rolls_back_params_and_content_without_replacement() {
+    for combined in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("params"), "").unwrap();
+        let mut c = quiet_fixture(root);
+        c.work(Job(1, audio_apply(root, AudioMode::SystemPlayback, 100), 0))
+            .unwrap();
+        let pid = fs::read(root.join("pid")).unwrap();
+        let prior = c.saved.clone().unwrap();
+        let mut winner = prior.profile.clone();
+        winner.render.fps_cap = Some(30);
+        store::save_confirmed(&c.dir, Some(&prior), &winner).unwrap();
+        let mut action = audio_apply(root, AudioMode::SystemPlayback, 49);
+        let Action::Apply(_, _, _, _, ref mut recipe, ref mut controls, ..) = action else {
+            unreachable!()
+        };
+        *recipe = AudioRecipe::SoftGlow;
+        controls.time_reactive = true;
+        if combined {
+            fs::write(root.join("music.glsl"), "edited").unwrap();
+        }
+        assert!(
+            c.work(Job(2, action, 0))
+                .unwrap_err()
+                .contains("Previous wallpaper restored")
+        );
+        assert!(root.join("rolled-back").exists() && !root.join("finalized").exists());
+        assert_eq!(root.join("apply-source").exists(), combined);
+        let r = c.renderer.as_ref().unwrap();
+        assert_eq!(
+            r.content_id,
+            wire::shader(&prior.profile).unwrap().content_id()
+        );
+        assert_eq!(
+            (r.brightness, r.recipe, r.audio_controls),
+            (100, AudioRecipe::ShaderOnly, Default::default())
+        );
+        assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, winner);
+    }
+}
+
+#[test]
+fn legacy_peer_replaces_for_each_new_parameter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    let mut previous = Vec::new();
+    for id in 1..=4 {
+        let mut action = audio_apply(
+            root,
+            AudioMode::SystemPlayback,
+            if id == 1 { 100 } else { 77 },
+        );
+        let Action::Apply(_, _, _, _, ref mut recipe, ref mut controls, ..) = action else {
+            unreachable!()
+        };
+        if id >= 3 {
+            *recipe = AudioRecipe::ShockRing;
+        }
+        if id == 4 {
+            controls.recipe_strength_percent = 42;
+        }
+        c.work(Job(id, action, 0)).unwrap();
+        assert!(!c.renderer.as_ref().unwrap().supports_params);
+        let pid = fs::read(root.join("pid")).unwrap();
+        assert_ne!(previous, pid);
+        previous = pid;
+    }
+}
+
+#[test]
 fn live_audio_shader_swap_reuses_the_child_but_microphone_restarts_require_consent() {
     for mode in [
         AudioMode::SystemPlayback,
@@ -820,6 +990,11 @@ fn bundle_apply_switch_trial_offline_retry_and_corruption() {
             && profile.contains("kind = \"bundle\""),
         "{profile}"
     );
+    // A new graph at the same origin must enter an APPLY trial.
+    let (mut changed, _) = crate::bundle::decode(&bytes).unwrap();
+    changed.image.source.push(' ');
+    let alternate = changed.encode(&[]).unwrap();
+    fs::write(&file, &alternate).unwrap();
     fs::write(root.join("limit"), "").unwrap();
     assert!(
         c.work(Job(4, library(), 0))
@@ -831,7 +1006,8 @@ fn bundle_apply_switch_trial_offline_retry_and_corruption() {
     c.work(Job(5, library(), 0)).unwrap();
     assert_eq!(pid(), second);
     assert!(root.join("finalized").exists());
-    assert_eq!(fs::read(root.join("apply-source")).unwrap(), bytes);
+    assert_eq!(fs::read(root.join("apply-source")).unwrap(), alternate);
+    fs::write(&file, &bytes).unwrap();
     c.work(Job(6, plain(), 0)).unwrap();
     assert_ne!(pid(), second);
     assert!(
@@ -884,6 +1060,7 @@ fn bundle_apply_switch_trial_offline_retry_and_corruption() {
     let mut winner = prior.profile.clone();
     winner.render.fps_cap = Some(30);
     store::save_confirmed(&c.dir, Some(&prior), &winner).unwrap();
+    fs::write(&file, &alternate).unwrap();
     let error = c.work(Job(16, library(), 0)).unwrap_err();
     assert!(error.contains("Previous wallpaper restored"), "{error}");
     assert!(root.join("rolled-back").exists());

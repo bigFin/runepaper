@@ -28,6 +28,7 @@
         ../desktop/companion/Cargo.lock
         ../desktop/companion/build.rs
         ../desktop/companion/src
+        ../desktop/companion/community
         ../desktop/companion/examples
         ../desktop/profile-store/Cargo.toml
         ../desktop/profile-store/src

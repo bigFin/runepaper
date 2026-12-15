@@ -236,6 +236,14 @@ enum Submission {
     Retry(Candidate),
     Confirmed(Candidate),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyPlan {
+    StartOrReplace,
+    ShaderTrial,
+    ParamsTrial,
+    ShaderAndParamsTrial,
+    Unchanged,
+}
 type SaveResult = Result<i64, StoreError>;
 
 fn save_attempt(dir: &Path, gate: &PlaybackGate, c: &Candidate, intent: Intent) -> SaveResult {
@@ -939,24 +947,15 @@ impl Controller {
         submission: Submission,
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
-        let c = match &submission {
-            Submission::Request(c) | Submission::Retry(c) | Submission::Confirmed(c) => c,
-        };
         // A gain change used to be shader-only: even an invalid shader left the
         // confirmed wallpaper running. Keep that guarantee across replacement
         // by relaunching the saved snapshot, never the failed draft or origin.
         let epoch = self.quiet.epoch;
         let was_running = self.renderer.is_some();
-        let shader = wire::shader(&c.profile)?;
-        let changed_startup = self
-            .renderer
-            .as_ref()
-            .is_some_and(|r| r.brightness != shader.brightness || r.version != shader.version());
-        let mut may_restore = true;
+        let mut may_restore = false;
         match self.submit_once(gate, id, submission, emit, &mut may_restore) {
             Err(why)
-                if changed_startup
-                    && may_restore
+                if may_restore
                     && self.quiet.epoch == epoch
                     && self.renderer.is_none()
                     && !self.recovery
@@ -1143,27 +1142,33 @@ impl Controller {
             .map_or_else(String::new, |why| format!(" {why}"));
         format!("{status}{reason} {detail}")
     }
-    fn needs_restart(&self, c: &Candidate, shader: &wire::Shader<'_>) -> bool {
-        c.restore
-            || self.renderer.as_ref().is_some_and(|r| {
-                r.version != shader.version()
-                    || r.output != c.profile.selected_output
-                    || r.brightness != shader.brightness
-                    || r.render != c.profile.render
-                    || (c.profile.selected_output == DisplayTarget::All
-                        && r.overrides != c.profile.overrides)
-                    || r.audio != shader.audio
-                    || r.recipe != shader.recipe
-                    || r.audio_controls != shader.audio_controls
-            })
-    }
-    fn can_reuse_live_microphone(&self, c: &Candidate, shader: &wire::Shader<'_>) -> bool {
-        !c.restore
-            && self
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.audio == shader.audio && r.audio.uses_microphone())
-            && !self.needs_restart(c, shader)
+    fn apply_plan(&self, c: &Candidate, shader: &wire::Shader<'_>) -> ApplyPlan {
+        let Some(r) = &self.renderer else {
+            return ApplyPlan::StartOrReplace;
+        };
+        if c.restore
+            || r.version != shader.version()
+            || r.output != c.profile.selected_output
+            || r.render != c.profile.render
+            || (c.profile.selected_output == DisplayTarget::All
+                && r.overrides != c.profile.overrides)
+            || r.audio != shader.audio
+            || r.audio_controls.bind_audio_channel0 != shader.audio_controls.bind_audio_channel0
+        {
+            return ApplyPlan::StartOrReplace;
+        }
+        let params = r.brightness != shader.brightness
+            || r.recipe != shader.recipe
+            || r.audio_controls != shader.audio_controls;
+        if params && !r.supports_params {
+            return ApplyPlan::StartOrReplace;
+        }
+        match (r.content_id != shader.content_id(), params) {
+            (true, true) => ApplyPlan::ShaderAndParamsTrial,
+            (true, false) => ApplyPlan::ShaderTrial,
+            (false, true) => ApplyPlan::ParamsTrial,
+            (false, false) => ApplyPlan::Unchanged,
+        }
     }
     fn submit_once(
         &mut self,
@@ -1180,11 +1185,11 @@ impl Controller {
             Submission::Confirmed(c) => (c, true, false),
         };
         let shader = wire::shader(&c.profile)?;
-        // A shader-only swap keeps the existing, consented stream. Gate every
-        // microphone start before replacing the child, including recovery.
+        let plan = self.apply_plan(&c, &shader);
+        // Only an explicit Apply keeping this exact capture stream can reuse consent.
         if shader.audio.uses_microphone()
             && !confirmed
-            && !(explicit_request && self.can_reuse_live_microphone(&c, &shader))
+            && !(explicit_request && plan != ApplyPlan::StartOrReplace)
         {
             self.microphone_prompt = Some((id, c));
             return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
@@ -1206,15 +1211,29 @@ impl Controller {
         let bytes = shader
             .payload(&self.dir)
             .inspect_err(|_| self.retry = true)?;
-        // Display and audio preferences are startup-only. Stop and reap our
-        // previous child before launching its replacement, not two surfaces.
-        if self.needs_restart(&c, &shader) {
-            self.renderer.take();
-        }
-        let trial = self.renderer.is_some();
+        let trial = !matches!(plan, ApplyPlan::StartOrReplace | ApplyPlan::Unchanged);
         if trial {
-            match self.control(1, id, &bytes)? {
-                wire::SWAPPED => (),
+            let params =
+                wire::encode_render_params(shader.brightness, shader.recipe, shader.audio_controls);
+            let (status, expected) = match plan {
+                ApplyPlan::ShaderTrial => (self.control(1, id, &bytes)?, wire::SWAPPED),
+                ApplyPlan::ParamsTrial => (
+                    self.control(wire::OP_SET_PARAMS, id, &params)?,
+                    wire::PARAMS_PREPARED,
+                ),
+                ApplyPlan::ShaderAndParamsTrial => {
+                    let payload = [params.as_slice(), bytes.as_ref()].concat();
+                    (
+                        self.control(wire::OP_APPLY_WITH_PARAMS, id, &payload)?,
+                        wire::SWAPPED,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            match status {
+                op if op == expected => (),
+                wire::INVALID_PARAMS => return Err("PaperToy rejected the render parameters. Check brightness and audio settings.".into()),
+                wire::PARAM_RESOURCE_LIMIT => return Err("Not enough rendering resources for these settings. Reduce render scale or disable the playback effect.".into()),
                 wire::RESOURCE_LIMIT => return Err(wire::LIMIT_HINT.into()),
                 op @ (0x90 | 0x91 | 0x94) => {
                     let kind = match op {
@@ -1229,8 +1248,12 @@ impl Controller {
                 }
                 _ => return Err(self.lost("unexpected APPLY reply")),
             }
-        } else {
+        } else if plan == ApplyPlan::StartOrReplace {
             self.check_quiet_transaction()?;
+            // Never overlap surfaces or restart after a rejected live trial.
+            *may_restore = self.renderer.take().is_some_and(|r| {
+                r.brightness != shader.brightness || r.version != shader.version()
+            });
             let started = Renderer::start(
                 &self.bin,
                 &self.runtime,
@@ -1250,7 +1273,7 @@ impl Controller {
             if op == wire::RESOURCE_LIMIT {
                 return Err(self.lost(wire::LIMIT_HINT));
             }
-            if op != wire::READY {
+            if !matches!(op, wire::READY | wire::READY_PARAMS) {
                 return Err(self.lost("unexpected startup reply"));
             }
             self.renderer = Some(r);
@@ -1304,6 +1327,12 @@ impl Controller {
                     if let Err(why) = self.decide(2, id, wire::FINALIZED) {
                         return Err(format!("Saved; playback unconfirmed. {why}"));
                     }
+                    let confirmed = wire::shader(&self.saved.as_ref().unwrap().profile)?;
+                    let renderer = self.renderer.as_mut().unwrap();
+                    renderer.brightness = confirmed.brightness;
+                    renderer.recipe = confirmed.recipe;
+                    renderer.audio_controls = confirmed.audio_controls;
+                    renderer.content_id = confirmed.content_id();
                 }
                 // Only a normal, definitive completion retires an existing
                 // recovery witness; inspection and restore never do.
@@ -1316,7 +1345,7 @@ impl Controller {
             Err(e) => {
                 if trial {
                     self.decide(3, id, wire::ROLLED_BACK)?;
-                } else {
+                } else if plan == ApplyPlan::StartOrReplace {
                     self.renderer.take();
                 }
                 if previous_intent.is_none()
@@ -1337,10 +1366,10 @@ impl Controller {
                         | StoreError::Corrupt(_)
                         | StoreError::UnsupportedVersion(_)
                 );
-                self.retry = self.recovery || (!trial && self.saved.is_some());
+                self.retry = self.recovery || (self.renderer.is_none() && self.saved.is_some());
                 Err(format!(
                     "Could not save: {e}. {}{next}",
-                    if trial {
+                    if self.renderer.is_some() {
                         "Previous wallpaper restored."
                     } else {
                         "Renderer stopped. No replacement is running."

@@ -16,6 +16,8 @@ use std::{
 };
 
 const HEADER: &[u8] = b"papertoy-live/1 384 216 rgba8\n";
+const METER_HEADER: &[u8] = b"papertoy-live/2 384 216 rgba8 meter8\n";
+const PARAM_DEBOUNCE: Duration = Duration::from_millis(180);
 const FRAME: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 4;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 const CANCEL_POLL_MS: i32 = 8;
@@ -25,6 +27,7 @@ pub(crate) const EDIT_DEBOUNCE: Duration = Duration::from_millis(300);
 pub enum Document {
     Library(PathBuf),
     Snapshot(PathBuf, papertoy_profile_store::BundleRef),
+    Community(&'static str),
     Shadertoy { id: String, digest: blake3::Hash },
     New,
 }
@@ -39,15 +42,27 @@ impl Document {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Silent,
+    TestBeat { params_hex: String, channel0: bool },
+}
+
+pub struct Frame {
+    pub pixels: Vec<u8>,
+    pub meter: Option<[u8; 8]>,
+}
+
 // One Arc per generation, distinct from the document whose frame can be kept.
 pub struct Generation {
     pub document: Document,
+    pub mode: Mode,
     source: Option<Arc<[u8]>>,
     ready_at: Instant,
 }
 
 type Desired = Arc<Mutex<Option<Arc<Generation>>>>;
-type Update = (Arc<Generation>, Result<Vec<u8>, String>);
+type Update = (Arc<Generation>, Result<Frame, String>);
 
 pub struct Control {
     desired: Desired,
@@ -66,21 +81,32 @@ impl Control {
         )
     }
 
-    pub fn set(&self, target: Option<(Document, Option<&[u8]>)>) -> Option<Arc<Generation>> {
+    pub fn set(&self, target: Option<(Document, Option<&[u8]>, Mode)>) -> Option<Arc<Generation>> {
         let mut desired = self.desired.lock().unwrap();
         let active = desired
             .as_deref()
-            .map(|g| (&g.document, g.source.as_deref()));
+            .map(|g| (&g.document, g.source.as_deref(), &g.mode));
         let incoming = target
             .as_ref()
-            .map(|(document, source)| (document, *source));
+            .map(|(document, source, mode)| (document, *source, mode));
         if active != incoming {
-            *desired = target.map(|(document, source)| {
+            *desired = target.map(|(document, source, mode)| {
+                let params_only = active.is_some_and(|(doc, bytes, previous)| {
+                    doc == &document
+                        && bytes == source
+                        && matches!(
+                            (previous, &mode),
+                            (Mode::TestBeat { .. }, Mode::TestBeat { .. })
+                        )
+                });
                 Arc::new(Generation {
                     document,
+                    mode,
                     source: source.map(Arc::from),
                     ready_at: Instant::now()
-                        + if source.is_some() {
+                        + if params_only {
+                            PARAM_DEBOUNCE
+                        } else if source.is_some() {
                             EDIT_DEBOUNCE
                         } else {
                             Duration::ZERO
@@ -103,24 +129,129 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn metered_frames_are_atomic_across_partial_reads_and_draft_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        let python = Command::new("python3")
+            .args(["-c", "import sys;print(sys.executable)"])
+            .output()
+            .unwrap();
+        fs::write(&helper, format!("#!{}\n{}", std::str::from_utf8(&python.stdout).unwrap().trim(), r#"
+import sys, pathlib, time
+assert sys.argv[1:] == ['--preview-live-auto-glsl','--preview-test-beat','016400000046008700640000','--preview-meter','--preview-test-beat-channel0']
+assert sys.stdin.buffer.read() == b'edit'
+data = pathlib.Path(__file__).with_name('stream').read_bytes()
+for n in [3, 15, 20, 2, 4, 5, len(data)]:
+    sys.stdout.buffer.write(data[:n])
+    sys.stdout.buffer.flush()
+    data = data[n:]
+    time.sleep(.002)
+"#)).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let (control, _wake) = Control::channel();
+        let set = |gain| {
+            control
+                .set(Some((
+                    Document::New,
+                    Some(b"edit"),
+                    Mode::TestBeat {
+                        params_hex: format!("01{gain:02x}00000046008700640000"),
+                        channel0: true,
+                    },
+                )))
+                .unwrap()
+        };
+        let first = set(99);
+        let now = Instant::now();
+        let current = set(100);
+        assert!(!Arc::ptr_eq(&first, &current));
+        assert!(current.ready_at >= now + PARAM_DEBOUNCE && Arc::ptr_eq(&current, &set(100)));
+        let body = dir.path().join("stream");
+        let pixels = vec![255; FRAME];
+        let m1 = [1, 2, 3, 4, 5, 6, 7, 8];
+        let m2 = [8, 7, 6, 5, 4, 3, 2, 1];
+        let data = [METER_HEADER, &m1, &pixels, &m2, &pixels].concat();
+        fs::write(&body, &data).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        stream(
+            &helper,
+            &current,
+            || seen.borrow().len() < 2,
+            |frame| {
+                assert_eq!(frame.pixels, pixels);
+                seen.borrow_mut().push(frame.meter.unwrap());
+            },
+        )
+        .unwrap();
+        assert_eq!(seen.into_inner(), [m1, m2]);
+        let mut bad = data[..METER_HEADER.len() + 8 + FRAME].to_vec();
+        *bad.last_mut().unwrap() = 0;
+        for invalid in [
+            &data[..METER_HEADER.len() + 7],
+            &data[..METER_HEADER.len() + 8 + FRAME - 1],
+            &bad,
+            HEADER,
+        ] {
+            fs::write(&body, invalid).unwrap();
+            assert!(
+                stream(
+                    &helper,
+                    &current,
+                    || true,
+                    |_| panic!("invalid frame published")
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "set PAPERTOY_TEST_STILL_HELPER to the packaged libexec/validate-glsl"]
     fn packaged_live_bundle() {
         let helper = PathBuf::from(std::env::var_os("PAPERTOY_TEST_STILL_HELPER").unwrap());
         let bytes = crate::bundle::fixture();
         let (control, _rx) = Control::channel();
-        let generation = control.set(Some((Document::New, Some(&bytes)))).unwrap();
+        let generation = control
+            .set(Some((Document::New, Some(&bytes), Mode::Silent)))
+            .unwrap();
         let count = std::cell::Cell::new(0);
         stream(
             &helper,
             &generation,
             || count.get() < 2,
             |frame| {
-                assert_eq!(frame.len(), 384 * 216 * 4);
+                assert_eq!(frame.pixels.len(), 384 * 216 * 4);
+                assert_eq!(frame.meter, None);
                 count.set(count.get() + 1);
             },
         )
         .unwrap();
         assert_eq!(count.get(), 2);
+        let beat = control
+            .set(Some((
+                Document::New,
+                Some(&bytes),
+                Mode::TestBeat {
+                    params_hex: "016400000046008700640000".into(),
+                    // Even a stale GLSL preference must not override the manifest.
+                    channel0: true,
+                },
+            )))
+            .unwrap();
+        let meters = std::cell::RefCell::new(Vec::new());
+        stream(
+            &helper,
+            &beat,
+            || meters.borrow().len() < 3,
+            |frame| {
+                assert_eq!(frame.pixels.len(), FRAME);
+                let meter = frame.meter.unwrap();
+                assert_eq!(meter[7], 255);
+                meters.borrow_mut().push(meter);
+            },
+        )
+        .unwrap();
+        assert!(meters.borrow().windows(2).any(|w| w[0] != w[1]));
     }
 
     #[test]
@@ -179,6 +310,7 @@ sys.stdout.buffer.write((root / 'frame').read_bytes())
                 .set(Some((
                     Document::Library(path.clone()),
                     Some(source.as_bytes()),
+                    Mode::Silent,
                 )))
                 .unwrap()
         };
@@ -195,7 +327,7 @@ sys.stdout.buffer.write((root / 'frame').read_bytes())
             &helper,
             &valid,
             || frame.borrow().is_none(),
-            |bytes| *frame.borrow_mut() = Some(bytes),
+            |bytes| *frame.borrow_mut() = Some(bytes.pixels),
         )
         .unwrap();
         assert_eq!(frame.into_inner(), Some(pixels));
@@ -219,7 +351,7 @@ fn stream(
     helper: &Path,
     generation: &Generation,
     mut waiting: impl FnMut() -> bool,
-    mut frame_ready: impl FnMut(Vec<u8>),
+    mut frame_ready: impl FnMut(Frame),
 ) -> Result<(), String> {
     let disk_source;
     let source: &[u8] = if let Some(source) = &generation.source {
@@ -234,10 +366,26 @@ fn stream(
     if !waiting() {
         return Ok(());
     }
+    let bundle = crate::bundle::is_bundle(source);
+    let mut command = Command::new(helper);
+    command
+        .arg("--preview-live-auto-glsl")
+        .args(bundle.then_some("--bundle"));
+    let header = match &generation.mode {
+        Mode::Silent => HEADER,
+        Mode::TestBeat {
+            params_hex,
+            channel0,
+        } => {
+            command.args(["--preview-test-beat", params_hex, "--preview-meter"]);
+            if *channel0 && !bundle {
+                command.arg("--preview-test-beat-channel0");
+            }
+            METER_HEADER
+        }
+    };
     let mut child = Sandbox(
-        Command::new(helper)
-            .arg("--preview-live-auto-glsl")
-            .args(crate::bundle::is_bundle(source).then_some("--bundle"))
+        command
             .env_clear()
             .process_group(0)
             .stdin(Stdio::piped())
@@ -256,8 +404,11 @@ fn stream(
     nonblocking(input.as_ref().unwrap()).map_err(io_error)?;
     nonblocking(&output).map_err(io_error)?;
     nonblocking(&errors).map_err(io_error)?;
-    let mut banner = [0; HEADER.len()];
+    let mut banner = vec![0; header.len()];
     let mut header_read = 0;
+    let mut meter = [0; 8];
+    let meter_len = if header == METER_HEADER { 8 } else { 0 };
+    let mut meter_read = 0;
     let mut frame = vec![0; FRAME];
     let mut frame_read = 0;
     let mut deadline = Instant::now() + FRAME_TIMEOUT;
@@ -298,8 +449,10 @@ fn stream(
                 Err(e) => return Err(io_error(e)),
             }
         }
-        let (buffer, used) = if header_read < HEADER.len() {
+        let (buffer, used) = if header_read < header.len() {
             (banner.as_mut_slice(), &mut header_read)
+        } else if meter_read < meter_len {
+            (meter.as_mut_slice(), &mut meter_read)
         } else {
             (frame.as_mut_slice(), &mut frame_read)
         };
@@ -320,14 +473,18 @@ fn stream(
             }
             Ok(n) => {
                 *used += n;
-                if header_read == HEADER.len() && banner.as_slice() != HEADER {
+                if banner[..header_read] != header[..header_read] {
                     return Err("Live preview returned an unexpected format.".into());
                 }
                 if frame_read == FRAME {
                     if !source.is_empty() || frame.chunks_exact(4).any(|p| p[3] != 255) {
                         return Err("Live preview returned an invalid frame.".into());
                     }
-                    frame_ready(std::mem::replace(&mut frame, vec![0; FRAME]));
+                    frame_ready(Frame {
+                        pixels: std::mem::replace(&mut frame, vec![0; FRAME]),
+                        meter: (meter_len != 0).then_some(meter),
+                    });
+                    meter_read = 0;
                     frame_read = 0;
                     // A trickle of partial bytes does not extend the watchdog.
                     deadline = Instant::now() + FRAME_TIMEOUT;

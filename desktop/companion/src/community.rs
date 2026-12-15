@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Offline originals. Only an explicit save publishes a file in Local.
+use crate::{Settings, catalog::Command, editor, live_preview::Document, validator::Request};
+use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+struct Shader {
+    id: &'static str,
+    title: &'static str,
+    author: &'static str,
+    license: &'static str,
+    description: &'static str,
+    tags: &'static [&'static str],
+    source: &'static str,
+}
+
+static CATALOG: &[Shader] = &[
+    Shader {
+        id: "DriftField",
+        title: "Drift Field",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Drift through layers of stars and wisps of nebula.",
+        tags: &["space", "parallax", "starfield"],
+        source: include_str!("../community/DriftField.glsl"),
+    },
+    Shader {
+        id: "JadeRibbons",
+        title: "Jade Ribbons",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Twisting silk ribbons catch the light along their edges.",
+        tags: &["abstract", "teal", "flow"],
+        source: include_str!("../community/JadeRibbons.glsl"),
+    },
+    Shader {
+        id: "RuneDodeca",
+        title: "Rune Dodeca",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "A rotating dodecahedron in mint and jade.",
+        tags: &["geometry", "3D", "kinetic"],
+        source: include_str!("../community/RuneDodeca.glsl"),
+    },
+    Shader {
+        id: "SolarisRings",
+        title: "Solaris Rings",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Luminous rings turn on tilted axes.",
+        tags: &["geometry", "orbit", "kinetic"],
+        source: include_str!("../community/SolarisRings.glsl"),
+    },
+    Shader {
+        id: "TideCaustics",
+        title: "Tide Caustics",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Rippling waves bend light into shifting patterns.",
+        tags: &["water", "ocean", "flow"],
+        source: include_str!("../community/TideCaustics.glsl"),
+    },
+];
+
+fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
+    let query = query.trim().to_lowercase();
+    CATALOG.iter().filter(move |shader| {
+        [shader.title, shader.id, shader.author, shader.description]
+            .into_iter()
+            .chain(shader.tags.iter().copied())
+            .any(|field| field.to_lowercase().contains(&query))
+    })
+}
+
+struct PendingApply {
+    token: Arc<AtomicBool>,
+    generation: u64,
+    quiet_epoch: u64,
+}
+
+#[derive(Default)]
+pub struct Browser {
+    query: TextEdit,
+    selected: Option<&'static Shader>,
+    pending: Option<PendingApply>,
+    notice: String,
+}
+
+impl Browser {
+    pub fn cancel_apply(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.token.store(true, Ordering::Release);
+            self.notice = "Playback changed. Choose Save & Apply again to continue.".into();
+        }
+    }
+
+    pub fn leave(&mut self) {
+        self.cancel_apply();
+        self.selected = None;
+        self.notice.clear();
+    }
+
+    pub fn preview(&self) -> Option<(Document, Option<&[u8]>)> {
+        let shader = self.selected?;
+        Some((
+            Document::Community(shader.id),
+            Some(shader.source.as_bytes()),
+        ))
+    }
+}
+
+fn select(s: &mut Settings, shader: &'static Shader) {
+    s.community.leave();
+    s.community.selected = Some(shader);
+    s.request_preview();
+}
+
+fn apply(s: &mut Settings) {
+    let Some(shader) = s.community.selected else {
+        return;
+    };
+    if s.community.pending.is_some() {
+        return;
+    }
+    if let Some(reason) = s.import_apply_blocked() {
+        s.community.notice = reason.into();
+        return;
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    let request = Request::Import(Arc::from(shader.source.as_bytes()), token.clone());
+    if s.validator
+        .as_ref()
+        .is_some_and(|tx| tx.try_send(request).is_ok())
+    {
+        s.community.pending = Some(PendingApply {
+            token,
+            generation: s.generation,
+            quiet_epoch: s.quiet_epoch,
+        });
+        s.community.notice = "Validating before applying…".into();
+    } else {
+        s.community.notice = "Validator unavailable or busy. Try again shortly.".into();
+    }
+}
+
+pub fn validated(s: &mut Settings, token: Arc<AtomicBool>, result: Result<(), String>) {
+    let Some(pending) = &s.community.pending else {
+        return;
+    };
+    if !Arc::ptr_eq(&pending.token, &token) {
+        return;
+    }
+    if pending.generation != s.generation || pending.quiet_epoch != s.quiet_epoch {
+        s.community.cancel_apply();
+        return;
+    }
+    s.community.pending = None;
+    if let Err(message) = result {
+        s.community.notice = message;
+    } else if let Some(reason) = s.import_apply_blocked() {
+        s.community.notice = reason.into();
+    } else {
+        save(s, true);
+    }
+}
+
+fn save(s: &mut Settings, apply: bool) {
+    let Some(shader) = s.community.selected else {
+        return;
+    };
+    let filename = format!("{}.glsl", shader.id);
+    match editor::create(&s.library, shader.id, shader.source) {
+        Ok(()) => {
+            if apply {
+                s.apply_import(
+                    s.library.join(&filename),
+                    blake3::hash(shader.source.as_bytes()),
+                );
+            } else {
+                s.community.notice = format!("Saved {filename} to Local. Wallpaper unchanged.");
+            }
+            s.catalog_command(Command::Open);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            s.community.notice =
+                format!("{filename} already exists in Local. Nothing was overwritten.");
+        }
+        Err(e) => s.community.notice = format!("Cannot save {filename}: {e}"),
+    }
+}
+
+pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
+    let b = &s.community;
+    let note = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let mut list = col().min_w(0.).gap(space::S1).child(
+        TextInput::new(&b.query)
+            .label("Search Community")
+            .placeholder("Search Community…")
+            .on_edit(|s: &mut Settings| &mut s.community.query)
+            .on_change(|s: &mut Settings, _| {
+                if s.community.selected.is_some_and(|selected| {
+                    !search(&s.community.query.text).any(|item| item.id == selected.id)
+                }) {
+                    s.community.leave();
+                    s.sync_live_preview();
+                }
+            })
+            .build(k)
+            .key("community-search")
+            .w_full(),
+    );
+    let mut shaders = search(&b.query.text).peekable();
+    if shaders.peek().is_none() {
+        list = list.child(note("No matching shaders.").live_region(LiveRegion::Polite));
+    }
+    for shader in shaders {
+        list = list.child(
+            Button::new(shader.title)
+                .pressed(b.selected.is_some_and(|item| item.id == shader.id))
+                .on_press(move |s: &mut Settings| select(s, shader))
+                .build(k)
+                .key(format!("community-{}", shader.id))
+                .w_full()
+                .justify_start()
+                .press_on_return(),
+        );
+    }
+    let mut detail = col().min_w(0.).gap(space::S2);
+    if let Some(shader) = b.selected {
+        detail = detail
+            .child(
+                text(shader.title)
+                    .role("heading")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base),
+            )
+            .child(note(&format!("{} · {}", shader.author, shader.license)))
+            .child(note(shader.description))
+            .child(note(&shader.tags.join(" · ")));
+        if let Some(frame) = &s.preview_image {
+            detail = detail.child(
+                rune::el()
+                    .w_full()
+                    .max_w(384.)
+                    .aspect_ratio(16. / 9.)
+                    .pixels_fit(frame, rune::SurfaceFit::Fit),
+            );
+        }
+        detail = detail.children(crate::settings::preview_meter(s, k));
+        if !s.preview_notice.is_empty() {
+            detail = detail.child(note(&s.preview_notice));
+        }
+        let blocked = s.import_apply_blocked();
+        detail = detail
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(space::S2)
+                    .child(
+                        Button::new("Save to Library")
+                            .disabled(b.pending.is_some())
+                            .on_press(|s: &mut Settings| save(s, false))
+                            .build(k)
+                            .key("Save to Library")
+                            .press_on_return(),
+                    )
+                    .child(
+                        Button::new("Save & Apply")
+                            .variant(ButtonVariant::Contrast)
+                            .disabled(b.pending.is_some() || blocked.is_some())
+                            .on_press(apply)
+                            .build(k)
+                            .key("Save & Apply")
+                            .press_on_return(),
+                    ),
+            )
+            .children(blocked.map(note));
+        if !b.notice.is_empty() {
+            detail = detail.child(note(&b.notice).live_region(LiveRegion::Polite));
+        }
+    } else {
+        detail = detail.child(note(
+            "Select a shader for a silent preview. Save it to add it to Local.",
+        ));
+    }
+    col()
+        .w_full()
+        .gap(space::S2)
+        .child(note("Offline collection · No API key required."))
+        .child(if wide {
+            row()
+                .items_start()
+                .gap(space::S3)
+                .child(list.w(280.))
+                .child(detail.w(0.).grow(1.))
+        } else {
+            col()
+                .gap(space::S2)
+                .child(list.w_full())
+                .child(detail.w_full())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        controller::{Action, Job, Playback, Quiet, Report, ShaderSource},
+        settings::{StatusKind, Workspace},
+    };
+    use std::{fs, sync::mpsc::sync_channel};
+
+    #[test]
+    fn offline_catalog_search_includes_metadata_and_preserves_headers() {
+        let ids = |query| search(query).map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(""),
+            [
+                "DriftField",
+                "JadeRibbons",
+                "RuneDodeca",
+                "SolarisRings",
+                "TideCaustics"
+            ]
+        );
+        assert_eq!(ids("  RUNEPAPER "), ids(""));
+        assert_eq!(ids("jAdE RiB"), ["JadeRibbons"]);
+        assert_eq!(ids("pArAlLaX"), ["DriftField"]);
+        assert_eq!(ids("tilted axes"), ["SolarisRings"]);
+        assert!(ids("unknown").is_empty());
+        for shader in CATALOG {
+            assert_eq!(shader.license, "GPL-3.0-only");
+            assert!(
+                shader
+                    .source
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("SPDX-License-Identifier: GPL-3.0-only")
+            );
+        }
+    }
+
+    #[test]
+    fn switching_and_preview_are_read_only_and_saving_never_clobbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (worker, jobs) = sync_channel(1);
+        let (validator, requests) = sync_channel(1);
+        let s = Settings {
+            profile_dir: tmp.path().join("profile"),
+            library: tmp.path().join("local"),
+            generation: 1,
+            playback: Playback::Running,
+            worker: Some(worker),
+            window_open: true,
+            preview_enabled: true,
+            validator: Some(validator),
+            draft: Some("local.glsl".into()),
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        let click = |rt: &mut rune::Runtime<Settings>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        };
+        assert_eq!(rt.state.workspace, Workspace::Local);
+        click(&mut rt, "segment1");
+        assert_eq!(rt.state.workspace, Workspace::Community);
+        click(&mut rt, "community-DriftField");
+        let Request::Preview(request) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(request.matches(
+            &Document::Community("DriftField"),
+            Some(CATALOG[0].source.as_bytes())
+        ));
+        assert!(!rt.state.library.exists() && !rt.state.profile_dir.exists());
+        click(&mut rt, "Save to Library");
+        let path = rt.state.library.join("DriftField.glsl");
+        assert_eq!(fs::read_to_string(&path).unwrap(), CATALOG[0].source);
+        fs::write(&path, "mine").unwrap();
+        click(&mut rt, "Save to Library");
+        assert!(rt.state.community.notice.contains("already exists"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "mine");
+        click(&mut rt, "segment2");
+        assert!(request.cancelled());
+        assert_eq!(rt.state.workspace, Workspace::Shadertoy);
+        click(&mut rt, "segment0");
+        assert_eq!(rt.state.workspace, Workspace::Local);
+        assert_eq!(rt.state.draft, Some("local.glsl".into()));
+        assert!(rt.state.playback == Playback::Running && jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn external_quiet_cycle_cancels_delayed_community_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (worker, jobs) = sync_channel(1);
+        let (validator, requests) = sync_channel(1);
+        let mut s = Settings {
+            library: tmp.path().join("local"),
+            generation: 3,
+            output: Some(papertoy_profile_store::DisplayTarget::All),
+            worker: Some(worker),
+            validator: Some(validator),
+            ..Default::default()
+        };
+        s.switch_workspace(Workspace::Community);
+        select(&mut s, &CATALOG[0]);
+        apply(&mut s);
+        let Request::Import(_, token) = requests.try_recv().unwrap() else {
+            panic!("expected Community validation")
+        };
+        for (quiet_epoch, quiet) in [(1, Quiet::On), (2, Quiet::Off)] {
+            s.report(Report {
+                id: 2,
+                quiet_event: true,
+                quiet_epoch,
+                quiet,
+                ..Default::default()
+            });
+        }
+        assert_eq!(s.generation, 3);
+        assert!(s.import_apply_blocked().is_none());
+        validated(&mut s, token.clone(), Ok(()));
+        assert!(!s.library.exists());
+        assert!(jobs.try_recv().is_err());
+        assert!(token.load(Ordering::Acquire) && s.community.pending.is_none());
+        assert_eq!(s.workspace, Workspace::Community);
+        apply(&mut s);
+        assert!(matches!(requests.try_recv(), Ok(Request::Import(..))));
+    }
+
+    #[test]
+    fn save_apply_rechecks_guards_and_applies_validated_bytes_from_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (worker, jobs) = sync_channel(1);
+        let (validator, requests) = sync_channel(1);
+        let (live, _) = crate::live_preview::Control::channel();
+        let mut s = Settings {
+            library: tmp.path().join("local"),
+            generation: 1,
+            output: Some(papertoy_profile_store::DisplayTarget::All),
+            playback: Playback::Paused,
+            worker: Some(worker),
+            validator: Some(validator),
+            window_open: true,
+            live_preview: Some(live),
+            ..Default::default()
+        };
+        s.switch_workspace(Workspace::Community);
+        select(&mut s, &CATALOG[0]);
+        assert_eq!(
+            s.live_generation.as_ref().unwrap().document,
+            Document::Community("DriftField")
+        );
+        s.quiet = Quiet::On;
+        apply(&mut s);
+        assert!(s.community.notice.contains("Quiet"));
+        s.quiet = Quiet::Off;
+        s.status_kind = StatusKind::Pending;
+        apply(&mut s);
+        assert!(requests.try_recv().is_err());
+        s.status_kind = StatusKind::Notice;
+        let validate = |s: &mut Settings| {
+            apply(s);
+            let Request::Import(source, token) = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                source.as_ref(),
+                s.community.selected.unwrap().source.as_bytes()
+            );
+            token
+        };
+        let stale = validate(&mut s);
+        select(&mut s, &CATALOG[1]);
+        assert!(stale.load(Ordering::Acquire));
+        let token = validate(&mut s);
+        validated(&mut s, stale, Ok(()));
+        validated(&mut s, token, Err("Invalid GLSL".into()));
+        assert_eq!(s.community.notice, "Invalid GLSL");
+        let token = validate(&mut s);
+        s.quiet = Quiet::On;
+        validated(&mut s, token, Ok(()));
+        assert!(!s.library.exists() && jobs.try_recv().is_err());
+        s.quiet = Quiet::Off;
+        let token = validate(&mut s);
+        validated(&mut s, token, Ok(()));
+        let Job(_, Action::Apply(ShaderSource::Imported(path, digest), ..), _) =
+            jobs.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(s.workspace, Workspace::Local);
+        assert_eq!(s.selected(), Some(&path));
+        assert_eq!(path, s.library.join("JadeRibbons.glsl"));
+        assert_eq!(fs::read_to_string(path).unwrap(), CATALOG[1].source);
+        assert_eq!(digest, blake3::hash(CATALOG[1].source.as_bytes()));
+    }
+}
