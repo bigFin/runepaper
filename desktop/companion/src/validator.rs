@@ -40,14 +40,16 @@ pub struct StillPreview {
 impl StillPreview {
     pub fn new(document: crate::live_preview::Document, source: Option<&[u8]>) -> Self {
         Self {
-            document,
-            source: source.map(Arc::from),
             ready_at: Instant::now()
-                + if source.is_some() {
+                + if source.is_some()
+                    || matches!(document, crate::live_preview::Document::Pipes(..))
+                {
                     crate::live_preview::EDIT_DEBOUNCE
                 } else {
                     Duration::ZERO
                 },
+            document,
+            source: source.map(Arc::from),
             cancelled: AtomicBool::new(false),
         }
     }
@@ -331,17 +333,28 @@ pub(crate) fn run_job(
     output_limit: usize,
     cancelled: Option<&AtomicBool>,
 ) -> io::Result<Reply> {
-    check_cancellation(cancelled)?;
     // The packaged helper supplies a private namespace and pinned Mesa. These
     // environment settings alone are NOT a sandbox for an unpackaged renderer.
-    let mut child = Command::new(helper)
-        .args(args)
+    let mut cmd = Command::new(helper);
+    cmd.args(args)
         .args(crate::bundle::is_bundle(source).then_some("--bundle"))
         .env_clear()
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
         .env("MESA_SHADER_CACHE_DISABLE", "true")
-        .env("LP_NUM_THREADS", "1")
+        .env("LP_NUM_THREADS", "1");
+    bounded(cmd, source, deadline, output_limit, cancelled)
+}
+
+fn bounded(
+    mut cmd: Command,
+    source: &[u8],
+    deadline: Instant,
+    output_limit: usize,
+    cancelled: Option<&AtomicBool>,
+) -> io::Result<Reply> {
+    check_cancellation(cancelled)?;
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(if output_limit != 0 {
             Stdio::piped()
@@ -499,13 +512,62 @@ fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {
     Err("Preview unavailable: the renderer did not return a complete frame.".into())
 }
 
-pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String> {
+pub fn preview_pipes(request: &StillPreview) -> Result<Vec<u8>, String> {
+    let crate::live_preview::Document::Pipes(bin, engine) = &request.document else {
+        return Err("Expected a 3D Pipes preview.".into());
+    };
+    let run = || -> io::Result<Vec<u8>> {
+        let cancelled = Some(&request.cancelled);
+        wait_for_preview(request)?;
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .args(crate::pipes::style(engine)?)
+            .args(["--freeze-at", "120", "--export-still-png", "384", "216"]);
+        crate::pipes::protect_child(&mut cmd);
+        let reply = bounded(
+            cmd,
+            &[],
+            Instant::now() + PREVIEW_TIMEOUT,
+            PREVIEW_BYTES * 2,
+            cancelled,
+        )?;
+        if !reply.status.success() {
+            return Err(io::Error::other(format!(
+                "paper-pipes export exited with {}",
+                reply.status
+            )));
+        }
+        let mut reader = png::Decoder::new(io::Cursor::new(reply.stdout))
+            .read_info()
+            .map_err(io::Error::other)?;
+        if reader.info().size() != (PREVIEW_WIDTH, PREVIEW_HEIGHT)
+            || reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
+            || reader.info().animation_control.is_some()
+        {
+            return Err(io::Error::other("Unexpected 3D Pipes PNG format"));
+        }
+        let mut pixels = vec![0; PREVIEW_BYTES];
+        reader.next_frame(&mut pixels).map_err(io::Error::other)?;
+        reader.finish().map_err(io::Error::other)?;
+        Ok(pixels)
+    };
+    run().map_err(|e| format!("3D Pipes preview unavailable: {e}."))
+}
+
+fn wait_for_preview(request: &StillPreview) -> io::Result<()> {
     let cancelled = Some(&request.cancelled);
     while let Some(delay) = request.ready_at.checked_duration_since(Instant::now()) {
-        check_cancellation(cancelled).map_err(|e| e.to_string())?;
+        check_cancellation(cancelled)?;
         thread::sleep(delay.min(Duration::from_millis(20)));
     }
-    check_cancellation(cancelled).map_err(|e| e.to_string())?;
+    check_cancellation(cancelled)
+}
+
+pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String> {
+    let cancelled = Some(&request.cancelled);
+    wait_for_preview(request).map_err(|e| e.to_string())?;
     let disk_source;
     let source = if let Some(source) = request.source.as_deref() {
         source
@@ -534,6 +596,45 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn pipes_preview_is_bounded_export_only_and_requires_complete_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = crate::pipes::mock_binary(root);
+        let request = || {
+            StillPreview::new(
+                crate::live_preview::Document::Pipes(bin.clone(), crate::pipes::fixture().engine),
+                None,
+            )
+        };
+        let data = vec![42; PREVIEW_BYTES];
+        let mut bytes = Vec::new();
+        {
+            let mut png = png::Encoder::new(&mut bytes, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            png.set_color(png::ColorType::Rgba);
+            png.write_header().unwrap().write_image_data(&data).unwrap();
+        }
+        let cancelled = request();
+        cancelled.cancel();
+        assert!(preview_pipes(&cancelled).is_err());
+        assert!(!root.join("preview-args").exists());
+        fs::write(root.join("preview.png"), &bytes).unwrap();
+        assert_eq!(preview_pipes(&request()).unwrap(), data);
+        assert_eq!(
+            fs::read_to_string(root.join("preview-args")).unwrap(),
+            "--theme jade --joints mixed --seed 18446744073709551615 --freeze-at 120 --export-still-png 384 216"
+        );
+        assert!(!root.join("native").exists());
+        fs::write(root.join("preview.png"), &bytes[..bytes.len() - 7]).unwrap();
+        assert!(preview_pipes(&request()).is_err());
+        fs::write(root.join("preview.png"), vec![0; PREVIEW_BYTES * 2 + 1]).unwrap();
+        assert!(
+            preview_pipes(&request())
+                .unwrap_err()
+                .contains("exceeds the limit")
+        );
+    }
 
     #[test]
     fn cancelled_still_preview_never_runs_if_queued_and_reaps_running_helper() {

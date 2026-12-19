@@ -213,6 +213,44 @@ pub enum ContentId {
     Bundle(store::BundleRef),
 }
 
+/// A native wallpaper has no managed PaperToy socket or audio stream.
+pub enum OwnedRenderer {
+    PaperToy(Renderer),
+    Pipes(crate::pipes::PipesRenderer),
+}
+impl OwnedRenderer {
+    pub fn papertoy(&self) -> Option<&Renderer> {
+        match self {
+            Self::PaperToy(r) => Some(r),
+            Self::Pipes(_) => None,
+        }
+    }
+    pub fn papertoy_mut(&mut self) -> Option<&mut Renderer> {
+        match self {
+            Self::PaperToy(r) => Some(r),
+            Self::Pipes(_) => None,
+        }
+    }
+    pub fn audio(&self) -> Option<store::AudioMode> {
+        self.papertoy().map(|r| r.audio)
+    }
+    pub fn output(&self) -> &DisplayTarget {
+        match self {
+            Self::PaperToy(r) => &r.output,
+            Self::Pipes(r) => &r.output,
+        }
+    }
+    pub fn poll_output_lost(
+        &mut self,
+        guard: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        match self {
+            Self::PaperToy(r) => r.poll_output_lost(guard),
+            Self::Pipes(r) => Ok(r.event()? == Some(crate::pipes::Status::WaitingForOutput)),
+        }
+    }
+}
+
 pub struct Renderer {
     pub supports_params: bool,
     pub content_id: ContentId,

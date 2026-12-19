@@ -5,7 +5,7 @@ use crate::{
     playback_gate::PlaybackGate,
     recovery::{self, Intent},
     screensaver::{self, ScreensaverState},
-    wire::{self, Renderer},
+    wire::{self, OwnedRenderer, Renderer},
 };
 use papertoy_profile_store::{
     self as store, AudioControls, AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget,
@@ -52,6 +52,7 @@ pub enum Action {
         OutputOverrides,
         u8,
     ),
+    ApplyPipes(ConfirmedProfile),
     UseAsScreensaver(PathBuf),
     SetScreensaverEnabled(bool),
     StartScreensaverNow(Vec<String>),
@@ -179,6 +180,9 @@ pub struct Report {
     pub manual_screensaver: bool,
     pub screensaver_enabled: Option<ScreensaverState>,
     pub restored: Option<RestoredDraft>,
+    pub restored_pipes: Option<ConfirmedProfile>,
+    // The visible saved record uses Pipes; this says nothing about playback.
+    pub saved_pipes: bool,
     pub restored_bundle: Option<store::BundleRef>,
     pub restored_brightness: Option<u8>,
     pub confirmed_apply: Option<u64>,
@@ -264,10 +268,14 @@ pub struct Controller {
     runtime: PathBuf,
     dir: PathBuf,
     stop: Arc<AtomicBool>,
-    renderer: Option<Renderer>,
+    renderer: Option<OwnedRenderer>,
+    renderer_matches_saved: bool,
+    pub pipes_renderer: Option<PathBuf>,
     manual_screensaver: screensaver::Manual,
     saved: Option<SavedProfile>,
     restored: Option<RestoredDraft>,
+    restored_pipes: Option<ConfirmedProfile>,
+    saved_pipes: bool,
     restored_brightness: Option<u8>,
     confirmed_apply: Option<u64>,
     waiting: Option<Candidate>,
@@ -377,9 +385,13 @@ impl Controller {
             dir,
             stop,
             renderer: None,
+            renderer_matches_saved: false,
+            pipes_renderer: None,
             manual_screensaver: Default::default(),
             saved: None,
             restored: None,
+            restored_pipes: None,
+            saved_pipes: false,
             restored_brightness: None,
             confirmed_apply: None,
             waiting: None,
@@ -469,7 +481,9 @@ impl Controller {
                 if let Some(intent) = witness {
                     intent.check(saved.as_ref())?;
                 }
-                if let Some(record) = &saved {
+                if let Some(record) = &saved
+                    && matches!(record.profile.engine, store::Engine::PaperToy { .. })
+                {
                     wire::shader(&record.profile).map_err(io::Error::other)?;
                 }
                 Ok(saved)
@@ -489,11 +503,22 @@ impl Controller {
                 None => None,
             };
         let saved = self.read_checked_profile(witness)?;
+        if self.saved != saved {
+            // Inspecting a peer's new record does not change what our child
+            // is playing or authorize it to be restarted as a fallback.
+            self.renderer_matches_saved = false;
+        }
         self.saved = saved.clone();
         self.recovery = false;
         Ok(saved)
     }
-    fn set_draft(&mut self, profile: &ConfirmedProfile) -> Result<u8, String> {
+    fn set_draft(&mut self, profile: &ConfirmedProfile) -> Result<Option<u8>, String> {
+        if matches!(profile.engine, store::Engine::Pipes { .. }) {
+            if self.pipes_renderer.is_some() {
+                self.restored_pipes = Some(profile.clone());
+            }
+            return Ok(None);
+        }
         let shader = wire::shader(profile)?;
         self.restored = Some((
             profile.selected_output.clone(),
@@ -504,13 +529,13 @@ impl Controller {
             profile.overrides.clone(),
             PathBuf::from(shader.shader_path),
         ));
-        Ok(shader.brightness)
+        Ok(Some(shader.brightness))
     }
     fn load_draft(&mut self) -> Result<String, String> {
         let saved = self.load()?;
         self.retry = false;
         if let Some(saved) = &saved {
-            self.restored_brightness = Some(self.set_draft(&saved.profile)?);
+            self.restored_brightness = self.set_draft(&saved.profile)?;
         }
         if self.quiet().blocks_playback() {
             Ok(self.quiet().status().into())
@@ -522,6 +547,12 @@ impl Controller {
             .is_some_and(|draft| draft.2.uses_microphone())
         {
             Ok("Saved wallpaper requests microphone capture. Open Settings and confirm before starting playback.".into())
+        } else if self.pipes_renderer.is_none()
+            && saved
+                .as_ref()
+                .is_some_and(|s| matches!(s.profile.engine, store::Engine::Pipes { .. }))
+        {
+            Ok(crate::pipes::MISSING.into())
         } else if self.paused && saved.is_some() {
             Ok("Paused. Use Resume wallpaper to start the saved wallpaper.".into())
         } else if saved.is_some() {
@@ -618,6 +649,15 @@ impl Controller {
             }
             return Ok("Idle. Choose a shader and apply it.".into());
         };
+        self.restore_snapshot(gate, id, saved, initialize_draft)
+    }
+    fn restore_snapshot(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        saved: SavedProfile,
+        initialize_draft: bool,
+    ) -> Result<String, String> {
         // Preserve the saved connector/overrides in the editor even when a
         // disconnected output cannot start. Brightness is reported on READY.
         if initialize_draft {
@@ -635,6 +675,25 @@ impl Controller {
             }),
             &mut |_| {},
         )
+    }
+    fn restore_previous(&mut self, gate: &Arc<PlaybackGate>, id: u64) -> Result<String, String> {
+        // Never adopt a peer's record during automatic fallback. Unlike an
+        // explicit Resume, this request can only replay our previous snapshot.
+        // Keep the gate for both the comparison and the subsequent launch.
+        let witness = self.read_witness(gate.directory())?;
+        let actual = self.read_checked_profile(witness)?;
+        let Some(previous) = self
+            .saved
+            .clone()
+            .filter(|previous| self.renderer_matches_saved && Some(previous) == actual.as_ref())
+        else {
+            return Err(
+                self.needs_inspection("The saved wallpaper changed; no wallpaper was restarted")
+            );
+        };
+        self.waiting = None;
+        self.retry = false;
+        self.restore_snapshot(gate, id, previous, false)
     }
     #[cfg(test)]
     fn work(&mut self, job: Job) -> Result<String, String> {
@@ -665,6 +724,7 @@ impl Controller {
                     return self.load_draft();
                 }
                 Action::Apply(..)
+                | Action::ApplyPipes(_)
                 | Action::Resume
                 | Action::Retry
                 | Action::ConfirmMicrophone(_) => {
@@ -773,6 +833,27 @@ impl Controller {
             }
             Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
             Action::SetScreensaverEnabled(enabled) => self.set_screensaver_enabled(enabled),
+            Action::ApplyPipes(profile) => {
+                let gate = self.playback_gate()?;
+                if self.recovery {
+                    return Err("Profile needs recovery. Inspect the file, then Retry.".into());
+                }
+                crate::pipes::args(&profile).map_err(|e| e.to_string())?;
+                self.defer_restore = false;
+                self.waiting = None;
+                self.submit(
+                    &gate,
+                    id,
+                    Submission::Request(Candidate {
+                        profile,
+                        expected: self.saved.clone(),
+                        restore: false,
+                        initialize_draft: false,
+                        apply_id: Some(id),
+                    }),
+                    emit,
+                )
+            }
             Action::Apply(
                 shader,
                 output,
@@ -917,16 +998,16 @@ impl Controller {
         // actually made it to disk, even if loss interrupted FINALIZE.
         self.waiting = None;
         self.retry = true;
-        Self::waiting_message(&r.output)
+        Self::waiting_message(r.output())
     }
     fn control(&mut self, op: u8, id: u64, bytes: &[u8]) -> Result<u8, String> {
         self.check_quiet_transaction()?;
-        let status = self.renderer.as_mut().unwrap().request(
-            op,
-            id,
-            bytes,
-            &mut self.quiet.guard(&self.dir),
-        );
+        let status = self
+            .renderer
+            .as_mut()
+            .and_then(OwnedRenderer::papertoy_mut)
+            .ok_or("PaperToy transaction has no PaperToy renderer")?
+            .request(op, id, bytes, &mut self.quiet.guard(&self.dir));
         self.check_quiet_transaction()?;
         let status = status.map_err(|e| self.lost(e))?;
         if status == wire::OUTPUT_LOST {
@@ -961,7 +1042,7 @@ impl Controller {
                     && !self.recovery
                     && !self.stop.load(Ordering::Acquire) =>
             {
-                let result = self.restore(gate, id, true, false).unwrap_or_else(|e| e);
+                let result = self.restore_previous(gate, id).unwrap_or_else(|e| e);
                 Err(format!("Wallpaper change failed. {why} {result}"))
             }
             Err(why) if was_running && self.quiet.epoch != epoch && self.saved.is_some() => {
@@ -993,7 +1074,7 @@ impl Controller {
         let stop_capture = self
             .renderer
             .as_ref()
-            .filter(|r| installing_bundle || r.audio.uses_microphone())
+            .filter(|r| installing_bundle || r.audio().is_some_and(AudioMode::uses_microphone))
             .map(|_| SaveStop::default());
         if let Some(stop) = &stop_capture {
             let mut progress = self.report(
@@ -1037,7 +1118,7 @@ impl Controller {
                 let microphone = self
                     .renderer
                     .take()
-                    .is_some_and(|r| r.audio.uses_microphone());
+                    .is_some_and(|r| r.audio().is_some_and(AudioMode::uses_microphone));
                 self.paused = true;
                 self.defer_restore = true;
                 let text = if microphone {
@@ -1099,6 +1180,11 @@ impl Controller {
         Ok(SaveSettlement { result, revoked })
     }
 
+    fn adopt_published(&mut self, saved: SavedProfile) {
+        self.saved_pipes = matches!(saved.profile.engine, store::Engine::Pipes { .. });
+        self.saved = Some(saved);
+    }
+
     fn reconcile_stopped_save(&mut self, c: &Candidate, settlement: SaveSettlement<i64>) -> String {
         self.renderer.take();
         self.waiting = None;
@@ -1125,7 +1211,7 @@ impl Controller {
             Ok(Some(actual))
                 if Some(actual.revision) == candidate_revision && actual.profile == c.profile =>
             {
-                self.saved = Some(actual);
+                self.adopt_published(actual);
                 Some("Candidate is visible in the saved profile.")
             }
             _ => None,
@@ -1143,7 +1229,7 @@ impl Controller {
         format!("{status}{reason} {detail}")
     }
     fn apply_plan(&self, c: &Candidate, shader: &wire::Shader<'_>) -> ApplyPlan {
-        let Some(r) = &self.renderer else {
+        let Some(r) = self.renderer.as_ref().and_then(OwnedRenderer::papertoy) else {
             return ApplyPlan::StartOrReplace;
         };
         if c.restore
@@ -1184,10 +1270,17 @@ impl Controller {
             Submission::Retry(c) => (c, false, false),
             Submission::Confirmed(c) => (c, true, false),
         };
-        let shader = wire::shader(&c.profile)?;
-        let plan = self.apply_plan(&c, &shader);
+        let paper = match &c.profile.engine {
+            store::Engine::PaperToy { .. } => Some(wire::shader(&c.profile)?),
+            store::Engine::Pipes { .. } => None,
+        };
+        let plan = paper.as_ref().map_or(ApplyPlan::StartOrReplace, |shader| {
+            self.apply_plan(&c, shader)
+        });
         // Only an explicit Apply keeping this exact capture stream can reuse consent.
-        if shader.audio.uses_microphone()
+        if paper
+            .as_ref()
+            .is_some_and(|shader| shader.audio.uses_microphone())
             && !confirmed
             && !(explicit_request && plan != ApplyPlan::StartOrReplace)
         {
@@ -1207,89 +1300,133 @@ impl Controller {
         } else {
             Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
         };
-        let title = name(Path::new(shader.shader_path));
-        let bytes = shader
-            .payload(&self.dir)
-            .inspect_err(|_| self.retry = true)?;
         let trial = !matches!(plan, ApplyPlan::StartOrReplace | ApplyPlan::Unchanged);
-        if trial {
-            let params =
-                wire::encode_render_params(shader.brightness, shader.recipe, shader.audio_controls);
-            let (status, expected) = match plan {
-                ApplyPlan::ShaderTrial => (self.control(1, id, &bytes)?, wire::SWAPPED),
-                ApplyPlan::ParamsTrial => (
-                    self.control(wire::OP_SET_PARAMS, id, &params)?,
-                    wire::PARAMS_PREPARED,
-                ),
-                ApplyPlan::ShaderAndParamsTrial => {
-                    let payload = [params.as_slice(), bytes.as_ref()].concat();
-                    (
-                        self.control(wire::OP_APPLY_WITH_PARAMS, id, &payload)?,
-                        wire::SWAPPED,
-                    )
+        let (title, brightness) = if let Some(shader) = paper {
+            let title = name(Path::new(shader.shader_path));
+            let bytes = shader
+                .payload(&self.dir)
+                .inspect_err(|_| self.retry = true)?;
+            if trial {
+                let params = wire::encode_render_params(
+                    shader.brightness,
+                    shader.recipe,
+                    shader.audio_controls,
+                );
+                let (status, expected) = match plan {
+                    ApplyPlan::ShaderTrial => (self.control(1, id, &bytes)?, wire::SWAPPED),
+                    ApplyPlan::ParamsTrial => (
+                        self.control(wire::OP_SET_PARAMS, id, &params)?,
+                        wire::PARAMS_PREPARED,
+                    ),
+                    ApplyPlan::ShaderAndParamsTrial => {
+                        let payload = [params.as_slice(), bytes.as_ref()].concat();
+                        (
+                            self.control(wire::OP_APPLY_WITH_PARAMS, id, &payload)?,
+                            wire::SWAPPED,
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                match status {
+                    op if op == expected => (),
+                    wire::INVALID_PARAMS => return Err("PaperToy rejected the render parameters. Check brightness and audio settings.".into()),
+                    wire::PARAM_RESOURCE_LIMIT => return Err("Not enough rendering resources for these settings. Reduce render scale or disable the playback effect.".into()),
+                    wire::RESOURCE_LIMIT => return Err(wire::LIMIT_HINT.into()),
+                    op @ (0x90 | 0x91 | 0x94) => {
+                        let kind = match op {
+                            0x90 => "compile",
+                            0x91 => "link",
+                            _ => "source",
+                        };
+                        return Err(format!(
+                            "Shader {kind} error in {title}. Fix the shader and apply again. {}",
+                            self.renderer.as_ref().and_then(OwnedRenderer::papertoy).unwrap().detail()
+                        ));
+                    }
+                    _ => return Err(self.lost("unexpected APPLY reply")),
                 }
-                _ => unreachable!(),
-            };
-            match status {
-                op if op == expected => (),
-                wire::INVALID_PARAMS => return Err("PaperToy rejected the render parameters. Check brightness and audio settings.".into()),
-                wire::PARAM_RESOURCE_LIMIT => return Err("Not enough rendering resources for these settings. Reduce render scale or disable the playback effect.".into()),
-                wire::RESOURCE_LIMIT => return Err(wire::LIMIT_HINT.into()),
-                op @ (0x90 | 0x91 | 0x94) => {
-                    let kind = match op {
-                        0x90 => "compile",
-                        0x91 => "link",
-                        _ => "source",
-                    };
-                    return Err(format!(
-                        "Shader {kind} error in {title}. Fix the shader and apply again. {}",
-                        self.renderer.as_ref().unwrap().detail()
-                    ));
+            } else if plan == ApplyPlan::StartOrReplace {
+                self.check_quiet_transaction()?;
+                // Never overlap surfaces or restart after a rejected live trial.
+                *may_restore = self.renderer.take().is_some_and(|r| {
+                    r.papertoy().is_none_or(|r| {
+                        r.brightness != shader.brightness || r.version != shader.version()
+                    })
+                });
+                let started = Renderer::start(
+                    &self.bin,
+                    &self.runtime,
+                    &c.profile,
+                    &bytes,
+                    self.stop.clone(),
+                    &mut self.quiet.guard(&self.dir),
+                );
+                self.check_quiet_transaction()?;
+                let (r, op) = started.map_err(|e| self.lost(e))?;
+                if matches!(op, wire::WAITING | wire::OUTPUT_LOST) {
+                    let msg = Self::waiting_message(&c.profile.selected_output);
+                    self.waiting = (op == wire::WAITING).then_some(c);
+                    self.retry = true;
+                    return Ok(msg);
                 }
-                _ => return Err(self.lost("unexpected APPLY reply")),
+                if op == wire::RESOURCE_LIMIT {
+                    return Err(self.lost(wire::LIMIT_HINT));
+                }
+                if !matches!(op, wire::READY | wire::READY_PARAMS) {
+                    return Err(self.lost("unexpected startup reply"));
+                }
+                self.renderer = Some(OwnedRenderer::PaperToy(r));
             }
-        } else if plan == ApplyPlan::StartOrReplace {
+            (title, Some(shader.brightness))
+        } else {
+            let bin = self.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?;
+            crate::pipes::args(&c.profile).map_err(|e| e.to_string())?;
             self.check_quiet_transaction()?;
-            // Never overlap surfaces or restart after a rejected live trial.
-            *may_restore = self.renderer.take().is_some_and(|r| {
-                r.brightness != shader.brightness || r.version != shader.version()
-            });
-            let started = Renderer::start(
-                &self.bin,
-                &self.runtime,
+            // Reap the old child first, including any active microphone stream.
+            let previous = self.renderer.take();
+            let stopped_microphone = previous
+                .as_ref()
+                .and_then(OwnedRenderer::audio)
+                .is_some_and(AudioMode::uses_microphone);
+            *may_restore = previous.is_some();
+            drop(previous);
+            if stopped_microphone {
+                let mut progress =
+                    self.report(id, "Microphone stopped. Starting 3D Pipes…".into(), false);
+                // Keep Apply pending, but clear the capture indicator before
+                // waiting for a native renderer that may never report READY.
+                progress.save_progress = true;
+                emit(progress);
+            }
+            let started = crate::pipes::PipesRenderer::start(
+                &bin,
                 &c.profile,
-                &bytes,
-                self.stop.clone(),
-                &mut self.quiet.guard(&self.dir),
+                &self.stop,
+                self.quiet.guard(&self.dir),
             );
             self.check_quiet_transaction()?;
-            let (r, op) = started.map_err(|e| self.lost(e))?;
-            if matches!(op, wire::WAITING | wire::OUTPUT_LOST) {
-                let msg = Self::waiting_message(&c.profile.selected_output);
-                self.waiting = (op == wire::WAITING).then_some(c);
-                self.retry = true;
-                return Ok(msg);
+            match started.map_err(|e| self.lost(format!("Cannot start 3D Pipes: {e}")))? {
+                Some(r) => self.renderer = Some(OwnedRenderer::Pipes(r)),
+                None => {
+                    let msg = Self::waiting_message(&c.profile.selected_output);
+                    self.waiting = Some(c);
+                    self.retry = true;
+                    return Ok(msg);
+                }
             }
-            if op == wire::RESOURCE_LIMIT {
-                return Err(self.lost(wire::LIMIT_HINT));
-            }
-            if !matches!(op, wire::READY | wire::READY_PARAMS) {
-                return Err(self.lost("unexpected startup reply"));
-            }
-            self.renderer = Some(r);
-        }
+            ("3D Pipes", None)
+        };
         // A rejected or not-yet-ready replacement hasn't ended a pause.
         self.paused = false;
         self.check_quiet_transaction()?;
         self.retry = false;
-        let gain = if shader.brightness == store::FULL_BRIGHTNESS {
-            String::new()
-        } else {
-            format!(" Brightness: {}%.", shader.brightness)
-        };
+        let gain = brightness
+            .filter(|&value| value != store::FULL_BRIGHTNESS)
+            .map_or_else(String::new, |value| format!(" Brightness: {value}%."));
         if c.restore {
+            self.renderer_matches_saved = true;
             if c.initialize_draft {
-                self.restored_brightness = Some(shader.brightness);
+                self.restored_brightness = brightness;
             }
             return Ok(format!(
                 "Restored {title} on {} from the saved source.{gain}",
@@ -1319,7 +1456,7 @@ impl Controller {
                     "Confirmed {title} on {} (revision {revision}).{gain}",
                     c.profile.selected_output.label()
                 );
-                self.saved = Some(SavedProfile {
+                self.adopt_published(SavedProfile {
                     revision,
                     profile: c.profile,
                 });
@@ -1328,7 +1465,11 @@ impl Controller {
                         return Err(format!("Saved; playback unconfirmed. {why}"));
                     }
                     let confirmed = wire::shader(&self.saved.as_ref().unwrap().profile)?;
-                    let renderer = self.renderer.as_mut().unwrap();
+                    let renderer = self
+                        .renderer
+                        .as_mut()
+                        .and_then(OwnedRenderer::papertoy_mut)
+                        .unwrap();
                     renderer.brightness = confirmed.brightness;
                     renderer.recipe = confirmed.recipe;
                     renderer.audio_controls = confirmed.audio_controls;
@@ -1339,6 +1480,7 @@ impl Controller {
                 if let Err(e) = intent.retire(gate.directory()) {
                     eprintln!("Papertoy: Could not retire playback recovery record: {e}");
                 }
+                self.renderer_matches_saved = true;
                 self.confirmed_apply = c.apply_id;
                 Ok(text)
             }
@@ -1391,7 +1533,7 @@ impl Controller {
             save_progress: false,
             save_stop: None,
             microphone_prompt,
-            running_audio: self.renderer.as_ref().map(|r| r.audio),
+            running_audio: self.renderer.as_ref().and_then(OwnedRenderer::audio),
             id,
             text,
             restored_bundle: self.restored.as_ref().and_then(|_| {
@@ -1404,6 +1546,8 @@ impl Controller {
                 }
             }),
             restored: self.restored.take(),
+            restored_pipes: self.restored_pipes.take(),
+            saved_pipes: std::mem::take(&mut self.saved_pipes),
             restored_brightness: self.restored_brightness.take(),
             confirmed_apply: self.confirmed_apply.take(),
             waiting_apply: self

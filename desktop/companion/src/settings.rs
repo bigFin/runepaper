@@ -4,7 +4,10 @@ use crate::live_preview::{Document, Frame, Generation, Mode};
 use crate::render_preferences::{Policy, Store, Wallpaper};
 use crate::screensaver::ScreensaverState;
 use crate::validator::{self, Request, StillPreview};
-use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget, RenderPreferences};
+use papertoy_profile_store::{
+    AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget, Engine, PipesJoints, PipesTheme,
+    RenderPreferences,
+};
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
@@ -93,6 +96,7 @@ pub(super) enum Workspace {
     Community,
     Shadertoy,
     Import,
+    Pipes,
 }
 
 #[derive(Default)]
@@ -102,9 +106,94 @@ pub(super) struct PreferenceDraftState {
     submitted: std::collections::BTreeMap<u64, PreferenceEdits>,
 }
 
+pub(super) struct PipesDraft {
+    jade: bool,
+    mixed: bool,
+    seed: rune::TextEdit,
+    rate: rune::TextEdit,
+    output: DisplayTarget,
+    touched: bool,
+}
+impl Default for PipesDraft {
+    fn default() -> Self {
+        Self {
+            jade: false,
+            mixed: false,
+            seed: Default::default(),
+            rate: Default::default(),
+            output: DisplayTarget::All,
+            touched: false,
+        }
+    }
+}
+impl PipesDraft {
+    pub fn with_output(output: Option<DisplayTarget>) -> Self {
+        Self {
+            output: output.unwrap_or(DisplayTarget::All),
+            ..Self::default()
+        }
+    }
+    fn engine(&self) -> Result<Engine, &'static str> {
+        let seed = if self.seed.text.is_empty() {
+            None
+        } else {
+            Some(
+                self.seed
+                    .text
+                    .parse()
+                    .ok()
+                    .filter(|_| self.seed.text.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or(
+                        "Enter a whole seed from 0 to 18446744073709551615, or leave it blank.",
+                    )?,
+            )
+        };
+        Ok(Engine::Pipes {
+            theme: if self.jade {
+                PipesTheme::Jade
+            } else {
+                PipesTheme::Classic
+            },
+            joints: if self.mixed {
+                PipesJoints::Mixed
+            } else {
+                PipesJoints::Classic
+            },
+            seed,
+        })
+    }
+    fn profile(&self) -> Result<ConfirmedProfile, &'static str> {
+        let fps_cap = if self.rate.text.is_empty() {
+            None
+        } else {
+            Some(
+                self.rate
+                    .text
+                    .parse()
+                    .ok()
+                    .filter(|v| {
+                        (1..=360).contains(v) && self.rate.text.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .ok_or("Enter an FPS cap from 1 to 360, or leave it blank.")?,
+            )
+        };
+        Ok(ConfirmedProfile {
+            engine: self.engine()?,
+            selected_output: self.output.clone(),
+            render: RenderPreferences {
+                fps_cap,
+                ..Default::default()
+            },
+            overrides: Default::default(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub profile_dir: PathBuf,
+    pub pipes_renderer: Option<PathBuf>,
+    pub(super) pipes: PipesDraft,
     pub(super) workspace: Workspace,
     pub(super) community: crate::community::Browser,
     pub(super) common_import: crate::common_import::Panel,
@@ -170,6 +259,7 @@ pub struct Settings {
     pub catalog_worker: Option<Sender<Command>>,
     pub worker: Option<SyncSender<Job>>,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub quit_workers: Option<std::sync::mpsc::Receiver<()>>,
     pub session_endpoint: Option<Arc<crate::session::Primary>>,
     pub tray: Option<crate::tray::TrayHandle>,
     pub status: String,
@@ -191,14 +281,21 @@ pub struct Settings {
 }
 impl Settings {
     pub(super) fn switch_workspace(&mut self, next: Workspace) {
-        if self.workspace == next {
+        if self.workspace == next || (next == Workspace::Pipes && self.pipes_renderer.is_none()) {
             return;
+        }
+        if next == Workspace::Pipes {
+            self.invalidate_microphone_prompt();
+            self.pipes.touched = true;
+            if !self.quiet.blocks_playback() && !self.quiet_starting {
+                self.preview_needs_choice = false;
+            }
         }
         match self.workspace {
             Workspace::Community => self.community.leave(),
             Workspace::Shadertoy => self.shadertoy.leave(),
             Workspace::Import => self.common_import.leave(),
-            Workspace::Local => (),
+            Workspace::Local | Workspace::Pipes => (),
         }
         self.workspace = next;
         self.reset_preview();
@@ -290,7 +387,9 @@ impl Settings {
             self.send(Action::CancelMicrophone);
         }
         self.window_open = false;
-        self.switch_workspace(Workspace::Local);
+        if self.workspace != Workspace::Pipes {
+            self.switch_workspace(Workspace::Local);
+        }
         self.copy_request = None;
         self.copy_focus = false;
         self.reset_preview();
@@ -401,6 +500,12 @@ impl Settings {
             Workspace::Shadertoy => return self.shadertoy.preview(),
             Workspace::Community => return self.community.preview(),
             Workspace::Import => return None,
+            Workspace::Pipes => {
+                return Some((
+                    Document::Pipes(self.pipes_renderer.clone()?, self.pipes.engine().ok()?),
+                    None,
+                ));
+            }
             Workspace::Local => (),
         }
         if let Some(snapshot) = &self.confirmed_bundle
@@ -441,11 +546,12 @@ impl Settings {
         })
     }
     pub fn sync_live_preview(&mut self) {
-        let target = if !self.still_only && self.preview_visible() {
-            self.preview_target()
-        } else {
-            None
-        };
+        let target =
+            if self.workspace != Workspace::Pipes && !self.still_only && self.preview_visible() {
+                self.preview_target()
+            } else {
+                None
+            };
         let mut invalid = None;
         let target = target.and_then(|(document, source)| {
             let mode = match self.preview_mode(&document) {
@@ -564,9 +670,9 @@ impl Settings {
     }
     pub(super) fn sync_still_preview(&mut self) {
         self.shadertoy.submit_validation(self.validator.as_ref());
-        let target = if (self.still_only || self.live_preview.is_none())
-            && self.preview_enabled
-            && self.preview_visible()
+        let target = if self.preview_visible()
+            && (self.workspace == Workspace::Pipes
+                || (self.preview_enabled && (self.still_only || self.live_preview.is_none())))
         {
             self.preview_target()
         } else {
@@ -811,12 +917,14 @@ impl Settings {
             // The writer already settled. Queue the click behind its reply.
             late_stop = true;
         }
-        let is_apply = matches!(action, Action::Apply(..));
+        let is_shader_apply = matches!(action, Action::Apply(..));
+        let is_apply = is_shader_apply || matches!(action, Action::ApplyPipes(_));
         if (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
             || (self.quiet.blocks_playback()
                 && matches!(
                     action,
                     Action::Apply(..)
+                        | Action::ApplyPipes(_)
                         | Action::Resume
                         | Action::Retry
                         | Action::ConfirmMicrophone(_)
@@ -857,7 +965,7 @@ impl Settings {
             }
             return;
         }
-        if is_apply {
+        if is_shader_apply {
             self.preference_draft
                 .submitted
                 .insert(id, self.preference_draft.current);
@@ -966,6 +1074,42 @@ impl Settings {
         {
             self.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
         }
+        if r.saved_pipes || r.restored_pipes.is_some() {
+            if let Some(path) = self.confirmed_shader.take() {
+                self.draft.get_or_insert(path);
+                if self.workspace == Workspace::Local {
+                    self.reset_preview();
+                }
+            }
+            self.confirmed_bundle = None;
+        }
+        if let Some(profile) = r.restored_pipes
+            && self.pipes_renderer.is_some()
+            && !self.pipes.touched
+            && !self.draft_explicit
+            && self.workspace == Workspace::Local
+            && let Engine::Pipes {
+                theme,
+                joints,
+                seed,
+            } = profile.engine
+        {
+            self.pipes = PipesDraft {
+                jade: theme == PipesTheme::Jade,
+                mixed: joints == PipesJoints::Mixed,
+                seed: rune::TextEdit::new(seed.map_or_else(String::new, |v| v.to_string())),
+                rate: rune::TextEdit::new(
+                    profile
+                        .render
+                        .fps_cap
+                        .map_or_else(String::new, |v| v.to_string()),
+                ),
+                output: profile.selected_output,
+                touched: false,
+            };
+            self.workspace = Workspace::Pipes;
+            self.reset_preview();
+        }
         if let Some((target, prefs, audio, recipe, controls, overrides, shader)) = r.restored {
             if !self.preference_edited(Preference::Target) {
                 self.output = Some(target);
@@ -1035,7 +1179,14 @@ impl Settings {
         }
     }
     pub(super) fn apply(&mut self, _: &mut Tx) {
-        self.apply_draft(None);
+        if self.workspace == Workspace::Pipes {
+            match self.pipes.profile() {
+                Ok(profile) => self.send(Action::ApplyPipes(profile)),
+                Err(message) => self.status(message.into()),
+            }
+        } else {
+            self.apply_draft(None);
+        }
     }
     pub(super) fn effective_render(
         &self,
@@ -1313,7 +1464,10 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         });
     }
     // Never offer to apply a hidden Local draft.
-    if s.microphone_prompt.is_none() && !s.folders.open && s.workspace == Workspace::Local {
+    if s.microphone_prompt.is_none()
+        && !s.folders.open
+        && matches!(s.workspace, Workspace::Local | Workspace::Pipes)
+    {
         actions = actions.child(
             Button::new("Apply wallpaper")
                 .variant(ButtonVariant::Contrast)
@@ -1321,7 +1475,9 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
                 .disabled(
                     s.apply_pending()
                         || s.quiet.blocks_playback()
-                        || (s.available().is_none() && s.confirmed_shader.is_none()),
+                        || (s.workspace == Workspace::Local
+                            && s.available().is_none()
+                            && s.confirmed_shader.is_none()),
                 )
                 .on_press_tx(Settings::apply)
                 .build(k)
@@ -1371,7 +1527,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .px(gutter)
                 .py(space::S3),
         )
-    } else if s.workspace != Workspace::Local {
+    } else if !matches!(s.workspace, Workspace::Local | Workspace::Pipes) {
         col().scroll(ScrollSpec::default()).child(
             col()
                 .w_full()
@@ -1388,6 +1544,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         .child(library_source(s, k))
                         .child(live_preview_toggle(s, k)),
                 )
+                .children(s.pipes_renderer.is_some().then(|| pipes_choice(s, k)))
                 .child(if s.workspace == Workspace::Community {
                     crate::community::view(s, k, width >= LIBRARY_SPLIT_WIDTH)
                 } else {
@@ -1396,8 +1553,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         )
     } else {
         let wide = width >= LIBRARY_SPLIT_WIDTH;
-        let library = library(s, k, wide);
-        let details = details(s, k, height);
+        let (library, details) = if s.workspace == Workspace::Pipes {
+            (pipes_library(s, k), pipes_details(s, k))
+        } else {
+            (library(s, k, wide), details(s, k, height))
+        };
         if wide {
             row()
                 .px(gutter)
@@ -1518,6 +1678,149 @@ fn library_source(s: &Settings, k: &Kit) -> El {
     .key("library-source")
 }
 
+fn pipes_choice(s: &Settings, k: &Kit) -> El {
+    Button::new("3D Pipes")
+        .variant(if s.workspace == Workspace::Pipes {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .pressed(s.workspace == Workspace::Pipes)
+        .on_press(|s: &mut Settings| s.switch_workspace(Workspace::Pipes))
+        .build(k)
+        .key("pipes-native")
+        .press_on_return()
+}
+
+fn pipes_library(s: &Settings, k: &Kit) -> El {
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
+    col()
+        .min_w(0.)
+        .gap(space::S2)
+        .child(library_source(s, k))
+        .child(row().child(pipes_choice(s, k)))
+        .child(caption("Theme"))
+        .child(
+            SegmentedControl::new(&["Classic", "Jade"], Some(usize::from(s.pipes.jade)))
+                .label("Theme")
+                .fit()
+                .on_pick(|s: &mut Settings, i, _| {
+                    s.pipes.touched = true;
+                    s.pipes.jade = i == 1;
+                    s.request_preview();
+                })
+                .build(k)
+                .key("pipes-theme"),
+        )
+        .child(caption("Joints"))
+        .child(
+            SegmentedControl::new(&["Classic", "Mixed"], Some(usize::from(s.pipes.mixed)))
+                .label("Joints")
+                .fit()
+                .on_pick(|s: &mut Settings, i, _| {
+                    s.pipes.touched = true;
+                    s.pipes.mixed = i == 1;
+                    s.request_preview();
+                })
+                .build(k)
+                .key("pipes-joints"),
+        )
+        .child(caption("Seed (optional)"))
+        .child(
+            TextInput::new(&s.pipes.seed)
+                .label("Optional seed")
+                .placeholder("Random when blank")
+                .on_edit(|s: &mut Settings| &mut s.pipes.seed)
+                .on_change(|s: &mut Settings, _| {
+                    s.pipes.touched = true;
+                    s.request_preview();
+                })
+                .build(k)
+                .key("pipes-seed"),
+        )
+        .children(s.pipes.engine().err().map(caption))
+}
+
+fn pipes_details(s: &Settings, k: &Kit) -> El {
+    use crate::displays::choice;
+    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let mut targets = row()
+        .flex_wrap()
+        .gap(space::S2)
+        .role("group")
+        .label("Apply to");
+    let select = |s: &mut Settings, output| {
+        s.pipes.touched = true;
+        s.pipes.output = output;
+    };
+    targets = targets.child(
+        choice(
+            k,
+            "All Displays",
+            s.pipes.output == DisplayTarget::All,
+            move |s| select(s, DisplayTarget::All),
+        )
+        .key("pipes-all-displays"),
+    );
+    for connector in &s.outputs {
+        let output = DisplayTarget::Named(connector.clone());
+        targets = targets.child(choice(
+            k,
+            if connector == "All Displays" {
+                "Connector: All Displays"
+            } else {
+                connector
+            },
+            s.pipes.output == output,
+            move |s| select(s, output.clone()),
+        ));
+    }
+    if let DisplayTarget::Named(name) = &s.pipes.output
+        && !s.outputs.contains(name)
+    {
+        targets = targets.child(caption(&format!("Unavailable: {name} (still selected)")));
+    }
+    col()
+        .w_full()
+        .min_w(0.)
+        .gap(space::S2)
+        .child(preview_card(s, k))
+        .child(fold(
+            k,
+            "Hardware & Displays",
+            s.folds.hardware,
+            s.pipes.output.label(),
+            |s, _| s.folds.hardware = !s.folds.hardware,
+            || {
+                col().gap(space::S2).child(targets).child(
+                    row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(space::S2)
+                        .child(caption("FPS cap (optional)"))
+                        .child(
+                            TextInput::new(&s.pipes.rate)
+                                .label("FPS cap")
+                                .placeholder("1 to 360")
+                                .width(Some(110.))
+                                .on_edit(|s: &mut Settings| &mut s.pipes.rate)
+                                .on_change(|s: &mut Settings, _| s.pipes.touched = true)
+                                .build(k)
+                                .key("pipes-fps-cap"),
+                        ),
+                )
+            },
+        ))
+        .child(fold(
+            k,
+            "App & Startup",
+            s.folds.startup,
+            "Tray and Quiet mode",
+            |s, _| s.folds.startup = !s.folds.startup,
+            || startup(s, k),
+        ))
+}
+
 fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
     let disabled = s.live_preview.is_none() || s.quiet.blocks_playback() || s.quiet_starting;
     let active = !disabled && !s.still_only && !s.previews_suppressed();
@@ -1576,6 +1879,7 @@ pub(super) fn preview_meter(s: &Settings, k: &Kit) -> Option<El> {
 }
 
 fn preview_card(s: &Settings, k: &Kit) -> El {
+    let pipes = s.workspace == Workspace::Pipes;
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let header = row()
         .w_full()
@@ -1584,14 +1888,23 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
         .flex_wrap()
         .gap(space::S2)
         .child(
-            text("Shader preview")
-                .role("heading")
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
+            text(if pipes {
+                "3D Pipes preview"
+            } else {
+                "Shader preview"
+            })
+            .role("heading")
+            .font(k.ty.body_medium)
+            .color(k.c.text_base),
         )
-        .child(live_preview_toggle(s, k));
+        .children((!pipes).then(|| live_preview_toggle(s, k)))
+        .children(
+            (pipes && s.preview_needs_choice && !s.quiet.blocks_playback() && !s.quiet_starting)
+                .then(|| compact_button(k, "Preview 3D Pipes", |s, _| s.request_preview())),
+        );
     let bundled_preview = s.tidelines_still.as_ref().filter(|_| {
-        !s.previews_suppressed()
+        !pipes
+            && !s.previews_suppressed()
             && !s
                 .live_generation
                 .as_ref()
@@ -1636,7 +1949,11 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
                 .child(caption(if s.quiet.blocks_playback() || s.quiet_starting {
                     "Automatic previews are stopped for Quiet mode."
                 } else {
-                    "Select a shader to preview it here."
+                    if pipes {
+                        "Silent still preview; wallpaper unchanged."
+                    } else {
+                        "Select a shader to preview it here."
+                    }
                 })),
         )
     };
@@ -1644,7 +1961,7 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
-    if let Some(notice) = &library_confirmed_notice(s) {
+    if !pipes && let Some(notice) = &library_confirmed_notice(s) {
         viewport = viewport.child(
             caption(notice)
                 .key("library-confirmed-shader")
@@ -1670,6 +1987,11 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
         .min_w(0.)
         .gap(space::S2)
         .child(library_source(s, k))
+        .children(
+            s.pipes_renderer
+                .is_some()
+                .then(|| row().child(pipes_choice(s, k))),
+        )
         .child(
             row()
                 .gap(space::S2)
@@ -2046,9 +2368,18 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
 
 fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let draft = s.selected().map_or("None", |p| shader_label(s, p));
-    let target = s.output.as_ref().map_or("None", DisplayTarget::label);
-    let audio_summary = if s.supports_wallpaper_audio {
+    let pipes = s.workspace == Workspace::Pipes;
+    let draft = if pipes {
+        "3D Pipes"
+    } else {
+        s.selected().map_or("None", |p| shader_label(s, p))
+    };
+    let target = if pipes {
+        s.pipes.output.label()
+    } else {
+        s.output.as_ref().map_or("None", DisplayTarget::label)
+    };
+    let audio_summary = if !pipes && s.supports_wallpaper_audio {
         format!(
             " · Draft audio: {}",
             crate::audio_preferences::label(s.draft_audio_mode())
@@ -2064,11 +2395,15 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
                 .font(k.ty.body_medium)
                 .color(k.c.text_base),
         )
-        .child(caption(&format!(
-            "Display: {target} · Brightness: {}%{audio_summary}",
-            s.brightness.0.text
-        )));
-    if let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none()) {
+        .child(caption(&if pipes {
+            format!("Display: {target} · Silent")
+        } else {
+            format!(
+                "Display: {target} · Brightness: {}%{audio_summary}",
+                s.brightness.0.text
+            )
+        }));
+    if !pipes && let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none()) {
         draft = draft.child(caption(&format!(
             "Cannot read {} from the library. Restore the file, add its folder again, or choose another shader to apply.",
             missing.display()
@@ -2303,6 +2638,156 @@ mod tests {
         }
     }
     #[test]
+    fn pipes_workspace_is_optional_and_selects_silent_preview_and_typed_settings() {
+        let mut baseline = rune::Runtime::new(
+            Settings::default(),
+            view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        baseline.frame(0.);
+        assert!(baseline.find("pipes-native").is_none());
+        assert!(baseline.find("library-search").is_some());
+        baseline.state.switch_workspace(Workspace::Pipes);
+        assert_eq!(baseline.state.workspace, Workspace::Local);
+
+        let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+        let (validator, previews) = std::sync::mpsc::sync_channel(1);
+        let s = Settings {
+            pipes_renderer: Some("/external/paper-pipes".into()),
+            generation: 1,
+            worker: Some(worker),
+            validator: Some(validator),
+            window_open: true,
+            outputs: vec!["DP-1".into()],
+            supports_wallpaper_audio: true,
+            output: Some(DisplayTarget::All),
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        click(&mut rt, "pipes-native");
+        let Request::Preview(initial) = previews.try_recv().unwrap() else {
+            panic!("expected still request")
+        };
+        assert!(
+            matches!(&initial.document, Document::Pipes(bin, _) if bin == &PathBuf::from("/external/paper-pipes"))
+        );
+        for label in [
+            "Local",
+            "Community",
+            "Shadertoy",
+            "Classic",
+            "Jade",
+            "Mixed",
+        ] {
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label)),
+                "missing {label}"
+            );
+        }
+        for key in [
+            "Code Editor",
+            "Shader & Audio",
+            "Wallpaper brightness",
+            "display-quality:Native",
+            "Live preview",
+        ] {
+            assert!(rt.find(key).is_none(), "unexpected {key}");
+        }
+        for label in ["Jade", "Mixed"] {
+            let tree = rt.accessibility_tree();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then(|| n.bounds()).flatten())
+                .unwrap();
+            let (x, y) = (
+                (bounds.x0 + bounds.x1) as f32 / 2.,
+                (bounds.y0 + bounds.y1) as f32 / 2.,
+            );
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        }
+        click(&mut rt, "pipes-seed");
+        rt.paste(&u64::MAX.to_string());
+        rt.frame(0.);
+        assert!(initial.cancelled());
+        rt.state.preview_finished(initial, Err("stale".into()));
+        let Request::Preview(latest) = previews.try_recv().unwrap() else {
+            panic!("expected still request")
+        };
+        assert_eq!(
+            latest.document,
+            Document::Pipes(
+                "/external/paper-pipes".into(),
+                crate::pipes::fixture().engine
+            )
+        );
+        click(&mut rt, "pipes-fps-cap");
+        rt.paste("360");
+        rt.frame(0.);
+        click(&mut rt, "display-choice:DP-1");
+        rt.update(|s, _| {
+            s.playback = Playback::Paused;
+            s.edit_preference(Preference::Brightness);
+        });
+        rt.frame(0.);
+        click(&mut rt, "Apply wallpaper");
+        let Job(2, Action::ApplyPipes(p), 0) = jobs.try_recv().unwrap() else {
+            panic!("expected Pipes Apply from Paused")
+        };
+        assert_eq!(p.engine, crate::pipes::fixture().engine);
+        assert_eq!(p.render.fps_cap, Some(360));
+        assert_eq!(p.selected_output, DisplayTarget::Named("DP-1".into()));
+        assert!(p.render.resolution.is_none() && p.overrides.is_empty());
+        assert_eq!(
+            rt.state.output,
+            Some(DisplayTarget::All),
+            "Pipes must not change GLSL settings"
+        );
+        rt.state.report(Report {
+            id: 2,
+            confirmed_apply: Some(2),
+            saved_pipes: true,
+            ..Default::default()
+        });
+        assert!(
+            rt.state.preference_edited(Preference::Brightness),
+            "Pipes must not mark unsaved GLSL preferences as confirmed"
+        );
+    }
+
+    #[test]
+    fn restored_pipes_draft_never_overwrites_pipes_edits_or_appears_without_binary() {
+        let mut s = Settings {
+            generation: 1,
+            ..Default::default()
+        };
+        let report = || Report {
+            id: 1,
+            restored_pipes: Some(crate::pipes::fixture()),
+            ..Default::default()
+        };
+        s.report(report());
+        assert_eq!(s.workspace, Workspace::Local);
+        s.pipes_renderer = Some("/external/paper-pipes".into());
+        s.report(report());
+        assert_eq!(s.workspace, Workspace::Pipes);
+        assert_eq!(s.pipes.profile().unwrap(), crate::pipes::fixture());
+        s.pipes.seed = rune::TextEdit::new("7");
+        s.pipes.touched = true;
+        s.switch_workspace(Workspace::Local);
+        s.report(report());
+        assert_eq!(s.workspace, Workspace::Local);
+        assert_eq!(s.pipes.seed.text, "7");
+    }
+
+    #[test]
     fn microphone_stop_is_in_every_workspace_accessibility_tree() {
         for (folders, workspace) in [
             (false, Workspace::Local),
@@ -2310,9 +2795,12 @@ mod tests {
             (false, Workspace::Community),
             (false, Workspace::Shadertoy),
             (false, Workspace::Import),
+            (false, Workspace::Pipes),
         ] {
             let mut s = Settings {
                 workspace,
+                pipes_renderer: (workspace == Workspace::Pipes)
+                    .then(|| "/external/paper-pipes".into()),
                 playback: Playback::Running,
                 running_audio: Some(AudioMode::SystemAndMicrophone),
                 ..Default::default()
@@ -2324,7 +2812,7 @@ mod tests {
             assert!(rt.find("renderer-status").is_some());
             assert_eq!(
                 rt.find("Apply wallpaper").is_none(),
-                folders || workspace != Workspace::Local
+                folders || !matches!(workspace, Workspace::Local | Workspace::Pipes)
             );
             assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.label()
                 == Some(

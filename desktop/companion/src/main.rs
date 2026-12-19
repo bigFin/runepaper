@@ -16,6 +16,7 @@ mod live_preview;
 mod lock_export;
 mod lock_still;
 mod login;
+mod pipes;
 mod playback_gate;
 mod preference_store;
 mod quiet;
@@ -44,7 +45,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -67,6 +68,7 @@ enum Launch {
 #[derive(Debug)]
 struct Options {
     renderer: PathBuf,
+    pipes_renderer: Option<PathBuf>,
     validator: Option<PathBuf>,
     output: Option<String>,
     dir: Option<PathBuf>,
@@ -79,6 +81,7 @@ fn parse_options(
 ) -> Result<Option<Options>, Box<dyn std::error::Error>> {
     let mut renderer = PathBuf::from("papertoy");
     let mut validator = None;
+    let mut pipes_renderer = None;
     let mut output = None;
     let mut dir = None;
     let mut library = None;
@@ -106,6 +109,7 @@ fn parse_options(
             .ok_or_else(|| format!("Missing value for {key:?}"))?;
         match key.to_str() {
             Some("--renderer") => renderer = value.into(),
+            Some("--pipes-renderer" | "--pipes-engine") => pipes_renderer = Some(value.into()),
             Some("--validator") if validator.is_some() => {
                 return Err("--validator may only be specified once".into());
             }
@@ -126,12 +130,44 @@ fn parse_options(
     }
     Ok(Some(Options {
         renderer,
+        pipes_renderer,
         validator,
         output,
         dir,
         library,
         launch,
     }))
+}
+
+fn quit(s: &mut Settings) {
+    s.lock_export.cancel();
+    s.stop.store(true, Ordering::Release);
+    s.manual_screensaver.shutdown();
+    s.worker.take();
+    s.validator.take();
+    s.emblem.take();
+    s.tray.take();
+    if s.pipes_renderer.is_some() {
+        s.reset_preview();
+        // Rune exits directly after this callback. Wait for both the wallpaper
+        // and preview owners to reap their children, with one shared deadline.
+        // Neither worker sends messages on this channel: when the last token
+        // is dropped, both workers are done (including after unwinding).
+        if let Some(workers) = s.quit_workers.take() {
+            let _ = workers.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+    if let Some(primary) = &s.session_endpoint {
+        primary.remove_endpoint();
+    }
+}
+
+fn discover_pipes(
+    cli: Option<PathBuf>,
+    environment: Option<std::ffi::OsString>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    pipes::discover(cli, environment.map(PathBuf::from), path)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -146,6 +182,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let Some(Options {
         renderer,
+        pipes_renderer,
         validator,
         output,
         dir,
@@ -191,7 +228,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (export_tx, export_rx) = sync_channel::<lock_export::Request>(1);
     let export_dir = dir.clone();
     let profile_dir = dir.clone();
-    let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    let path = env::var_os("PATH");
+    let pipes_renderer = discover_pipes(
+        pipes_renderer,
+        env::var_os("RUNEPAPER_PIPES_ENGINE"),
+        path.as_deref(),
+    );
+    let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    owned.pipes_renderer = pipes_renderer.clone();
+    let (transactions_alive, quit_workers) = std::sync::mpsc::channel();
+    let validator_alive = transactions_alive.clone();
     let manual_screensaver = owned.manual_screensaver();
     let quiet = owned.quiet();
     let screensaver_enabled = owned.screensaver_enabled();
@@ -209,8 +255,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
     })
     .init(move || {
+        let pipes = settings::PipesDraft::with_output(
+            output
+                .clone()
+                .map(papertoy_profile_store::DisplayTarget::Named),
+        );
         let mut settings = Settings {
             profile_dir,
+            pipes_renderer,
+            pipes,
             // Decode the trusted static asset once, never inside layout or a rescan.
             tidelines_still: rune::image::png_rgba8(include_bytes!("art/tidelines.png"))
                 .ok()
@@ -223,6 +276,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             manual_screensaver,
             preview_needs_choice: quiet.blocks_playback(),
             stop: quitting,
+            quit_workers: Some(quit_workers),
             output: output.map(papertoy_profile_store::DisplayTarget::Named),
             catalog_worker: Some(catalog_tx),
             library,
@@ -269,19 +323,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s.preview_window_closed();
         s.catalog_command(catalog::Command::Close);
     })
-    .on_quit(|s, _| {
-        s.lock_export.cancel();
-        s.stop.store(true, Ordering::Release);
-        s.manual_screensaver.shutdown();
-        s.worker.take();
-        s.validator.take();
-        s.emblem.take();
-        s.tray.take();
-        // Rune's normal quit exits directly instead of returning from try_run.
-        if let Some(primary) = &s.session_endpoint {
-            primary.remove_endpoint();
-        }
-    });
+    .on_quit(|s, _| quit(s));
     let app = if launch == Launch::Settings {
         app
     } else {
@@ -295,7 +337,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let events = app.handle();
     let worker = std::thread::Builder::new()
         .name("papertoy-transactions".into())
-        .spawn(move || owned.run(rx, |r| events.update(move |s, _| s.report(r))))?;
+        .spawn(move || {
+            let _alive = transactions_alive;
+            owned.run(rx, |r| events.update(move |s, _| s.report(r)));
+        })?;
     let lookup = app.handle();
     let watch = app.handle();
     let app = app.on_displays(move |_, displays| {
@@ -365,6 +410,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let validation = std::thread::Builder::new()
         .name("papertoy-validator".into())
         .spawn(move || {
+            let _alive = validator_alive;
             while !stopping.load(Ordering::Acquire) {
                 match validate_rx.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(validator::Request::Import(source, token)) => {
@@ -403,10 +449,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                     Ok(validator::Request::Preview(request)) => {
-                        let result = preview_helper
-                            .as_ref()
-                            .ok_or_else(|| "Preview needs the packaged sandbox.".into())
-                            .and_then(|helper| validator::preview(helper, &request));
+                        let result =
+                            if matches!(request.document, live_preview::Document::Pipes(..)) {
+                                validator::preview_pipes(&request)
+                            } else {
+                                preview_helper
+                                    .as_ref()
+                                    .ok_or_else(|| "Preview needs the packaged sandbox.".into())
+                                    .and_then(|helper| validator::preview(helper, &request))
+                            };
                         updates.update(move |s, _| s.preview_finished(request, result));
                     }
                     Ok(validator::Request::Format(source)) => {
@@ -459,6 +510,87 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn explicitly_empty_pipes_environment_does_not_search_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("paper-pipes");
+        fs::rename(pipes::mock_binary(dir.path()), &bin).unwrap();
+        let path = Some(dir.path().as_os_str());
+        assert_eq!(discover_pipes(None, None, path), Some(bin.clone()));
+        assert_eq!(discover_pipes(None, Some("".into()), path), None);
+        assert_eq!(
+            discover_pipes(Some(bin.clone()), Some("".into()), path),
+            Some(bin)
+        );
+    }
+
+    #[test]
+    fn quit_waits_for_a_stalled_sigterm_ignoring_pipes_preview_to_be_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = pipes::mock_binary(root);
+        fs::write(root.join("stall-preview"), "").unwrap();
+        let request = Arc::new(validator::StillPreview::new(
+            live_preview::Document::Pipes(bin.clone(), pipes::fixture().engine),
+            None,
+        ));
+        let (wallpaper_owner, quit_workers) = std::sync::mpsc::channel();
+        let preview_owner = wallpaper_owner.clone();
+        // Wallpaper is already stopped. Only the validator is still busy.
+        drop(wallpaper_owner);
+        let (reaped, settled) = std::sync::mpsc::channel();
+        let pending = request.clone();
+        let worker = std::thread::spawn(move || {
+            let _alive = preview_owner;
+            let result = validator::preview_pipes(&pending);
+            // Keep the settlement token through a final cleanup step so this
+            // test cannot pass by racing ahead of an early Quit return.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            reaped.send(result).unwrap();
+        });
+        let pid = pipes::stalled_preview_pid(root);
+        let mut settings = Settings {
+            pipes_renderer: Some(bin),
+            preview_request: Some(request.clone()),
+            quit_workers: Some(quit_workers),
+            ..Default::default()
+        };
+        quit(&mut settings);
+        let result = settled.try_recv();
+        let gone = !std::path::Path::new("/proc").join(pid.to_string()).exists();
+        worker.join().unwrap();
+        assert!(request.cancelled() && gone);
+        assert!(result.unwrap().unwrap_err().contains("job cancelled"));
+    }
+
+    #[test]
+    fn pipes_renderer_cli_accepts_the_legacy_alias_and_explicit_override() {
+        let parse = |args: &[&str]| parse_options(args.iter().map(std::ffi::OsString::from));
+        assert!(parse(&[]).unwrap().unwrap().pipes_renderer.is_none());
+        assert!(parse(&["--pipes-renderer"]).is_err());
+        for flag in ["--pipes-renderer", "--pipes-engine"] {
+            assert_eq!(
+                parse(&[flag, "/path with spaces/paper-pipes"])
+                    .unwrap()
+                    .unwrap()
+                    .pipes_renderer,
+                Some("/path with spaces/paper-pipes".into())
+            );
+        }
+        assert_eq!(
+            parse(&[
+                "--pipes-engine",
+                "/packaged",
+                "--pipes-renderer",
+                "/explicit"
+            ])
+            .unwrap()
+            .unwrap()
+            .pipes_renderer,
+            Some("/explicit".into())
+        );
+    }
 
     #[test]
     fn launch_flags_are_idempotent_but_mutually_exclusive() {

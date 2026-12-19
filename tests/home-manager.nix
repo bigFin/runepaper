@@ -50,6 +50,15 @@
       package = wrapper;
     };
   };
+  mockPipes = pkgs.writeShellScriptBin "paper-pipes" "exit 0";
+  withPipes = eval {
+    programs.papertoy = {
+      enable = true;
+      package = wrapper;
+      pipesPackage = mockPipes;
+    };
+  };
+  pipesLauncher = lib.findFirst (p: p.name == "runepaper-with-pipes") null withPipes.home.packages;
   tray = (services enabled).papertoy-tray;
   installed = package: config:
     (builtins.filter (p: toString p == toString package) config.home.packages) == [package];
@@ -59,6 +68,8 @@ in
   assert !(services disabled ? papertoy-tray);
   assert managedFiles disabled == {};
   assert enabled.programs.papertoy.startInTray;
+  assert enabled.programs.papertoy.pipesPackage == null;
+  assert enabled.xdg.desktopEntries."io.github.bigFin.PapertoyDesktop".exec == "${desktop}/bin/papertoy-desktop";
   assert installed desktop enabled;
   assert builtins.attrNames (managedFiles enabled) == trayFiles;
   assert enabled.xdg.configFile.${unit}.source == enabled.xdg.configFile.${wantsLink}.source;
@@ -78,9 +89,15 @@ in
   assert managedFiles noTray == {};
   assert installed wrapper overridden && !(installed desktop overridden);
   assert (lib.toList (services overridden).papertoy-tray.Service.ExecStart) == ["${wrapper}/bin/papertoy-desktop --tray-only"];
-  assert builtins.attrNames (managedFiles overridden) == trayFiles; {
+  assert builtins.attrNames (managedFiles overridden) == trayFiles;
+  assert pipesLauncher != null && !(installed wrapper withPipes);
+  assert withPipes.xdg.desktopEntries."io.github.bigFin.PapertoyDesktop".exec == "${pipesLauncher}/bin/papertoy-desktop";
+  assert (lib.toList (services withPipes).papertoy-tray.Service.ExecStart) == ["${pipesLauncher}/bin/papertoy-desktop --tray-only"];
+  assert withPipes.programs.papertoy.pipesPackage == mockPipes; {
     enableDefault = "disabled, no desktop package, unit, or marker";
     enabled = "desktop package installed once; graphical session starts the tray";
     startInTrayFalse = "desktop package kept without a unit or marker";
+    pipesPackage = "optional configured wrapper used for Settings and tray";
+    pipesWrapperDrv = pipesLauncher.drvPath;
     packageOverride = "custom profile wrapper installed once and used by the unit";
   }

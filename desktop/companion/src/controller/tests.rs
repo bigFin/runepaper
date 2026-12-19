@@ -5,6 +5,13 @@ use std::os::unix::fs::symlink;
 use std::sync::mpsc;
 use std::time::Instant;
 
+fn paper(c: &Controller) -> &Renderer {
+    c.renderer
+        .as_ref()
+        .and_then(OwnedRenderer::papertoy)
+        .unwrap()
+}
+
 fn with_source(profile: &ConfirmedProfile, source: &str) -> ConfirmedProfile {
     let mut p = profile.clone();
     let store::Engine::PaperToy {
@@ -378,8 +385,8 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
         assert!(c.renderer.is_none());
         fs::remove_file(root.join("Audio.ptbundle")).unwrap();
         c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
-        assert_eq!(c.renderer.as_ref().unwrap().version, 2);
-        assert_eq!(c.renderer.as_ref().unwrap().audio, mode);
+        assert_eq!(paper(&c).version, 2);
+        assert_eq!(paper(&c).audio, mode);
         drop(c);
         let mut c = quiet_fixture(root);
         for (id, action) in [(3, Action::Restore), (5, Action::Retry)] {
@@ -391,7 +398,7 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
             assert!(c.renderer.is_none());
             c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
                 .unwrap();
-            assert_eq!(c.renderer.as_ref().unwrap().audio, mode);
+            assert_eq!(paper(&c).audio, mode);
             if id == 3 {
                 c.lost("output disconnected");
             }
@@ -416,7 +423,7 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
                 );
                 c.work(Job(10, Action::ConfirmMicrophone(9), 0)).unwrap();
             }
-            assert_eq!(c.renderer.as_ref().unwrap().version, version);
+            assert_eq!(paper(&c).version, version);
             fs::remove_file(root.join("pid")).unwrap();
             let err = c.work(Job(id, action, 0)).unwrap_err();
             assert!(err.contains("confirm microphone"), "{err}");
@@ -424,8 +431,8 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
             assert_eq!(c.microphone_prompt.as_ref().unwrap().0, id);
             c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
                 .unwrap();
-            assert_eq!(c.renderer.as_ref().unwrap().version, version);
-            assert_eq!(c.renderer.as_ref().unwrap().audio, mode);
+            assert_eq!(paper(&c).version, version);
+            assert_eq!(paper(&c).audio, mode);
         }
     }
 }
@@ -537,7 +544,7 @@ fn microphone_prompt_preserves_running_child_and_cannot_be_reused_for_another_in
         .is_err()
     );
     assert!(c.work(Job(7, Action::ConfirmMicrophone(5), 0)).is_err());
-    assert_eq!(c.renderer.as_ref().unwrap().audio, AudioMode::Off);
+    assert_eq!(paper(&c).audio, AudioMode::Off);
     assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
     assert!(Path::new("/proc").join(pid).exists());
 }
@@ -585,17 +592,14 @@ fn apply_from_pause_keeps_pause_on_failure_or_cancel_and_runs_new_wallpaper_on_s
     c.work(Job(9, audio_apply(root, AudioMode::SystemPlayback, 100), 0))
         .unwrap();
     assert_eq!(playback(&mut c), Playback::Running);
-    assert_eq!(
-        c.renderer.as_ref().unwrap().audio,
-        AudioMode::SystemPlayback
-    );
+    assert_eq!(paper(&c).audio, AudioMode::SystemPlayback);
     c.work(Job(10, Action::Pause, 0)).unwrap();
     c.work(Job(11, audio_apply(root, mic, 100), 0)).unwrap_err();
     assert_eq!(playback(&mut c), Playback::Paused);
     c.work(Job(12, Action::ConfirmMicrophone(11), 0)).unwrap();
     assert!(!c.paused);
     assert_eq!(playback(&mut c), Playback::Running);
-    assert_eq!(c.renderer.as_ref().unwrap().audio, mic);
+    assert_eq!(paper(&c).audio, mic);
 }
 
 #[test]
@@ -646,7 +650,7 @@ fn negotiated_trials_reuse_microphone_and_only_confirm_finalized_settings() {
         c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
         let ids = || [read("pid"), read("recorder-pid")];
         let first = ids();
-        assert!(c.renderer.as_ref().unwrap().supports_params);
+        assert!(paper(&c).supports_params);
         let update = |gain| apply(gain, AudioRecipe::HeatShift, false);
         for (id, flag, message) in [
             (3, "invalid-params", "rejected"),
@@ -659,7 +663,7 @@ fn negotiated_trials_reuse_microphone_and_only_confirm_finalized_settings() {
                     .contains(message)
             );
             fs::remove_file(root.join(flag)).unwrap();
-            assert_eq!(c.renderer.as_ref().unwrap().brightness, 100);
+            assert_eq!(paper(&c).brightness, 100);
             assert_eq!(store::load(&c.dir).unwrap().unwrap().revision, 1);
             assert_eq!(ids(), first);
         }
@@ -683,7 +687,7 @@ fn negotiated_trials_reuse_microphone_and_only_confirm_finalized_settings() {
         assert!(!root.join("finalized").exists());
         assert_eq!(ids(), first);
         assert!(c.microphone_prompt.is_none());
-        assert_eq!(c.renderer.as_ref().unwrap().recipe, AudioRecipe::HeatShift);
+        assert_eq!(paper(&c).recipe, AudioRecipe::HeatShift);
         if !bundle {
             assert!(
                 c.work(Job(9, apply(42, AudioRecipe::HeatShift, true), 0))
@@ -725,7 +729,7 @@ fn negotiated_save_conflict_rolls_back_params_and_content_without_replacement() 
         );
         assert!(root.join("rolled-back").exists() && !root.join("finalized").exists());
         assert_eq!(root.join("apply-source").exists(), combined);
-        let r = c.renderer.as_ref().unwrap();
+        let r = paper(&c);
         assert_eq!(
             r.content_id,
             wire::shader(&prior.profile).unwrap().content_id()
@@ -761,7 +765,7 @@ fn legacy_peer_replaces_for_each_new_parameter() {
             controls.recipe_strength_percent = 42;
         }
         c.work(Job(id, action, 0)).unwrap();
-        assert!(!c.renderer.as_ref().unwrap().supports_params);
+        assert!(!paper(&c).supports_params);
         let pid = fs::read(root.join("pid")).unwrap();
         assert_ne!(previous, pid);
         previous = pid;
@@ -850,8 +854,8 @@ fn live_audio_shader_swap_reuses_the_child_but_microphone_restarts_require_conse
             c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
                 .unwrap();
             assert_ne!(pid(), previous);
-            assert_eq!(c.renderer.as_ref().unwrap().audio, audio);
-            assert_eq!(c.renderer.as_ref().unwrap().version, version);
+            assert_eq!(paper(&c).audio, audio);
+            assert_eq!(paper(&c).version, version);
         }
     }
 }
@@ -2673,11 +2677,8 @@ fn screensaver_is_explicit_and_does_not_change_wallpaper_state() {
     assert_eq!(c.saved.as_ref().map(|s| s.revision), Some(7));
     assert_eq!(fs::read(root.join("pid")).unwrap(), renderer_pid);
     assert!(!root.join("apply-source").exists());
-    assert_eq!(
-        c.renderer.as_ref().unwrap().audio,
-        AudioMode::SystemPlayback
-    );
-    assert_eq!(c.renderer.as_ref().unwrap().recipe, AudioRecipe::SoftGlow);
+    assert_eq!(paper(&c).audio, AudioMode::SystemPlayback);
+    assert_eq!(paper(&c).recipe, AudioRecipe::SoftGlow);
     assert_eq!(fs::read(&disk).unwrap(), saved.as_bytes());
     assert_eq!(fs::read(root.join("argv")).unwrap(), argv);
 }
@@ -3395,26 +3396,352 @@ fn unsupported_saved_profile_blocks_inspection_and_restore_without_rewriting() {
     let root = tempfile::tempdir().unwrap();
     let c = quiet_fixture(root.path());
     private_dir(&c.dir).unwrap();
-    let profile = ConfirmedProfile {
-        selected_output: DisplayTarget::All,
-        render: Default::default(),
-        overrides: Default::default(),
-        engine: store::Engine::Pipes {
-            theme: store::PipesTheme::Classic,
-            joints: store::PipesJoints::Classic,
-            seed: None,
-        },
-    };
+    let profile = crate::pipes::fixture();
     store::save_confirmed(&c.dir, None, &profile).unwrap();
     let path = c.dir.join(store::PROFILE_FILENAME);
-    let original = fs::read(&path).unwrap();
+    // Pipes is supported with an optional executable. A completely unknown
+    // engine still requires inspection and must not be rewritten or launched.
+    let original = fs::read_to_string(&path)
+        .unwrap()
+        .replace("kind = \"pipes\"", "kind = \"future-engine\"")
+        .into_bytes();
+    fs::write(&path, &original).unwrap();
     for action in [Action::LoadDraft, Action::Restore, Action::Retry] {
         let mut c = quiet_fixture(root.path());
         let error = c.work(Job(1, action, 0)).unwrap_err();
-        assert!(error.contains(wire::UNSUPPORTED), "{error}");
+        assert!(error.contains("future-engine"), "{error}");
         assert!(c.renderer.is_none());
         assert!(c.recovery);
         assert_eq!(fs::read(&path).unwrap(), original);
     }
     assert!(!root.path().join("pid").exists());
+}
+
+fn pipes_fixture(root: &Path) -> Controller {
+    let mut c = quiet_fixture(root);
+    c.pipes_renderer = Some(crate::pipes::mock_binary(root));
+    c
+}
+
+fn pipes_pid(root: &Path) -> PathBuf {
+    Path::new("/proc").join(fs::read_to_string(root.join("native")).unwrap())
+}
+
+#[test]
+fn pipes_handoff_reaps_microphone_and_never_reuses_capture_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = pipes_fixture(root);
+    let mic = AudioMode::Microphone;
+    assert!(c.work(Job(1, audio_apply(root, mic, 100), 0)).is_err());
+    c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+    let mic_pid = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+    let mut ui = crate::settings::Settings {
+        generation: 2,
+        ..Default::default()
+    };
+    ui.report(c.report(2, String::new(), false));
+    assert_eq!(ui.live_microphone(), Some(mic));
+
+    let profile = crate::pipes::fixture();
+    ui.generation = 3;
+    let mut capture_cleared_before_native_start = false;
+    c.work_reporting(
+        Job(3, Action::ApplyPipes(profile.clone()), 0),
+        &mut |progress| {
+            assert!(progress.save_progress && !root.join("native").exists());
+            assert!(!mic_pid.exists());
+            ui.report(progress);
+            assert_eq!(ui.live_microphone(), None);
+            capture_cleared_before_native_start = true;
+        },
+    )
+    .unwrap();
+    assert!(capture_cleared_before_native_start);
+    let native = pipes_pid(root);
+    assert!(native.exists() && !mic_pid.exists());
+    assert!(matches!(c.renderer, Some(OwnedRenderer::Pipes(_))));
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
+    ui.report(c.report(3, String::new(), false));
+    assert_eq!(ui.live_microphone(), None);
+    assert!(ui.microphone_prompt.is_none());
+
+    assert!(c.work(Job(4, audio_apply(root, mic, 100), 0)).is_err());
+    assert!(
+        native.exists(),
+        "draft must not replace the running wallpaper before consent"
+    );
+    c.work(Job(5, Action::ConfirmMicrophone(4), 0)).unwrap();
+    assert!(!native.exists());
+    assert_eq!(paper(&c).audio, mic);
+}
+
+#[test]
+fn pipes_waiting_retries_without_saving_and_output_loss_reaps_confirmed_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = pipes_fixture(root);
+    fs::write(root.join("wait"), "").unwrap();
+    let mut profile = crate::pipes::fixture();
+    profile.selected_output = DisplayTarget::Named("TEST-2".into());
+    assert!(
+        c.work(Job(1, Action::ApplyPipes(profile.clone()), 0))
+            .unwrap()
+            .contains("Waiting for display: TEST-2")
+    );
+    assert!(!pipes_pid(root).exists() && c.waiting.is_some());
+    assert!(store::load(&c.dir).unwrap().is_none());
+    fs::remove_file(root.join("wait")).unwrap();
+    c.work(Job(2, Action::Retry, 0)).unwrap();
+    let confirmed = store::load(&c.dir).unwrap().unwrap();
+    assert_eq!(confirmed.profile, profile);
+    let native = pipes_pid(root);
+    let (tx, rx) = mpsc::channel();
+    let (reports, report_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || c.run(rx, |r| reports.send(r).unwrap()));
+    fs::write(root.join("lose-output"), "").unwrap();
+    let report = report_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        report.text.contains("Waiting for display: TEST-2"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.playback, Playback::Idle);
+    assert!(report.retry && !native.exists());
+    drop(tx);
+    worker.join().unwrap();
+    assert_eq!(
+        store::load(&root.join("config")).unwrap().unwrap(),
+        confirmed
+    );
+}
+
+#[test]
+fn pipes_pause_resume_apply_from_paused_and_quiet_preserve_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = pipes_fixture(root);
+    let mut p = crate::pipes::fixture();
+    c.work(Job(1, Action::ApplyPipes(p.clone()), 0)).unwrap();
+    let saved = fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap();
+    let pid = pipes_pid(root);
+    c.work(Job(2, Action::Pause, 0)).unwrap();
+    assert!(!pid.exists() && c.paused);
+    c.work(Job(3, Action::Resume, 0)).unwrap();
+    assert_eq!(
+        fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap(),
+        saved
+    );
+    let pid = pipes_pid(root);
+    c.work(Job(4, Action::Pause, 0)).unwrap();
+    assert!(!pid.exists());
+    p.render.fps_cap = Some(360);
+    c.work(Job(5, Action::ApplyPipes(p.clone()), 0)).unwrap();
+    let pid = pipes_pid(root);
+    assert!(pid.exists() && !c.paused);
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, p);
+
+    c.work(Job(6, Action::SetQuiet(true), 0)).unwrap();
+    let epoch = c.quiet.epoch;
+    assert!(!pid.exists() && c.paused);
+    assert!(
+        c.work(Job(7, Action::ApplyPipes(p), epoch))
+            .unwrap_err()
+            .contains("Quiet mode")
+    );
+    assert!(
+        c.work(Job(8, Action::Resume, epoch))
+            .unwrap_err()
+            .contains("Quiet mode")
+    );
+    c.work(Job(9, Action::SetQuiet(false), epoch)).unwrap();
+    assert!(c.renderer.is_none());
+    c.work(Job(10, Action::Resume, c.quiet.epoch)).unwrap();
+    let pid = pipes_pid(root);
+    drop(c);
+    assert!(!pid.exists());
+}
+
+#[test]
+fn missing_pipes_load_and_resume_leave_saved_bytes_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let pipes = crate::pipes::fixture();
+    store::save_confirmed(&c.dir, None, &pipes).unwrap();
+    let file = c.dir.join(store::PROFILE_FILENAME);
+    let raw = fs::read(&file).unwrap();
+    assert!(
+        c.work(Job(1, Action::LoadDraft, 0))
+            .unwrap()
+            .contains("external paper-pipes")
+    );
+    assert!(!c.recovery && c.restored_pipes.is_none());
+    assert!(
+        c.work(Job(2, Action::Resume, 0))
+            .unwrap_err()
+            .contains("external paper-pipes")
+    );
+    assert_eq!(fs::read(&file).unwrap(), raw);
+    assert_eq!(c.saved.as_ref().unwrap().profile, pipes);
+    assert!(c.renderer.is_none());
+}
+
+#[test]
+fn failed_pipes_handoff_restores_silent_papertoy_from_confirmed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = pipes_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let saved = store::load(&c.dir).unwrap();
+    fs::write(root.join("exit"), "").unwrap();
+    let err = c
+        .work(Job(2, Action::ApplyPipes(crate::pipes::fixture()), 0))
+        .unwrap_err();
+    assert!(
+        err.contains("Cannot start 3D Pipes") && err.contains("Restored music"),
+        "{err}"
+    );
+    assert_eq!(paper(&c).audio, AudioMode::Off);
+    assert!(!pipes_pid(root).exists());
+    assert_eq!(store::load(&c.dir).unwrap(), saved);
+}
+
+#[test]
+fn failed_pipes_handoff_never_launches_a_peers_newer_audio_wallpaper() {
+    for inspect_peer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let a_root = dir.path().join("a");
+        let b_root = dir.path().join("b");
+        fs::create_dir(&a_root).unwrap();
+        fs::create_dir(&b_root).unwrap();
+        let mut a = pipes_fixture(&a_root);
+        a.work(Job(1, audio_apply(&a_root, AudioMode::Off, 100), 0))
+            .unwrap();
+        let prior = a.saved.clone();
+        let prior_pid = a_root.join("pid");
+        let original = fs::read_to_string(&prior_pid).unwrap();
+
+        let mut b = Controller::new(
+            quiet_fixture(&b_root).bin,
+            b_root.clone(),
+            a.dir.clone(),
+            Default::default(),
+        );
+        b.work(Job(1, Action::LoadDraft, 0)).unwrap();
+        b.work(Job(
+            2,
+            audio_apply(&b_root, AudioMode::SystemPlayback, 100),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(paper(&b).audio, AudioMode::SystemPlayback);
+        let peer = store::load(&a.dir).unwrap().unwrap();
+        let peer_pid = Path::new("/proc").join(fs::read_to_string(b_root.join("pid")).unwrap());
+        assert_ne!(Some(&peer), prior.as_ref());
+        if inspect_peer {
+            a.work(Job(9, Action::LoadDraft, 0)).unwrap();
+            assert_eq!(a.saved.as_ref(), Some(&peer));
+            assert_eq!(paper(&a).audio, AudioMode::Off);
+        }
+        let before = a.saved.clone();
+        fs::write(a_root.join("exit"), "").unwrap();
+        let error = a
+            .work(Job(2, Action::ApplyPipes(crate::pipes::fixture()), 0))
+            .unwrap_err();
+        assert!(
+            error.contains("Cannot start 3D Pipes") && error.contains("no wallpaper was restarted"),
+            "{error}"
+        );
+        assert!(a_root.join("native").exists() && !pipes_pid(&a_root).exists());
+        assert!(!Path::new("/proc").join(original).exists() && a.renderer.is_none());
+        assert!(peer_pid.exists());
+        assert_eq!(a.saved, before);
+        assert_eq!(store::load(&a.dir).unwrap(), Some(peer));
+        assert!(a.recovery && a.defer_restore);
+        a.work(Job(3, Action::Retry, 0)).unwrap();
+        assert!(
+            a.renderer.is_none(),
+            "Retry after a conflict must only inspect the profile"
+        );
+    }
+}
+
+#[test]
+fn interrupted_pipes_publication_replaces_the_confirmed_glsl_cue_without_confirming_playback() {
+    use crate::{
+        catalog::Listing,
+        settings::{Settings, Workspace, view},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = pipes_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let source = root.join("music.glsl");
+    c.work(Job(2, Action::LoadDraft, 0)).unwrap();
+    let (jobs, incoming) = mpsc::sync_channel(2);
+    let mut ui = Settings {
+        profile_dir: c.dir.clone(),
+        generation: 2,
+        pipes_renderer: c.pipes_renderer.clone(),
+        worker: Some(jobs),
+        ..Default::default()
+    };
+    ui.refresh(Arc::new(Listing {
+        files: vec![source.clone()],
+        ..Default::default()
+    }));
+    ui.report(c.report(2, String::new(), false));
+    assert_eq!(ui.confirmed_shader.as_ref(), Some(&source));
+    ui.switch_workspace(Workspace::Pipes);
+
+    let (entered, held) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let _hook = store::test_hooks::before_next_replace(&c.dir, move || {
+        entered.send(()).map_err(io::Error::other)?;
+        blocked
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)
+    });
+    let profile = crate::pipes::fixture();
+    let result = std::thread::scope(|scope| {
+        let pending = profile.clone();
+        let apply = scope.spawn(|| c.work(Job(3, Action::ApplyPipes(pending), 0)));
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        let native = pipes_pid(root);
+        fs::write(root.join("lose-output"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while native.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped_before_publication = !native.exists();
+        release.send(()).unwrap();
+        assert!(stopped_before_publication);
+        apply.join().unwrap()
+    });
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("playback unconfirmed") && error.contains("Candidate is visible"),
+        "{error}"
+    );
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
+    let report = c.report(3, error, false);
+    assert_eq!(report.playback, Playback::Idle);
+    assert!(report.confirmed_apply.is_none() && report.saved_pipes);
+    ui.generation = 3;
+    ui.report(report);
+    assert!(ui.confirmed_shader.is_none());
+    let mut rt = rune::Runtime::new(ui, view, (900., 650.), rune::Env::new(true, 1.));
+    rt.update(|ui, tx| {
+        ui.switch_workspace(Workspace::Local);
+        ui.apply(tx);
+    });
+    let job = incoming
+        .try_recv()
+        .expect("Local Apply must submit the Library file");
+    assert!(matches!(&job.1, Action::Apply(ShaderSource::Library(path), ..) if path == &source));
+    assert!(c.work(job).unwrap().contains("Confirmed music"));
 }

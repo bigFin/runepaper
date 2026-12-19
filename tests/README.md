@@ -35,3 +35,16 @@ desktop/profile-store/Cargo.toml`. `tests/home-manager.nix` takes a
 Home Manager flake and the RunePaper flake as `homeManager` and `papertoy`
 respectively and evaluates the generated package, service and marker choices
 without activating a configuration.
+
+To verify the optional external engine, build `paper-pipes` independently and
+pass its launcher to the private Sway fixture:
+
+```sh
+pipes=$(nix build --no-link --print-out-paths /path/to/paper-pipes#default)
+python3 tests/pipes-package.py --package "$desktop" --renderer "$renderer" \
+  --pipes "$pipes/bin/paper-pipes" --evidence "$new_pipes_evidence_dir"
+```
+
+This checks the silent PNG preview, both live renderer handoffs, child cleanup
+on Quit (including a stalled still export), and read-only opening of a saved
+Pipes profile when discovery is disabled despite an executable on `PATH`.

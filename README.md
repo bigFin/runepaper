@@ -68,6 +68,19 @@ By default, the module installs `papertoy-desktop`, `papertoy-screensaver`, and
 (`io.github.bigFin.PapertoyDesktop.desktop`), and starts the controller in
 `--tray-only` mode at graphical sign-in.
 
+## Optional 3D Pipes wallpapers
+
+Install [paper-pipes](https://github.com/bigFin/paper-pipes) on `PATH`, set
+`RUNEPAPER_PIPES_ENGINE` to its executable, or pass `--pipes-renderer PATH`
+when starting the RunePaper controller. The command-line path takes priority,
+then the environment variable, then `PATH`. An explicitly empty environment
+variable disables `PATH` discovery. In Home Manager, you can set
+`programs.papertoy.pipesPackage` to your chosen `paper-pipes` package instead.
+
+Select **3D Pipes** under the Library source switcher to see a silent still and
+choose a theme, joints, seed, displays, and FPS cap. If the executable is
+absent, RunePaper hides the option and keeps any saved Pipes wallpaper.
+
 ## Documentation
 
 - [Product specification](SPEC.md)

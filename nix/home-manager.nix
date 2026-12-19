@@ -5,6 +5,25 @@ papertoy: {
   ...
 }: let
   cfg = config.programs.papertoy;
+  launcher =
+    if cfg.pipesPackage == null
+    then cfg.package
+    else pkgs.symlinkJoin {
+      name = "runepaper-with-pipes";
+      paths = [cfg.package];
+      nativeBuildInputs = [pkgs.makeWrapper];
+      postBuild = ''
+        rm "$out/bin/papertoy-desktop"
+        makeWrapper ${cfg.package}/bin/papertoy-desktop "$out/bin/papertoy-desktop" \
+          --add-flags '--pipes-renderer ${lib.getExe' cfg.pipesPackage "paper-pipes"}'
+        entry=share/applications/io.github.bigFin.PapertoyDesktop.desktop
+        if test -e "$out/$entry"; then
+          rm "$out/$entry"
+          substitute ${cfg.package}/"$entry" "$out/$entry" \
+            --replace-warn '${cfg.package}/bin/papertoy-desktop' "$out/bin/papertoy-desktop"
+        fi
+      '';
+    };
 in {
   options.programs.papertoy = {
     enable = lib.mkEnableOption "Papertoy Settings and tray on Linux Wayland";
@@ -16,6 +35,16 @@ in {
         Start Papertoy in the tray at graphical sign-in without opening
         Settings or automatically restoring a saved wallpaper. Has no effect
         unless Papertoy is enabled.
+      '';
+    };
+
+    pipesPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        Optional external package providing `bin/paper-pipes` for 3D Pipes
+        wallpapers. Leave null to use normal command-line, environment or PATH
+        discovery without adding a package dependency.
       '';
     };
 
@@ -40,12 +69,12 @@ in {
       ];
     }
     (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-      home.packages = [cfg.package];
+      home.packages = [launcher];
 
       xdg.desktopEntries."io.github.bigFin.PapertoyDesktop" = {
         name = "RunePaper";
         comment = "Choose a Wayland shader wallpaper and manage playback settings";
-        exec = "${cfg.package}/bin/papertoy-desktop";
+        exec = "${launcher}/bin/papertoy-desktop";
         icon = "io.github.bigFin.PapertoyDesktop";
         categories = ["Settings" "DesktopSettings"];
         terminal = false;
@@ -67,7 +96,7 @@ in {
           StartLimitBurst = 5;
         };
         Service = {
-          ExecStart = "${cfg.package}/bin/papertoy-desktop --tray-only";
+          ExecStart = "${launcher}/bin/papertoy-desktop --tray-only";
           Restart = "on-failure";
           RestartSec = "2s";
         };
