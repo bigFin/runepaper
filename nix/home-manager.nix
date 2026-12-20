@@ -5,17 +5,23 @@ papertoy: {
   ...
 }: let
   cfg = config.programs.papertoy;
+  engineFlags = lib.optionalString (cfg.pipesPackage != null)
+    "--add-flags '--pipes-renderer ${lib.getExe' cfg.pipesPackage "paper-pipes"}'"
+    + lib.optionalString (cfg.dropPackage != null)
+    " --add-flags '--drop-renderer ${lib.getExe' cfg.dropPackage "paperdrop"}'";
   launcher =
-    if cfg.pipesPackage == null
+    if cfg.pipesPackage == null && cfg.dropPackage == null
     then cfg.package
     else pkgs.symlinkJoin {
-      name = "runepaper-with-pipes";
+      name = "runepaper-with-" + lib.concatStringsSep "-and-" (
+        lib.optional (cfg.pipesPackage != null) "pipes" ++ lib.optional (cfg.dropPackage != null) "drop"
+      );
       paths = [cfg.package];
       nativeBuildInputs = [pkgs.makeWrapper];
       postBuild = ''
         rm "$out/bin/papertoy-desktop"
         makeWrapper ${cfg.package}/bin/papertoy-desktop "$out/bin/papertoy-desktop" \
-          --add-flags '--pipes-renderer ${lib.getExe' cfg.pipesPackage "paper-pipes"}'
+          ${engineFlags}
         entry=share/applications/io.github.bigFin.PapertoyDesktop.desktop
         if test -e "$out/$entry"; then
           rm "$out/$entry"
@@ -43,6 +49,16 @@ in {
       default = null;
       description = ''
         Optional external package providing `bin/paper-pipes` for 3D Pipes
+        wallpapers. Leave null to use normal command-line, environment or PATH
+        discovery without adding a package dependency.
+      '';
+    };
+
+    dropPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        Optional external package providing `bin/paperdrop` for MilkDrop
         wallpapers. Leave null to use normal command-line, environment or PATH
         discovery without adding a package dependency.
       '';

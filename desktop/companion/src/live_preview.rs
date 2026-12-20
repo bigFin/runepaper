@@ -29,6 +29,7 @@ pub enum Document {
     Snapshot(PathBuf, papertoy_profile_store::BundleRef),
     Community(&'static str),
     Pipes(PathBuf, papertoy_profile_store::Engine),
+    Drop(PathBuf, papertoy_profile_store::Engine),
     Shadertoy { id: String, digest: blake3::Hash },
     New,
 }

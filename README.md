@@ -81,6 +81,22 @@ Select **3D Pipes** under the Library source switcher to see a silent still and
 choose a theme, joints, seed, displays, and FPS cap. If the executable is
 absent, RunePaper hides the option and keeps any saved Pipes wallpaper.
 
+## Optional MilkDrop wallpapers
+
+Install [paperdrop](https://github.com/bigFin/paperdrop) (libprojectM v4) on
+`PATH`, set `RUNEPAPER_DROP_ENGINE` to its executable, or launch RunePaper
+with `--drop-renderer PATH`. The command line takes priority over the
+environment, and an explicitly empty `RUNEPAPER_DROP_ENGINE` disables `PATH`
+lookup. Home Manager can configure `programs.papertoy.dropPackage` instead,
+independently of `pipesPackage`. Neither engine is required.
+
+Choose **MilkDrop** to use the bundled starters, open a local `.milk` preset
+or folder, or blend a second preset and adjust the effects. The preview uses a
+synthetic beat in a silent still image. **Apply wallpaper** starts playback;
+audio is off by default and microphone capture requires confirmation for each
+start. RunePaper hides the tab if paperdrop is unavailable and leaves any saved
+MilkDrop profile unchanged.
+
 ## Documentation
 
 - [Product specification](SPEC.md)

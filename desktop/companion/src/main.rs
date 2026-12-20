@@ -8,6 +8,7 @@ mod common_import;
 mod community;
 mod controller;
 mod displays;
+mod drop;
 mod editor;
 mod emblem;
 mod file_browser;
@@ -16,6 +17,7 @@ mod live_preview;
 mod lock_export;
 mod lock_still;
 mod login;
+mod native;
 mod pipes;
 mod playback_gate;
 mod preference_store;
@@ -45,7 +47,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -69,6 +71,7 @@ enum Launch {
 struct Options {
     renderer: PathBuf,
     pipes_renderer: Option<PathBuf>,
+    drop_renderer: Option<PathBuf>,
     validator: Option<PathBuf>,
     output: Option<String>,
     dir: Option<PathBuf>,
@@ -82,6 +85,7 @@ fn parse_options(
     let mut renderer = PathBuf::from("papertoy");
     let mut validator = None;
     let mut pipes_renderer = None;
+    let mut drop_renderer = None;
     let mut output = None;
     let mut dir = None;
     let mut library = None;
@@ -110,6 +114,7 @@ fn parse_options(
         match key.to_str() {
             Some("--renderer") => renderer = value.into(),
             Some("--pipes-renderer" | "--pipes-engine") => pipes_renderer = Some(value.into()),
+            Some("--drop-renderer") => drop_renderer = Some(value.into()),
             Some("--validator") if validator.is_some() => {
                 return Err("--validator may only be specified once".into());
             }
@@ -131,6 +136,7 @@ fn parse_options(
     Ok(Some(Options {
         renderer,
         pipes_renderer,
+        drop_renderer,
         validator,
         output,
         dir,
@@ -147,7 +153,7 @@ fn quit(s: &mut Settings) {
     s.validator.take();
     s.emblem.take();
     s.tray.take();
-    if s.pipes_renderer.is_some() {
+    if s.pipes_renderer.is_some() || s.drop_renderer.is_some() {
         s.reset_preview();
         // Rune exits directly after this callback. Wait for both the wallpaper
         // and preview owners to reap their children, with one shared deadline.
@@ -183,6 +189,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(Options {
         renderer,
         pipes_renderer,
+        drop_renderer,
         validator,
         output,
         dir,
@@ -234,8 +241,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::var_os("RUNEPAPER_PIPES_ENGINE"),
         path.as_deref(),
     );
+    let drop_renderer = drop::discover(
+        drop_renderer,
+        env::var_os("RUNEPAPER_DROP_ENGINE").map(PathBuf::from),
+        path.as_deref(),
+    );
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     owned.pipes_renderer = pipes_renderer.clone();
+    owned.drop_renderer = drop_renderer.clone();
     let (transactions_alive, quit_workers) = std::sync::mpsc::channel();
     let validator_alive = transactions_alive.clone();
     let manual_screensaver = owned.manual_screensaver();
@@ -264,6 +277,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             profile_dir,
             pipes_renderer,
             pipes,
+            drop_renderer,
+            drop_draft: settings::DropDraft::with_output(
+                output
+                    .clone()
+                    .map(papertoy_profile_store::DisplayTarget::Named),
+            ),
             // Decode the trusted static asset once, never inside layout or a rescan.
             tidelines_still: rune::image::png_rgba8(include_bytes!("art/tidelines.png"))
                 .ok()
@@ -452,6 +471,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let result =
                             if matches!(request.document, live_preview::Document::Pipes(..)) {
                                 validator::preview_pipes(&request)
+                            } else if matches!(request.document, live_preview::Document::Drop(..)) {
+                                validator::preview_drop(&request)
                             } else {
                                 preview_helper
                                     .as_ref()
@@ -510,6 +531,102 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn drop_discovery_honors_empty_environment_and_cli_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = drop::mock_binary(dir.path());
+        let path = Some(dir.path().as_os_str());
+        assert_eq!(drop::discover(None, None, path), Some(bin.clone()));
+        assert_eq!(drop::discover(None, Some("".into()), path), None);
+        assert_eq!(
+            drop::discover(None, Some(bin.clone()), None),
+            Some(bin.clone())
+        );
+        assert_eq!(
+            drop::discover(Some(dir.path().join("missing")), None, path),
+            None
+        );
+        let options =
+            parse_options(["--drop-renderer".into(), bin.clone().into_os_string()].into_iter())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            drop::discover(options.drop_renderer, Some("".into()), path),
+            Some(bin)
+        );
+        assert!(parse_options(["--drop-renderer".into()].into_iter()).is_err());
+    }
+
+    #[test]
+    fn drop_quit_reaps_live_and_stalled_export_and_removes_temporary_png() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = drop::mock_binary(root);
+        fs::write(root.join("stall-preview"), "").unwrap();
+        let request = Arc::new(validator::StillPreview::new(
+            live_preview::Document::Drop(bin.clone(), drop::fixture().engine),
+            None,
+        ));
+        let (live_token, quit_workers) = channel();
+        let preview_token = live_token.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let live_stop = stop.clone();
+        let live_bin = bin.clone();
+        let (ready, running) = channel();
+        let live = std::thread::spawn(move || {
+            let _alive = live_token;
+            let r = drop::DropRenderer::start(
+                &live_bin,
+                &drop::fixture(),
+                &live_stop,
+                || Ok(()),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            ready.send(r.native.pid()).unwrap();
+            while !live_stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::mem::drop(r);
+        });
+        let (reaped, settled) = channel();
+        let pending = request.clone();
+        let worker = std::thread::spawn(move || {
+            let _alive = preview_token;
+            reaped.send(validator::preview_drop(&pending)).unwrap();
+        });
+        let live_pid = running.recv_timeout(Duration::from_secs(4)).unwrap();
+        let preview_pid = pipes::stalled_preview_pid(root);
+        let png = PathBuf::from(fs::read_to_string(root.join("still-path")).unwrap());
+        assert!(png.exists());
+        let mut settings = Settings {
+            drop_renderer: Some(bin),
+            preview_request: Some(request),
+            quit_workers: Some(quit_workers),
+            stop,
+            ..Default::default()
+        };
+        let began = Instant::now();
+        quit(&mut settings);
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(
+            settled
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("job cancelled")
+        );
+        assert!(!png.parent().unwrap().exists());
+        for pid in [live_pid, preview_pid] {
+            assert!(!std::path::Path::new("/proc").join(pid.to_string()).exists());
+        }
+        worker.join().unwrap();
+        live.join().unwrap();
+    }
 
     #[test]
     fn explicitly_empty_pipes_environment_does_not_search_path() {

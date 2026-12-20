@@ -1105,3 +1105,106 @@ fn snapshot_links_and_public_directories_are_rejected() {
     assert!(load_bundle(dir, &r).is_err());
     assert!(install_bundle(dir, data).is_err());
 }
+
+#[test]
+fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = DropSettings {
+        preset: DropPreset::Directory {
+            path: "/media/missing milk presets".into(),
+        },
+        deck_b: Some("/media/missing deck.MILK".into()),
+        blend_mode: DropBlend::LumaKey,
+        blend_weight: 0.15.try_into().unwrap(),
+        kaleidoscope: 6,
+        hue_shift: 360.0.try_into().unwrap(),
+        saturation: 2.0.try_into().unwrap(),
+        brightness: 0.0.try_into().unwrap(),
+        preset_duration: 0.001.try_into().unwrap(),
+        beat_sensitivity: (f32::MAX as f64).try_into().unwrap(),
+        audio: AudioMode::Microphone,
+    };
+    let profile = ConfirmedProfile {
+        engine: Engine::Drop { settings },
+        selected_output: DisplayTarget::All,
+        render: RenderPreferences {
+            fps_cap: Some(240),
+            ..Default::default()
+        },
+        overrides: Default::default(),
+    };
+    let dir = dir.path().join("profiles");
+    std::fs::create_dir(&dir).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let revision = save_confirmed(&dir, None, &profile).unwrap();
+    let path = dir.join(PROFILE_FILENAME);
+    let raw = std::fs::read(&path).unwrap();
+    assert!(std::str::from_utf8(&raw).unwrap().contains("version = 2"));
+    assert_eq!(
+        load(&dir).unwrap(),
+        Some(SavedProfile { revision, profile })
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+}
+
+#[test]
+fn drop_profile_rejects_invalid_intent_and_defaults_to_silent_bundled() {
+    let defaults = DropSettings::default();
+    assert_eq!(defaults.audio, AudioMode::Off);
+    assert_eq!(defaults.preset, DropPreset::Bundled {});
+    assert!(DropNumber::try_from(f64::NAN).is_err());
+    assert!(DropNumber::try_from(f64::INFINITY).is_err());
+    for field in [
+        "blend_weight = 1.001",
+        "hue_shift = -1.0",
+        "hue_shift = 360.001",
+        "saturation = 2.01",
+        "brightness = -0.01",
+        "preset_duration = 0.0",
+        "preset_duration = 1000000001.0",
+        "beat_sensitivity = -0.01",
+        "beat_sensitivity = 4e38",
+        "kaleidoscope = 3",
+        "audio = 'system-and-microphone'",
+        "deck_b = '/etc/passwd'",
+        "deck_b = '--not-a-flag.milk'",
+        "preset = { kind = 'file', path = 'relative.milk' }",
+        "preset = { kind = 'directory', path = 'relative' }",
+        "preset = { kind = 'directory', path = \"/bad\\tpath\" }",
+    ] {
+        let parsed = toml::from_str::<DropSettings>(field).unwrap();
+        assert!(parsed.validate().is_err(), "accepted {field}");
+    }
+    for field in [
+        "beat_sensitivity = nan",
+        "blend_mode = 'unknown'",
+        "unexpected = 1",
+    ] {
+        assert!(
+            toml::from_str::<DropSettings>(field).is_err(),
+            "accepted {field}"
+        );
+    }
+}
+
+#[test]
+fn bundled_drop_preset_rejects_every_extra_field() {
+    let old = "preset = { kind = 'bundled' }";
+    let settings = toml::from_str::<DropSettings>(old).unwrap();
+    assert_eq!(settings.preset, DropPreset::Bundled {});
+    assert_eq!(
+        toml::from_str::<DropSettings>(&toml::to_string(&settings).unwrap()).unwrap(),
+        settings
+    );
+    for (key, value) in [("path", "'/unexpected.milk'"), ("anything_else", "17")] {
+        let input = format!("preset = {{ kind = 'bundled', {key} = {value} }}");
+        let error = toml::from_str::<DropSettings>(&input)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown field") && error.contains(key),
+            "{error}"
+        );
+    }
+}

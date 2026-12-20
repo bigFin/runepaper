@@ -3,14 +3,13 @@
 use papertoy_profile_store::{ConfirmedProfile, DisplayTarget, Engine, PipesJoints, PipesTheme};
 use std::{
     ffi::OsStr,
-    io::{self, Read},
-    os::unix::ffi::OsStrExt,
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    io,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    sync::atomic::AtomicBool,
+    time::Duration,
 };
+#[cfg(test)]
+use std::{process::Command, time::Instant};
 
 pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     let Engine::Pipes {
@@ -55,28 +54,6 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
     Ok(args)
 }
 
-struct OwnedChild(Child);
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        let child = &mut self.0;
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        // An unreaped child retains its PID until wait.
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_millis(750);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
 pub const MISSING: &str = "3D Pipes needs the external paper-pipes executable. Install it or configure --pipes-renderer, then reopen RunePaper.";
 
 pub fn discover(
@@ -84,57 +61,12 @@ pub fn discover(
     env: Option<PathBuf>,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    fn executable(path: PathBuf) -> Option<PathBuf> {
-        let path = std::path::absolute(path).ok()?;
-        if !path.is_file() {
-            return None;
-        }
-        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-        // SAFETY: cpath is a NUL-terminated path valid for the call.
-        (unsafe { libc::faccessat(libc::AT_FDCWD, cpath.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
-            == 0)
-            .then_some(path)
-    }
-    // An explicit setting is authoritative, even if it is stale. Do not
-    // silently execute a different binary from PATH in that case.
-    if let Some(explicit) = cli.or(env) {
-        if explicit.as_os_str().is_empty() {
-            return None;
-        }
-        return executable(explicit);
-    }
-    std::env::split_paths(path?).find_map(|dir| executable(dir.join("paper-pipes")))
+    crate::native::discover("paper-pipes", cli, env, path)
 }
 
-pub fn protect_child(cmd: &mut Command) {
-    let parent = std::process::id();
-    cmd.env_remove("PAPERTOY_MANAGED");
-    // SAFETY: Linux prctl and getppid use no allocations after fork.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != parent as i32 {
-                return Err(io::Error::from_raw_os_error(libc::ECHILD));
-            }
-            Ok(())
-        });
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Status {
-    Ready,
-    WaitingForOutput,
-}
-
-pub struct PipesRenderer {
-    child: OwnedChild,
-    status: io::PipeReader,
-    line: Vec<u8>,
-    pub output: DisplayTarget,
-}
+use crate::native::NativeRenderer;
+pub use crate::native::{Status, protect_child};
+pub struct PipesRenderer(NativeRenderer);
 impl PipesRenderer {
     pub fn start(
         bin: &Path,
@@ -149,88 +81,27 @@ impl PipesRenderer {
         bin: &Path,
         profile: &ConfirmedProfile,
         stop: &AtomicBool,
-        mut guard: impl FnMut() -> io::Result<()>,
+        guard: impl FnMut() -> io::Result<()>,
         timeout: Duration,
     ) -> io::Result<Option<Self>> {
-        let (status, writer) = io::pipe()?;
-        crate::validator::nonblocking(&status)?;
-        let fd = writer.as_raw_fd();
-        let mut cmd = Command::new(bin);
-        cmd.args(args(profile)?)
-            .arg("--status-fd")
-            .arg(fd.to_string());
-        // SAFETY: only the child clears CLOEXEC on our pinned write end.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut check = || {
-            if stop.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Quitting"));
-            }
-            guard()
-        };
-        check()?;
-        protect_child(&mut cmd);
-        let child = OwnedChild(cmd.stdin(Stdio::null()).spawn()?);
-        drop(writer);
-        let mut r = Self {
-            child,
-            status,
-            line: Vec::new(),
-            output: profile.selected_output.clone(),
-        };
-        let deadline = Instant::now() + timeout;
-        loop {
-            check()?;
-            if let Some(status) = r.event()? {
-                return Ok((status == Status::Ready).then_some(r));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "3D Pipes timed out before READY",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        NativeRenderer::start(
+            "3D Pipes",
+            bin,
+            args(profile)?,
+            profile.selected_output.clone(),
+            stop,
+            guard,
+            timeout,
+        )
+        .map(|renderer| renderer.map(Self))
     }
+
+    pub fn output(&self) -> &DisplayTarget {
+        &self.0.output
+    }
+
     pub fn event(&mut self) -> io::Result<Option<Status>> {
-        let exited = self.child.0.try_wait()?;
-        let eof = || {
-            io::Error::other(exited.map_or_else(
-                || "3D Pipes closed its status pipe".into(),
-                |exit| format!("3D Pipes exited: {exit}"),
-            ))
-        };
-        let mut byte = [0];
-        loop {
-            match self.status.read(&mut byte) {
-                Ok(0) => return Err(eof()),
-                Ok(_) => self.line.push(byte[0]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return if exited.is_some() {
-                        Err(eof())
-                    } else {
-                        Ok(None)
-                    };
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-            if self.line.len() > b"WAITING_FOR_OUTPUT\n".len() || byte[0] == b'\n' {
-                return match std::mem::take(&mut self.line).as_slice() {
-                    b"READY\n" if exited.is_none() => Ok(Some(Status::Ready)),
-                    b"READY\n" => Err(eof()),
-                    b"WAITING_FOR_OUTPUT\n" => Ok(Some(Status::WaitingForOutput)),
-                    _ => Err(io::Error::other("Invalid 3D Pipes status")),
-                };
-            }
-        }
+        self.0.event()
     }
 }
 
@@ -375,7 +246,7 @@ mod tests {
                     let mut cmd = Command::new(bin);
                     cmd.arg("--export-still-png");
                     protect_child(&mut cmd);
-                    let child = OwnedChild(cmd.spawn().unwrap());
+                    let child = crate::native::OwnedChild(cmd.spawn().unwrap());
                     assert_eq!(stalled_preview_pid(root), child.0.id());
                     child
                 })
@@ -428,7 +299,7 @@ mod tests {
         let mut r = PipesRenderer::start(&bin, &fixture(), &AtomicBool::new(false), || Ok(()))
             .unwrap()
             .unwrap();
-        let pid = r.child.0.id();
+        let pid = r.0.pid();
         assert_eq!(r.event().unwrap(), None);
         fs::write(dir.path().join("lose-output"), "").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);

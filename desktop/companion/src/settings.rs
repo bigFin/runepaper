@@ -1,3 +1,6 @@
+mod milkdrop;
+pub(crate) use milkdrop::DropDraft;
+
 use crate::catalog::{Command, Listing};
 use crate::controller::{Action, Job, Playback, Quiet, Report, ShaderSource, name};
 use crate::live_preview::{Document, Frame, Generation, Mode};
@@ -97,6 +100,7 @@ pub(super) enum Workspace {
     Shadertoy,
     Import,
     Pipes,
+    Drop,
 }
 
 #[derive(Default)]
@@ -193,6 +197,8 @@ impl PipesDraft {
 pub struct Settings {
     pub profile_dir: PathBuf,
     pub pipes_renderer: Option<PathBuf>,
+    pub drop_renderer: Option<PathBuf>,
+    pub(crate) drop_draft: DropDraft,
     pub(super) pipes: PipesDraft,
     pub(super) workspace: Workspace,
     pub(super) community: crate::community::Browser,
@@ -281,8 +287,20 @@ pub struct Settings {
 }
 impl Settings {
     pub(super) fn switch_workspace(&mut self, next: Workspace) {
-        if self.workspace == next || (next == Workspace::Pipes && self.pipes_renderer.is_none()) {
+        if self.workspace == next
+            || (next == Workspace::Pipes && self.pipes_renderer.is_none())
+            || (next == Workspace::Drop && self.drop_renderer.is_none())
+        {
             return;
+        }
+        if self.workspace == Workspace::Drop || next == Workspace::Drop {
+            self.invalidate_microphone_prompt();
+        }
+        if next == Workspace::Drop {
+            self.drop_draft.touched = true;
+            if !self.quiet.blocks_playback() && !self.quiet_starting {
+                self.preview_needs_choice = false;
+            }
         }
         if next == Workspace::Pipes {
             self.invalidate_microphone_prompt();
@@ -295,7 +313,7 @@ impl Settings {
             Workspace::Community => self.community.leave(),
             Workspace::Shadertoy => self.shadertoy.leave(),
             Workspace::Import => self.common_import.leave(),
-            Workspace::Local | Workspace::Pipes => (),
+            Workspace::Local | Workspace::Pipes | Workspace::Drop => (),
         }
         self.workspace = next;
         self.reset_preview();
@@ -387,7 +405,7 @@ impl Settings {
             self.send(Action::CancelMicrophone);
         }
         self.window_open = false;
-        if self.workspace != Workspace::Pipes {
+        if !matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
             self.switch_workspace(Workspace::Local);
         }
         self.copy_request = None;
@@ -506,6 +524,15 @@ impl Settings {
                     None,
                 ));
             }
+            Workspace::Drop => {
+                return Some((
+                    Document::Drop(
+                        self.drop_renderer.clone()?,
+                        self.drop_draft.engine(true).ok()?,
+                    ),
+                    None,
+                ));
+            }
             Workspace::Local => (),
         }
         if let Some(snapshot) = &self.confirmed_bundle
@@ -546,12 +573,14 @@ impl Settings {
         })
     }
     pub fn sync_live_preview(&mut self) {
-        let target =
-            if self.workspace != Workspace::Pipes && !self.still_only && self.preview_visible() {
-                self.preview_target()
-            } else {
-                None
-            };
+        let target = if !matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+            && !self.still_only
+            && self.preview_visible()
+        {
+            self.preview_target()
+        } else {
+            None
+        };
         let mut invalid = None;
         let target = target.and_then(|(document, source)| {
             let mode = match self.preview_mode(&document) {
@@ -671,7 +700,7 @@ impl Settings {
     pub(super) fn sync_still_preview(&mut self) {
         self.shadertoy.submit_validation(self.validator.as_ref());
         let target = if self.preview_visible()
-            && (self.workspace == Workspace::Pipes
+            && (matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
                 || (self.preview_enabled && (self.still_only || self.live_preview.is_none())))
         {
             self.preview_target()
@@ -914,17 +943,19 @@ impl Settings {
                 self.set_status(StatusKind::Pending, message.into());
                 return;
             }
-            // The writer already settled. Queue the click behind its reply.
+            // The blocking operation already settled. Queue the click behind its reply.
             late_stop = true;
         }
         let is_shader_apply = matches!(action, Action::Apply(..));
-        let is_apply = is_shader_apply || matches!(action, Action::ApplyPipes(_));
+        let is_apply =
+            is_shader_apply || matches!(action, Action::ApplyPipes(_) | Action::ApplyDrop(_));
         if (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
             || (self.quiet.blocks_playback()
                 && matches!(
                     action,
                     Action::Apply(..)
                         | Action::ApplyPipes(_)
+                        | Action::ApplyDrop(_)
                         | Action::Resume
                         | Action::Retry
                         | Action::ConfirmMicrophone(_)
@@ -1033,6 +1064,17 @@ impl Settings {
             self.preview_needs_choice = true;
             self.suspend_previews();
         }
+        // This is the current saved engine, not an acknowledgement of the
+        // current draft. Even a later Pause report must clear a stale snapshot.
+        if r.saved_pipes || r.saved_drop {
+            if let Some(path) = self.confirmed_shader.take() {
+                self.draft.get_or_insert(path);
+                if self.workspace == Workspace::Local {
+                    self.reset_preview();
+                }
+            }
+            self.confirmed_bundle = None;
+        }
         if r.save_progress {
             self.set_status(StatusKind::Pending, r.text);
             return;
@@ -1074,15 +1116,6 @@ impl Settings {
         {
             self.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
         }
-        if r.saved_pipes || r.restored_pipes.is_some() {
-            if let Some(path) = self.confirmed_shader.take() {
-                self.draft.get_or_insert(path);
-                if self.workspace == Workspace::Local {
-                    self.reset_preview();
-                }
-            }
-            self.confirmed_bundle = None;
-        }
         if let Some(profile) = r.restored_pipes
             && self.pipes_renderer.is_some()
             && !self.pipes.touched
@@ -1108,6 +1141,18 @@ impl Settings {
                 touched: false,
             };
             self.workspace = Workspace::Pipes;
+            self.reset_preview();
+        }
+        if let Some(profile) = r.restored_drop
+            && self.drop_renderer.is_some()
+            && !self.drop_draft.touched
+            && !self.draft_explicit
+            && (matches!(self.workspace, Workspace::Local | Workspace::Drop)
+                || (self.workspace == Workspace::Pipes && !self.pipes.touched))
+            && let Some(draft) = DropDraft::from_profile(profile)
+        {
+            self.drop_draft = draft;
+            self.workspace = Workspace::Drop;
             self.reset_preview();
         }
         if let Some((target, prefs, audio, recipe, controls, overrides, shader)) = r.restored {
@@ -1179,7 +1224,12 @@ impl Settings {
         }
     }
     pub(super) fn apply(&mut self, _: &mut Tx) {
-        if self.workspace == Workspace::Pipes {
+        if self.workspace == Workspace::Drop {
+            match self.drop_draft.profile() {
+                Ok(profile) => self.send(Action::ApplyDrop(profile)),
+                Err(message) => self.status(message),
+            }
+        } else if self.workspace == Workspace::Pipes {
             match self.pipes.profile() {
                 Ok(profile) => self.send(Action::ApplyPipes(profile)),
                 Err(message) => self.status(message.into()),
@@ -1466,7 +1516,10 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     // Never offer to apply a hidden Local draft.
     if s.microphone_prompt.is_none()
         && !s.folders.open
-        && matches!(s.workspace, Workspace::Local | Workspace::Pipes)
+        && matches!(
+            s.workspace,
+            Workspace::Local | Workspace::Pipes | Workspace::Drop
+        )
     {
         actions = actions.child(
             Button::new("Apply wallpaper")
@@ -1475,6 +1528,7 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
                 .disabled(
                     s.apply_pending()
                         || s.quiet.blocks_playback()
+                        || (s.workspace == Workspace::Drop && s.drop_draft.profile().is_err())
                         || (s.workspace == Workspace::Local
                             && s.available().is_none()
                             && s.confirmed_shader.is_none()),
@@ -1527,7 +1581,10 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .px(gutter)
                 .py(space::S3),
         )
-    } else if !matches!(s.workspace, Workspace::Local | Workspace::Pipes) {
+    } else if !matches!(
+        s.workspace,
+        Workspace::Local | Workspace::Pipes | Workspace::Drop
+    ) {
         col().scroll(ScrollSpec::default()).child(
             col()
                 .w_full()
@@ -1544,7 +1601,10 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         .child(library_source(s, k))
                         .child(live_preview_toggle(s, k)),
                 )
-                .children(s.pipes_renderer.is_some().then(|| pipes_choice(s, k)))
+                .children(
+                    (s.pipes_renderer.is_some() || s.drop_renderer.is_some())
+                        .then(|| native_sources(s, k)),
+                )
                 .child(if s.workspace == Workspace::Community {
                     crate::community::view(s, k, width >= LIBRARY_SPLIT_WIDTH)
                 } else {
@@ -1553,17 +1613,26 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         )
     } else {
         let wide = width >= LIBRARY_SPLIT_WIDTH;
-        let (library, details) = if s.workspace == Workspace::Pipes {
-            (pipes_library(s, k), pipes_details(s, k))
-        } else {
-            (library(s, k, wide), details(s, k, height))
+        let (library, details) = match s.workspace {
+            Workspace::Pipes => (pipes_library(s, k), pipes_details(s, k)),
+            Workspace::Drop => (milkdrop::library(s, k), milkdrop::details(s, k)),
+            _ => (library(s, k, wide), details(s, k, height)),
         };
         if wide {
             row()
                 .px(gutter)
                 .py(space::S2)
                 .gap(space::S3)
-                .child(library.w(296.).min_w(296.).h_full().min_h(0.))
+                .child(if s.workspace == Workspace::Drop {
+                    col()
+                        .w(296.)
+                        .min_w(296.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec::default())
+                        .child(library)
+                } else {
+                    library.w(296.).min_w(296.).h_full().min_h(0.)
+                })
                 .child(
                     col()
                         .key("details-scroll")
@@ -1678,6 +1747,14 @@ fn library_source(s: &Settings, k: &Kit) -> El {
     .key("library-source")
 }
 
+fn native_sources(s: &Settings, k: &Kit) -> El {
+    row()
+        .gap(space::S2)
+        .flex_wrap()
+        .children(s.pipes_renderer.is_some().then(|| pipes_choice(s, k)))
+        .children(s.drop_renderer.is_some().then(|| milkdrop::choice(s, k)))
+}
+
 fn pipes_choice(s: &Settings, k: &Kit) -> El {
     Button::new("3D Pipes")
         .variant(if s.workspace == Workspace::Pipes {
@@ -1698,7 +1775,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         .min_w(0.)
         .gap(space::S2)
         .child(library_source(s, k))
-        .child(row().child(pipes_choice(s, k)))
+        .child(native_sources(s, k))
         .child(caption("Theme"))
         .child(
             SegmentedControl::new(&["Classic", "Jade"], Some(usize::from(s.pipes.jade)))
@@ -1879,7 +1956,11 @@ pub(super) fn preview_meter(s: &Settings, k: &Kit) -> Option<El> {
 }
 
 fn preview_card(s: &Settings, k: &Kit) -> El {
-    let pipes = s.workspace == Workspace::Pipes;
+    let native = match s.workspace {
+        Workspace::Pipes => Some(("3D Pipes preview", "Preview 3D Pipes")),
+        Workspace::Drop => Some(("MilkDrop preview", "Preview MilkDrop")),
+        _ => None,
+    };
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let header = row()
         .w_full()
@@ -1888,22 +1969,21 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
         .flex_wrap()
         .gap(space::S2)
         .child(
-            text(if pipes {
-                "3D Pipes preview"
-            } else {
-                "Shader preview"
-            })
-            .role("heading")
-            .font(k.ty.body_medium)
-            .color(k.c.text_base),
+            text(native.map_or("Shader preview", |(title, _)| title))
+                .role("heading")
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
         )
-        .children((!pipes).then(|| live_preview_toggle(s, k)))
+        .children((native.is_none()).then(|| live_preview_toggle(s, k)))
         .children(
-            (pipes && s.preview_needs_choice && !s.quiet.blocks_playback() && !s.quiet_starting)
-                .then(|| compact_button(k, "Preview 3D Pipes", |s, _| s.request_preview())),
+            native
+                .filter(|_| {
+                    s.preview_needs_choice && !s.quiet.blocks_playback() && !s.quiet_starting
+                })
+                .map(|(_, action)| compact_button(k, action, |s, _| s.request_preview())),
         );
     let bundled_preview = s.tidelines_still.as_ref().filter(|_| {
-        !pipes
+        native.is_none()
             && !s.previews_suppressed()
             && !s
                 .live_generation
@@ -1949,7 +2029,7 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
                 .child(caption(if s.quiet.blocks_playback() || s.quiet_starting {
                     "Automatic previews are stopped for Quiet mode."
                 } else {
-                    if pipes {
+                    if native.is_some() {
                         "Silent still preview; wallpaper unchanged."
                     } else {
                         "Select a shader to preview it here."
@@ -1961,7 +2041,9 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
-    if !pipes && let Some(notice) = &library_confirmed_notice(s) {
+    if native.is_none()
+        && let Some(notice) = &library_confirmed_notice(s)
+    {
         viewport = viewport.child(
             caption(notice)
                 .key("library-confirmed-shader")
@@ -1988,9 +2070,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
         .gap(space::S2)
         .child(library_source(s, k))
         .children(
-            s.pipes_renderer
-                .is_some()
-                .then(|| row().child(pipes_choice(s, k))),
+            (s.pipes_renderer.is_some() || s.drop_renderer.is_some()).then(|| native_sources(s, k)),
         )
         .child(
             row()
@@ -2369,17 +2449,22 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
 fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let pipes = s.workspace == Workspace::Pipes;
+    let drop = s.workspace == Workspace::Drop;
     let draft = if pipes {
         "3D Pipes"
+    } else if drop {
+        "MilkDrop"
     } else {
         s.selected().map_or("None", |p| shader_label(s, p))
     };
     let target = if pipes {
         s.pipes.output.label()
+    } else if drop {
+        s.drop_draft.output.label()
     } else {
         s.output.as_ref().map_or("None", DisplayTarget::label)
     };
-    let audio_summary = if !pipes && s.supports_wallpaper_audio {
+    let audio_summary = if !pipes && !drop && s.supports_wallpaper_audio {
         format!(
             " · Draft audio: {}",
             crate::audio_preferences::label(s.draft_audio_mode())
@@ -2397,13 +2482,21 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
         )
         .child(caption(&if pipes {
             format!("Display: {target} · Silent")
+        } else if drop {
+            format!(
+                "Display: {target} · Draft audio: {}",
+                crate::audio_preferences::label(s.drop_draft.audio())
+            )
         } else {
             format!(
                 "Display: {target} · Brightness: {}%{audio_summary}",
                 s.brightness.0.text
             )
         }));
-    if !pipes && let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none()) {
+    if !pipes
+        && !drop
+        && let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none())
+    {
         draft = draft.child(caption(&format!(
             "Cannot read {} from the library. Restore the file, add its folder again, or choose another shader to apply.",
             missing.display()
@@ -2760,6 +2853,81 @@ mod tests {
             rt.state.preference_edited(Preference::Brightness),
             "Pipes must not mark unsaved GLSL preferences as confirmed"
         );
+    }
+
+    #[test]
+    fn milkdrop_source_preview_and_mic_prompt_keep_existing_playback() {
+        let mut baseline = rune::Runtime::new(
+            Settings::default(),
+            view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        baseline.frame(0.);
+        assert!(baseline.find("drop-native").is_none());
+        baseline.state.switch_workspace(Workspace::Drop);
+        assert_eq!(baseline.state.workspace, Workspace::Local);
+
+        let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+        let (validator, previews) = std::sync::mpsc::sync_channel(1);
+        let mut rt = rune::Runtime::new(
+            Settings {
+                drop_renderer: Some("/external/paperdrop".into()),
+                pipes_renderer: Some("/external/paper-pipes".into()),
+                // Settings has already loaded the initial saved revision.
+                generation: 1,
+                window_open: true,
+                worker: Some(worker),
+                validator: Some(validator),
+                playback: Playback::Running,
+                ..Default::default()
+            },
+            view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, "drop-native");
+        let Request::Preview(still) = previews.try_recv().unwrap() else {
+            panic!("expected still preview")
+        };
+        click(&mut rt, "drop-audio-2");
+        assert_eq!(rt.state.drop_draft.audio(), AudioMode::Microphone);
+        assert!(!still.cancelled());
+        assert!(
+            matches!(&still.document, Document::Drop(_, Engine::Drop { settings }) if settings.audio == AudioMode::Off)
+        );
+        click(&mut rt, "Apply wallpaper");
+        let Job(2, Action::ApplyDrop(profile), 0) = jobs.try_recv().unwrap() else {
+            panic!("expected MilkDrop Apply")
+        };
+        assert!(
+            matches!(profile.engine, Engine::Drop { settings } if settings.audio == AudioMode::Microphone)
+        );
+        rt.update(|s, _| {
+            s.report(Report {
+                id: 2,
+                playback: Playback::Running,
+                microphone_prompt: Some((
+                    2,
+                    AudioMode::Microphone,
+                    "MilkDrop on All Displays".into(),
+                )),
+                ..Default::default()
+            })
+        });
+        rt.frame(0.);
+        assert!(
+            rt.find("microphone-banner").is_some() && rt.find("confirm-microphone:2").is_some()
+        );
+        assert!(rt.find("shader-preview").is_some() && rt.find("pipes-native").is_some());
+        assert_eq!(rt.state.playback, Playback::Running);
+        click(&mut rt, "pipes-native");
+        assert!(matches!(
+            jobs.try_recv().unwrap(),
+            Job(3, Action::CancelMicrophone, _)
+        ));
+        assert!(rt.find("microphone-banner").is_none());
     }
 
     #[test]

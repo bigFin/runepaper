@@ -177,6 +177,58 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 h.update(&bytes.to_le_bytes());
             }
         },
+        Engine::Drop { settings } => {
+            use papertoy_profile_store::{AudioMode, DropPreset, DropSettings};
+            let DropSettings {
+                preset,
+                deck_b,
+                blend_mode,
+                blend_weight,
+                kaleidoscope,
+                hue_shift,
+                saturation,
+                brightness,
+                preset_duration,
+                beat_sensitivity,
+                audio,
+            } = settings;
+            h.update(&[2]);
+            match preset {
+                DropPreset::Bundled {} => {
+                    h.update(&[0]);
+                }
+                DropPreset::File { path } => {
+                    h.update(&[1]);
+                    text(&mut h, path);
+                }
+                DropPreset::Directory { path } => {
+                    h.update(&[2]);
+                    text(&mut h, path);
+                }
+            }
+            h.update(&[deck_b.is_some() as u8]);
+            if let Some(path) = deck_b {
+                text(&mut h, path);
+            }
+            text(&mut h, crate::drop::blend_name(*blend_mode));
+            h.update(&[*kaleidoscope]);
+            for number in [
+                blend_weight,
+                hue_shift,
+                saturation,
+                brightness,
+                preset_duration,
+                beat_sensitivity,
+            ] {
+                h.update(&f64::from(*number).to_le_bytes());
+            }
+            h.update(&[match audio {
+                AudioMode::Off => 0,
+                AudioMode::SystemPlayback => 1,
+                AudioMode::Microphone => 2,
+                AudioMode::SystemAndMicrophone => 3,
+            }]);
+        }
         Engine::Pipes {
             theme,
             joints,

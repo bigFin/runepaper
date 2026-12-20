@@ -15,7 +15,8 @@ python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
 
 The desktop fixture uses a temporary Nix profile, private Sway and D-Bus,
 and a private PipeWire graph with synthetic devices. It needs Sway 1.12,
-grim, gtk-launch, tesseract with English data, PipeWire, and WirePlumber.
+grim, gtk-launch, tesseract with English data, PipeWire with the synthetic
+`audiotestsrc` SPA plugin, and WirePlumber.
 You can supply the renderer's Mesa EGL JSON with `--egl-vendor` and a software
 Vulkan ICD for the companion with `--vulkan-icd`. The app starts with an empty
 `PATH`. The sign-in cases run the legacy entry's command and the managed tray
@@ -48,3 +49,19 @@ python3 tests/pipes-package.py --package "$desktop" --renderer "$renderer" \
 This checks the silent PNG preview, both live renderer handoffs, child cleanup
 on Quit (including a stalled still export), and read-only opening of a saved
 Pipes profile when discovery is disabled despite an executable on `PATH`.
+
+To verify MilkDrop, build paperdrop independently. The same fixture can also
+check handoffs to and from 3D Pipes; omit `--pipes` to skip those two handoffs.
+
+```sh
+paperdrop=$(nix build --no-link --print-out-paths /path/to/paperdrop#default)
+python3 tests/drop-package.py --package "$desktop" --renderer "$renderer" \
+  --drop "$paperdrop/bin/paperdrop" --pipes "$pipes/bin/paper-pipes" \
+  --evidence "$new_drop_evidence_dir"
+```
+
+The fixture observes the private PipeWire graph through preview and silent
+playback, checks animation on a separate output, and tests Quit with a live
+wallpaper and a deliberately stalled still export. It also verifies that an
+absent executable and an empty `RUNEPAPER_DROP_ENGINE` leave the saved profile
+untouched.

@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise packaged RunePaper and independently built paperdrop on private Sway."""
+import argparse
+import contextlib
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+pipes = runpy.run_path(str(Path(__file__).with_name('pipes-package.py')))
+package, F, S = (pipes[k] for k in ('package', 'F', 'S'))
+A = package['A']
+until, require, push, receipt = (F[k] for k in ('until', 'require', 'push', 'receipt'))
+
+
+def settings_window(d, owner):
+    # Shader and font caches are cold in the private HOME on every start.
+    def focused():
+        require(owner.poll() is None, f'Settings exited early ({owner.returncode})')
+        windows = F['toplevels'](d)
+        require(len(windows) <= 1, 'duplicate Settings windows')
+        if windows and windows[0]['visible'] and windows[0]['focused']:
+            require(windows[0]['pid'] == owner.pid, 'Settings belongs to a different controller')
+            return windows[0]
+    return until('one focused Settings window', focused, timeout=28)
+
+
+def child_of(owner, bin_, live_flag=None):
+    executables = {bin_, bin_.with_name(f'.{bin_.name}-wrapped')}
+    for pid in package['direct'](owner):
+        proc = Path('/proc', str(pid))
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            exe = (proc / 'exe').resolve(strict=True)
+            args = list(map(os.fsdecode, (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')))
+            if exe in executables and (live_flag is None or live_flag in args):
+                return pid, exe, args
+
+
+def gone(pid):
+    return not Path('/proc', str(pid)).exists()
+
+
+def animated(d, label):
+    def images():
+        seen = []
+        for i in range(3):
+            _, _, pixels, ppm = F['frame'](d, F['PEER'])
+            h = hashlib.sha256(pixels).hexdigest()
+            if len(set(pixels)) > 32 and h not in seen:
+                (d.logs / f'{label}-{i}.ppm').write_bytes(ppm)
+                seen.append(h)
+        return seen if len(seen) >= 2 else None
+    receipt(d, label, output=F['PEER'], hashes=until('two different MilkDrop frames', images))
+
+
+def confirm_drop(d, owner, file, revision, label):
+    pid, exe, args = until('owned paperdrop wallpaper', lambda: child_of(owner, d.args.drop, '--status-fd'))
+    require(args[args.index('--output') + 1] == F['PEER'] and
+            not {'--audio', '--audio-source', '--test-beat', '--export-still-png'}.intersection(args),
+            f'wrong live flags: {args}')
+    S['status'](d, label + '-confirmed', 'Confirmed MilkDrop')
+    raw = file.read_bytes()
+    cfg = tomllib.loads(raw.decode())
+    require(cfg['version'] == 2 and cfg['revision'] == revision, f'wrong revision/version: {cfg}')
+    profile = cfg['last_confirmed']
+    engine = profile['engine']
+    require(profile['selected_output'] == F['PEER'] and engine['kind'] == 'drop' and
+            engine['settings']['preset']['kind'] == 'bundled' and engine['settings']['audio'] == 'off', str(cfg))
+    (d.logs / (label + '.toml')).write_bytes(raw)
+    receipt(d, label + '-child', pid=pid, executable=str(exe), argv=args, revision=revision)
+    animated(d, label + '-frames')
+    return pid
+
+
+def quit_target(d):
+    def locate():
+        for threshold, enlarge in ((False, False), (True, False), (False, True)):
+            for line in F['read_ui'](d, 'quit-control-before-stall', threshold, enlarge):
+                words = [word['text'].strip('.,:;|[]()').casefold() for word in line]
+                for i in range(len(words) - 2):
+                    if words[i:i + 3] == ['quit', 'papertoy', 'desktop']:
+                        first, last = line[i], line[i + 2]
+                        return ((int(first['left']) + int(last['left']) + int(last['width'])) // 2,
+                                int(first['top']) + int(first['height']) // 2)
+    return until('rendered Quit button before starting the stalled export', locate)
+
+
+def stalled_quit(d, cli, extra, bare):
+    marker = d.root / 'stalled-preview.txt'
+    stall = d.root / 'stall-paperdrop-preview-now'
+    stub = d.root / 'stall-paperdrop-preview'
+    stub.write_text(f'#!{sys.executable}\n'
+                    'import os, pathlib, signal, sys\n'
+                    'args = sys.argv[1:]\n'
+                    'if "--status-fd" in args: args += ["--fps", "15"]\n'
+                    f'if "--status-fd" in args or not pathlib.Path({str(stall)!r}).exists():\n'
+                    f'    os.execv({str(d.args.drop)!r}, [{str(d.args.drop)!r}, *args])\n'
+                    'assert "--export-still-png" in args and "--test-beat" in args\n'
+                    'assert all(x not in args for x in ("--audio", "--audio-source"))\n'
+                    'assert all(e not in os.environ for e in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"))\n'
+                    'png = pathlib.Path(args[args.index("--export-still-png") + 1])\n'
+                    'png.write_bytes(b"incomplete")\n'
+                    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                    f'pathlib.Path({str(marker)!r}).write_text(f"{{os.getpid()}}\\n{{png}}\\n")\n'
+                    'signal.pause()\n')
+    stub.chmod(0o700)
+    profile = d.root / 'stalled-profile'
+    with d.process('stalled-settings', cli, '--drop-renderer', stub, '--output', F['PEER'],
+                   '--profile-dir', profile, extra=extra, service=False) as owner:
+        settings_window(d, owner)
+        push(d, 'select-live-before-stall', 'MilkDrop')
+        push(d, 'apply-live-before-stall', 'Apply wallpaper')
+        live = confirm_drop(d, owner.pid, profile / 'launcher.toml', 1, 'concurrent-live')
+        quit_at = quit_target(d)
+        rect = F['window'](d, owner.pid)['rect']
+        # Start the deliberately stalled export only once a live renderer is
+        # confirmed. Otherwise OCR and rendering could consume its deadline.
+        push(d, 'leave-drop-before-stall', 'Local')
+        stall.touch()
+        push(d, 'select-stalled-drop', 'MilkDrop')
+
+        def started():
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                pid, path = marker.read_text().splitlines()
+                return int(pid), Path(path)
+        child, png = until('stalled export owns an incomplete PNG', started)
+        require(child in package['direct'](owner.pid) and png.is_file(), 'export not owned by Settings')
+        require(png.is_relative_to(d.root / 'tmp'), f'export escaped private TMPDIR: {png}')
+        require(not gone(live) and not gone(child), 'both children must be live before Quit')
+        require(F['window'](d, owner.pid)['rect'] == rect, 'window moved after locating Quit')
+        F['click'](d, *quit_at)
+        receipt(d, 'quit-while-both-children-live', control='Quit Papertoy Desktop', click=quit_at)
+        require(owner.wait(timeout=5) == 0 and gone(live) and gone(child) and not png.parent.exists(),
+                'Quit did not reap both children and remove temporary PNG before exit')
+        F['pixels'](d, 'bare-after-stalled-quit', F['PEER'], bare)
+        receipt(d, 'stalled export and real live renderer reaped before Quit finished',
+                controller=owner.pid, preview=child, live=live, png=str(png))
+        return [owner.pid, child, live]
+
+
+def exercise(d, stack):
+    F['start'](d, stack)
+    d.env['LP_NUM_THREADS'] = '2'  # Avoid starving OCR with software rendering on a busy test host.
+    # PipeWire ships the synthetic SPA source but may not enable its mapping.
+    # Configure it only in the fixture's disposable XDG_CONFIG_HOME.
+    source_config = d.config / 'pipewire/pipewire.conf.d'
+    source_config.mkdir(parents=True)
+    (source_config / '10-test-source.conf').write_text(
+        'context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }\n')
+    A['private_audio'](d, stack)
+    cli = d.args.package / 'bin/papertoy-desktop'
+    saved = d.config / 'papertoy/launcher.toml'
+    library = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
+    library.mkdir(parents=True)
+    (library / 'Magenta.glsl').write_bytes((S['SPIKE'] / 'shaders/Magenta field.glsl').read_bytes())
+    extra = F['renderer_env'](d)
+    if d.args.vulkan_icd:
+        extra['VK_DRIVER_FILES'] = str(d.args.vulkan_icd)
+    flags = ['--drop-renderer', d.args.drop, '--output', F['PEER']]
+    if d.args.pipes:
+        flags += ['--pipes-renderer', d.args.pipes]
+    bare = F['pixels'](d, 'bare', F['PEER'])
+    stopped = []
+    with A['watch'](d, 'drop-silent', silent=True):
+        still = d.logs / 'external-preview.png'
+        still_env = {**d.env, **extra}
+        still_env.pop('WAYLAND_DISPLAY')
+        subprocess.run([d.args.drop, '--export-still-png', still, '--width', '384', '--height', '216',
+                        '--frames', '20', '--test-beat'], stdin=subprocess.DEVNULL, env=still_env,
+                       cwd=d.cwd, check=True, timeout=8)
+        data = still.read_bytes()
+        require(data[:8] == b'\x89PNG\r\n\x1a\n' and struct.unpack('>II', data[16:24]) == (384, 216),
+                'external export was not a 384×216 PNG')
+
+        # Explicit CLI still wins with environment set to an empty string.
+        with d.process('settings', cli, *flags, extra={**extra, 'RUNEPAPER_DROP_ENGINE': ''}, service=False) as owner:
+            stopped.append(owner.pid)
+            settings_window(d, owner)
+            push(d, 'select-milkdrop', 'MilkDrop')
+            S['status'](d, 'milkdrop-preview-ready', 'Preview ready')
+            require(not child_of(owner.pid, d.args.drop) and not saved.exists(),
+                    'still preview left a renderer child or saved a profile')
+            require(not any((d.root / 'tmp').glob('*/still.png')), 'still preview left a temporary PNG')
+            F['pixels'](d, 'preview-did-not-start-wallpaper', F['PEER'], bare)
+            receipt(d, 'silent still preview did not start playback or save a profile')
+
+            revision = 1
+            def apply(label):
+                push(d, label, 'Apply wallpaper')
+                pid = confirm_drop(d, owner.pid, saved, revision, label)
+                stopped.append(pid)
+                return pid
+
+            first = apply('drop-from-idle')
+            push(d, 'switch-local', 'Local')
+            push(d, 'select-magenta', 'Magenta')
+            push(d, 'apply-glsl', 'Apply wallpaper')
+            F['pixels'](d, 'glsl-wallpaper', F['PEER'], F['COLORS']['Magenta'])
+            S['status'](d, 'glsl-saved', 'Confirmed Magenta')
+            require(gone(first), 'MilkDrop child survived GLSL handoff')
+            glsl, _, _ = until('owned PaperToy wallpaper', lambda: child_of(owner.pid, d.args.renderer))
+            stopped.append(glsl)
+            push(d, 'switch-from-glsl-to-drop', 'MilkDrop')
+            revision += 2
+            active = apply('drop-from-glsl')
+            require(gone(glsl), 'GLSL child survived MilkDrop handoff')
+
+            if d.args.pipes:
+                push(d, 'switch-pipes', '3D Pipes')
+                push(d, 'apply-pipes', 'Apply wallpaper')
+                S['status'](d, 'pipes-saved', 'Confirmed 3D Pipes')
+                native, exe, args = until('owned Pipes wallpaper', lambda: child_of(owner.pid, d.args.pipes, '--status-fd'))
+                receipt(d, 'pipes-child', pid=native, executable=str(exe), argv=args)
+                stopped.append(native)
+                require(gone(active), 'MilkDrop child survived Pipes handoff')
+                pipes['animation'](d, 'pipes-frames')
+                push(d, 'switch-from-pipes-to-drop', 'MilkDrop')
+                revision += 2
+                active = apply('drop-from-pipes')
+                require(gone(native), 'Pipes child survived returning to MilkDrop')
+
+            push(d, 'pause-milkdrop', 'Pause wallpaper')
+            until('paused Drop child reaped', lambda: gone(active))
+            F['pixels'](d, 'bare-while-paused', F['PEER'], bare)
+            revision += 1
+            active = apply('drop-from-paused')
+            raw = saved.read_bytes()
+            push(d, 'quit-playing-drop', 'Quit Papertoy Desktop')
+            require(owner.wait(timeout=5) == 0 and gone(active), 'Quit did not reap live paperdrop')
+            F['pixels'](d, 'bare-after-quit', F['PEER'], bare)
+
+        optional = d.root / 'optional-bin'
+        optional.mkdir()
+        (optional / 'paperdrop').symlink_to(d.args.drop)
+        for label, discovery in [('no-paperdrop', {'PATH': str(d.cwd)}),
+                                 ('empty-drop-engine', {'PATH': str(optional), 'RUNEPAPER_DROP_ENGINE': ''})]:
+            with contextlib.ExitStack() as reads:
+                unchanged = S['no_writes'](saved.parent, reads)
+                with d.process(label, cli, extra={**extra, **discovery}, service=False) as owner:
+                    stopped.append(owner.pid)
+                    settings_window(d, owner)
+                    S['status'](d, label + '-notice', 'external paperdrop executable')
+                    lines = F['read_ui'](d, label + '-hidden-switcher', enlarge=True)
+                    require(all(' '.join(w['text'].casefold() for w in line).strip() != 'milkdrop'
+                                for line in lines), 'missing binary still offered as a source')
+                    require(not child_of(owner.pid, d.args.drop) and saved.read_bytes() == raw,
+                            'missing engine started playback or changed the saved profile')
+                    push(d, label + '-quit', 'Quit Papertoy Desktop')
+                    require(owner.wait(timeout=5) == 0, 'missing engine made Quit fail')
+                unchanged()
+                receipt(d, label + '-read-only', bytes=len(raw), digest=hashlib.sha256(raw).hexdigest())
+        stopped.extend(stalled_quit(d, cli, extra, bare))
+    return stopped
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ('package', 'drop', 'pipes', 'renderer', 'egl-vendor', 'vulkan-icd'):
+        p.add_argument('--' + key, type=lambda value: Path(value).resolve(strict=True),
+                       required=key in ('package', 'drop', 'renderer'))
+    p.add_argument('--evidence', type=Path, required=True)
+    args = p.parse_args()
+    args.with_tray = False
+    logs = args.evidence.resolve()
+    logs.mkdir(parents=True, exist_ok=False)
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot claim fixture descendants')
+    with tempfile.TemporaryDirectory(prefix='pp-drop-') as root, contextlib.ExitStack() as stack:
+        stack.callback(package['reap'])
+        d = F['Desktop'](Path(root), logs, args)
+        stopped = exercise(d, stack) + [p.pid for p in d.children.values()]
+    F['SHARED']['checkpoint']()
+    require(not any(map(F['live'], stopped)) and not Path(root).exists(), 'fixture teardown incomplete')
+    receipt(d, 'PASS: external MilkDrop package', stopped=stopped, runtime_removed=True)
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, F['SHARED']['interrupt'])
+    main()

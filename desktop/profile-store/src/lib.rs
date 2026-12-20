@@ -7,6 +7,8 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+mod drop;
+pub use drop::*;
 pub mod snapshots;
 pub use snapshots::{SnapshotError, install_bundle, load_bundle, verify_bundle};
 
@@ -318,6 +320,10 @@ pub enum Engine {
         brightness: u8,
         audio: AudioSettings,
     },
+    Drop {
+        #[serde(default)]
+        settings: DropSettings,
+    },
     Pipes {
         theme: PipesTheme,
         joints: PipesJoints,
@@ -489,6 +495,16 @@ impl ConfirmedProfile {
             );
         }
         match &self.engine {
+            Engine::Drop { settings } => {
+                settings.validate()?;
+                if self.render.resolution.is_some()
+                    || self.render.render_scale_percent.is_some()
+                    || !self.overrides.is_empty()
+                    || self.render.fps_cap.is_some_and(|fps| fps > 240)
+                {
+                    return Err("MilkDrop supports display selection and a 1–240 FPS cap only.");
+                }
+            }
             Engine::Pipes { .. } => {
                 if self.render.resolution.is_some()
                     || self.render.render_scale_percent.is_some()

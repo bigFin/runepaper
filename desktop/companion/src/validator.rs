@@ -42,7 +42,11 @@ impl StillPreview {
         Self {
             ready_at: Instant::now()
                 + if source.is_some()
-                    || matches!(document, crate::live_preview::Document::Pipes(..))
+                    || matches!(
+                        document,
+                        crate::live_preview::Document::Pipes(..)
+                            | crate::live_preview::Document::Drop(..)
+                    )
                 {
                     crate::live_preview::EDIT_DEBOUNCE
                 } else {
@@ -539,21 +543,82 @@ pub fn preview_pipes(request: &StillPreview) -> Result<Vec<u8>, String> {
                 reply.status
             )));
         }
-        let mut reader = png::Decoder::new(io::Cursor::new(reply.stdout))
-            .read_info()
-            .map_err(io::Error::other)?;
-        if reader.info().size() != (PREVIEW_WIDTH, PREVIEW_HEIGHT)
-            || reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
-            || reader.info().animation_control.is_some()
-        {
-            return Err(io::Error::other("Unexpected 3D Pipes PNG format"));
-        }
-        let mut pixels = vec![0; PREVIEW_BYTES];
-        reader.next_frame(&mut pixels).map_err(io::Error::other)?;
-        reader.finish().map_err(io::Error::other)?;
-        Ok(pixels)
+        native_png(reply.stdout, "3D Pipes")
     };
     run().map_err(|e| format!("3D Pipes preview unavailable: {e}."))
+}
+
+pub fn preview_drop(request: &StillPreview) -> Result<Vec<u8>, String> {
+    let crate::live_preview::Document::Drop(bin, engine) = &request.document else {
+        return Err("Expected a MilkDrop preview.".into());
+    };
+    let run = || -> io::Result<Vec<u8>> {
+        wait_for_preview(request)?;
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("still.png");
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .args(crate::drop::style(engine)?)
+            .arg("--export-still-png")
+            .arg(&output)
+            .args([
+                "--width",
+                "384",
+                "--height",
+                "216",
+                "--frames",
+                "20",
+                "--test-beat",
+            ]);
+        crate::native::protect_child(&mut cmd);
+        let reply = bounded(
+            cmd,
+            &[],
+            Instant::now() + PREVIEW_TIMEOUT,
+            MAX_TRANSCRIPT,
+            Some(&request.cancelled),
+        )?;
+        if !reply.status.success() {
+            return Err(io::Error::other(format!(
+                "paperdrop export exited with {}",
+                reply.status
+            )));
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(output)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Expected a regular PNG file"));
+        }
+        let mut bytes = Vec::new();
+        file.take((PREVIEW_BYTES * 2 + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > PREVIEW_BYTES * 2 {
+            return Err(io::Error::other("PNG exceeds the preview size limit"));
+        }
+        native_png(bytes, "MilkDrop")
+    };
+    run().map_err(|e| format!("MilkDrop preview unavailable: {e}."))
+}
+
+fn native_png(bytes: Vec<u8>, name: &str) -> io::Result<Vec<u8>> {
+    let mut reader = png::Decoder::new(io::Cursor::new(bytes))
+        .read_info()
+        .map_err(io::Error::other)?;
+    if reader.info().size() != (PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        || reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
+        || reader.info().animation_control.is_some()
+    {
+        return Err(io::Error::other(format!("Unexpected {name} PNG format")));
+    }
+    let mut pixels = vec![0; PREVIEW_BYTES];
+    reader.next_frame(&mut pixels).map_err(io::Error::other)?;
+    reader.finish().map_err(io::Error::other)?;
+    Ok(pixels)
 }
 
 fn wait_for_preview(request: &StillPreview) -> io::Result<()> {
@@ -634,6 +699,49 @@ mod tests {
                 .unwrap_err()
                 .contains("exceeds the limit")
         );
+    }
+
+    #[test]
+    fn drop_preview_is_file_only_silent_and_removes_successful_or_invalid_export() {
+        use papertoy_profile_store::{AudioMode, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = crate::drop::mock_binary(root);
+        let mut engine = crate::drop::fixture().engine;
+        let Engine::Drop { settings } = &mut engine else {
+            unreachable!()
+        };
+        settings.audio = AudioMode::Microphone;
+        let request = || {
+            StillPreview::new(
+                crate::live_preview::Document::Drop(bin.clone(), engine.clone()),
+                None,
+            )
+        };
+        let data = vec![42; PREVIEW_BYTES];
+        let mut bytes = Vec::new();
+        {
+            let mut png = png::Encoder::new(&mut bytes, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            png.set_color(png::ColorType::Rgba);
+            png.write_header().unwrap().write_image_data(&data).unwrap();
+        }
+        let cancelled = request();
+        cancelled.cancel();
+        assert!(preview_drop(&cancelled).is_err());
+        assert!(!root.join("still-path").exists());
+        for size in [bytes.len(), bytes.len() - 7] {
+            fs::write(root.join("preview.png"), &bytes[..size]).unwrap();
+            let result = preview_drop(&request());
+            if size == bytes.len() {
+                assert_eq!(result.unwrap(), data);
+            } else {
+                assert!(result.is_err());
+            }
+            let output =
+                std::path::PathBuf::from(fs::read_to_string(root.join("still-path")).unwrap());
+            assert!(!output.parent().unwrap().exists());
+            assert!(!root.join("drop-pid").exists());
+        }
     }
 
     #[test]

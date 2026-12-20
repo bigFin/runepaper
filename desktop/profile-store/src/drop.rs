@@ -1,0 +1,160 @@
+//! Saved paperdrop intent. Filesystem availability is checked at launch, not
+//! while reading the saved record: a removed drive must not corrupt a profile.
+use crate::{AudioMode, MAX_IDENTIFIER_BYTES};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum DropPreset {
+    Bundled {},
+    File { path: String },
+    Directory { path: String },
+}
+
+impl Default for DropPreset {
+    fn default() -> Self {
+        Self::Bundled {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DropBlend {
+    #[default]
+    Mix,
+    Add,
+    Screen,
+    Multiply,
+    Difference,
+    LumaKey,
+    Wipe,
+}
+
+/// A finite TOML number; finite values compare reflexively, including zero.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct DropNumber(f64);
+impl Eq for DropNumber {}
+impl TryFrom<f64> for DropNumber {
+    type Error = &'static str;
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if !value.is_finite() {
+            return Err("Enter a finite number.");
+        }
+        Ok(Self(if value == 0. { 0. } else { value }))
+    }
+}
+impl From<DropNumber> for f64 {
+    fn from(number: DropNumber) -> Self {
+        number.0
+    }
+}
+impl std::fmt::Display for DropNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DropSettings {
+    pub preset: DropPreset,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck_b: Option<String>,
+    pub blend_mode: DropBlend,
+    pub blend_weight: DropNumber,
+    pub kaleidoscope: u8,
+    pub hue_shift: DropNumber,
+    pub saturation: DropNumber,
+    pub brightness: DropNumber,
+    pub preset_duration: DropNumber,
+    pub beat_sensitivity: DropNumber,
+    pub audio: AudioMode,
+}
+impl Default for DropSettings {
+    fn default() -> Self {
+        Self {
+            preset: DropPreset::default(),
+            deck_b: None,
+            blend_mode: DropBlend::Mix,
+            blend_weight: DropNumber(0.5),
+            kaleidoscope: 1,
+            hue_shift: DropNumber(0.),
+            saturation: DropNumber(1.),
+            brightness: DropNumber(1.),
+            preset_duration: DropNumber(30.),
+            beat_sensitivity: DropNumber(1.),
+            audio: AudioMode::Off,
+        }
+    }
+}
+impl DropSettings {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match &self.preset {
+            DropPreset::Bundled {} => (),
+            DropPreset::File { path } => validate_path(path, true)?,
+            DropPreset::Directory { path } => validate_path(path, false)?,
+        }
+        if let Some(path) = &self.deck_b {
+            validate_path(path, true)?;
+        }
+        for (value, min, max, error) in [
+            (
+                self.blend_weight,
+                0.,
+                1.,
+                "Blend weight must be from 0 to 1.",
+            ),
+            (
+                self.hue_shift,
+                0.,
+                360.,
+                "Hue must be from 0 to 360 degrees.",
+            ),
+            (self.saturation, 0., 2., "Saturation must be from 0 to 2."),
+            (self.brightness, 0., 2., "Brightness must be from 0 to 2."),
+            (
+                self.preset_duration,
+                0.001,
+                1e9,
+                "Preset duration must be from 0.001 to 1000000000 seconds.",
+            ),
+            (
+                self.beat_sensitivity,
+                0.,
+                f32::MAX as f64,
+                "Beat sensitivity must be from 0 to the maximum finite 32-bit float.",
+            ),
+        ] {
+            if !(min..=max).contains(&value.0) {
+                return Err(error);
+            }
+        }
+        if !matches!(self.kaleidoscope, 1 | 2 | 4 | 6) {
+            return Err("Kaleidoscope must be Off, 2×, 4×, or 6×.");
+        }
+        if self.audio == AudioMode::SystemAndMicrophone {
+            return Err("MilkDrop supports one audio source at a time.");
+        }
+        Ok(())
+    }
+}
+
+fn validate_path(text: &str, milk: bool) -> Result<(), &'static str> {
+    let path = Path::new(text);
+    if !path.is_absolute()
+        || text.len() > MAX_IDENTIFIER_BYTES
+        || text.chars().any(char::is_control)
+    {
+        return Err("Enter an absolute preset path without control characters (up to 4096 bytes).");
+    }
+    if milk
+        && !text
+            .get(text.len().saturating_sub(5)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".milk"))
+    {
+        return Err("Choose a .milk preset file.");
+    }
+    Ok(())
+}

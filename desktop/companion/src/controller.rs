@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 const QUIET_POLL: Duration = Duration::from_millis(150);
 const SAVE_POLL: Duration = Duration::from_millis(25);
+const PRESET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(test)]
+type BeforePresetMetadata = Box<dyn FnOnce(&Path) + Send>;
 
 pub enum ShaderSource {
     Library(PathBuf),
@@ -53,6 +57,7 @@ pub enum Action {
         u8,
     ),
     ApplyPipes(ConfirmedProfile),
+    ApplyDrop(ConfirmedProfile),
     UseAsScreensaver(PathBuf),
     SetScreensaverEnabled(bool),
     StartScreensaverNow(Vec<String>),
@@ -181,7 +186,9 @@ pub struct Report {
     pub screensaver_enabled: Option<ScreensaverState>,
     pub restored: Option<RestoredDraft>,
     pub restored_pipes: Option<ConfirmedProfile>,
-    // The visible saved record uses Pipes; this says nothing about playback.
+    pub restored_drop: Option<ConfirmedProfile>,
+    // Saved engine, independent of playback and one-shot draft restoration.
+    pub saved_drop: bool,
     pub saved_pipes: bool,
     pub restored_bundle: Option<store::BundleRef>,
     pub restored_brightness: Option<u8>,
@@ -194,8 +201,9 @@ pub struct Report {
     pub quiet_event: bool,
 }
 
-// A single-use interruption slot belongs to exactly one save. Closing it and
-// reading the last request is atomic: a late click must use the normal inbox.
+// A single-use interruption slot belongs to one transaction (or a standalone
+// save). Close and read the last request atomically. Once closed, a late click
+// must use the normal inbox.
 #[derive(Clone, Default)]
 pub struct SaveStop(Arc<AtomicU8>);
 impl SaveStop {
@@ -213,6 +221,9 @@ impl SaveStop {
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+    fn requested(&self) -> bool {
+        matches!(self.0.load(Ordering::Acquire), Self::PAUSE | Self::QUIET)
     }
     fn take(&self, closing: bool) -> Option<bool> {
         if !closing && self.0.load(Ordering::Acquire) == Self::OPEN {
@@ -271,11 +282,15 @@ pub struct Controller {
     renderer: Option<OwnedRenderer>,
     renderer_matches_saved: bool,
     pub pipes_renderer: Option<PathBuf>,
+    pub drop_renderer: Option<PathBuf>,
     manual_screensaver: screensaver::Manual,
     saved: Option<SavedProfile>,
     restored: Option<RestoredDraft>,
     restored_pipes: Option<ConfirmedProfile>,
-    saved_pipes: bool,
+    restored_drop: Option<ConfirmedProfile>,
+    preset_preflight: Option<std::thread::JoinHandle<io::Result<()>>>,
+    #[cfg(test)]
+    before_preset_metadata: Option<BeforePresetMetadata>,
     restored_brightness: Option<u8>,
     confirmed_apply: Option<u64>,
     waiting: Option<Candidate>,
@@ -387,11 +402,15 @@ impl Controller {
             renderer: None,
             renderer_matches_saved: false,
             pipes_renderer: None,
+            drop_renderer: None,
             manual_screensaver: Default::default(),
             saved: None,
             restored: None,
             restored_pipes: None,
-            saved_pipes: false,
+            restored_drop: None,
+            preset_preflight: None,
+            #[cfg(test)]
+            before_preset_metadata: None,
             restored_brightness: None,
             confirmed_apply: None,
             waiting: None,
@@ -513,6 +532,12 @@ impl Controller {
         Ok(saved)
     }
     fn set_draft(&mut self, profile: &ConfirmedProfile) -> Result<Option<u8>, String> {
+        if matches!(profile.engine, store::Engine::Drop { .. }) {
+            if self.drop_renderer.is_some() {
+                self.restored_drop = Some(profile.clone());
+            }
+            return Ok(None);
+        }
         if matches!(profile.engine, store::Engine::Pipes { .. }) {
             if self.pipes_renderer.is_some() {
                 self.restored_pipes = Some(profile.clone());
@@ -537,6 +562,16 @@ impl Controller {
         if let Some(saved) = &saved {
             self.restored_brightness = self.set_draft(&saved.profile)?;
         }
+        let saved_drop = saved
+            .as_ref()
+            .and_then(|s| crate::drop::settings(&s.profile.engine).ok());
+        if saved_drop.is_some() && self.drop_renderer.is_none() {
+            return Ok(if self.quiet().blocks_playback() {
+                format!("{} {}", self.quiet().status(), crate::drop::MISSING)
+            } else {
+                crate::drop::MISSING.into()
+            });
+        }
         if self.quiet().blocks_playback() {
             Ok(self.quiet().status().into())
         } else if self.renderer.is_some() {
@@ -553,6 +588,14 @@ impl Controller {
                 .is_some_and(|s| matches!(s.profile.engine, store::Engine::Pipes { .. }))
         {
             Ok(crate::pipes::MISSING.into())
+        } else if let Some(settings) = saved_drop {
+            if settings.audio.uses_microphone() {
+                Ok("Saved MilkDrop wallpaper requests microphone capture. Confirm before starting playback.".into())
+            } else if self.paused {
+                Ok("Paused. Use Resume wallpaper to start the saved wallpaper.".into())
+            } else {
+                Ok("Idle. Use Apply wallpaper to start the saved MilkDrop wallpaper.".into())
+            }
         } else if self.paused && saved.is_some() {
             Ok("Paused. Use Resume wallpaper to start the saved wallpaper.".into())
         } else if saved.is_some() {
@@ -635,6 +678,7 @@ impl Controller {
         id: u64,
         required: bool,
         initialize_draft: bool,
+        emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
         let saved = self.load()?;
         self.waiting = None;
@@ -649,7 +693,7 @@ impl Controller {
             }
             return Ok("Idle. Choose a shader and apply it.".into());
         };
-        self.restore_snapshot(gate, id, saved, initialize_draft)
+        self.restore_snapshot(gate, id, saved, initialize_draft, emit)
     }
     fn restore_snapshot(
         &mut self,
@@ -657,6 +701,7 @@ impl Controller {
         id: u64,
         saved: SavedProfile,
         initialize_draft: bool,
+        emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
         // Preserve the saved connector/overrides in the editor even when a
         // disconnected output cannot start. Brightness is reported on READY.
@@ -673,10 +718,15 @@ impl Controller {
                 initialize_draft,
                 apply_id: None,
             }),
-            &mut |_| {},
+            emit,
         )
     }
-    fn restore_previous(&mut self, gate: &Arc<PlaybackGate>, id: u64) -> Result<String, String> {
+    fn restore_previous(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<String, String> {
         // Never adopt a peer's record during automatic fallback. Unlike an
         // explicit Resume, this request can only replay our previous snapshot.
         // Keep the gate for both the comparison and the subsequent launch.
@@ -693,7 +743,13 @@ impl Controller {
         };
         self.waiting = None;
         self.retry = false;
-        self.restore_snapshot(gate, id, previous, false)
+        if crate::drop::settings(&previous.profile.engine).is_ok_and(|s| s.audio.uses_microphone())
+        {
+            self.paused = true;
+            self.retry = false;
+            return Err("Previous MilkDrop wallpaper uses the microphone. Resume and confirm to start it again.".into());
+        }
+        self.restore_snapshot(gate, id, previous, false, emit)
     }
     #[cfg(test)]
     fn work(&mut self, job: Job) -> Result<String, String> {
@@ -725,6 +781,7 @@ impl Controller {
                 }
                 Action::Apply(..)
                 | Action::ApplyPipes(_)
+                | Action::ApplyDrop(_)
                 | Action::Resume
                 | Action::Retry
                 | Action::ConfirmMicrophone(_) => {
@@ -748,9 +805,9 @@ impl Controller {
         }
         match action {
             #[cfg(test)]
-            Action::Restore => self.restore(&self.playback_gate()?, id, false, true),
+            Action::Restore => self.restore(&self.playback_gate()?, id, false, true, emit),
             #[cfg(test)]
-            Action::LoginRestore => self.restore(&self.playback_gate()?, id, true, true),
+            Action::LoginRestore => self.restore(&self.playback_gate()?, id, true, true, emit),
             Action::LoadDraft => {
                 self.defer_restore = true;
                 self.load_draft()
@@ -793,7 +850,7 @@ impl Controller {
                     );
                 }
                 self.defer_restore = false;
-                self.restore(&gate, id, true, false)
+                self.restore(&gate, id, true, false, emit)
             }
             Action::Retry => {
                 if self.waiting.is_some() {
@@ -828,17 +885,19 @@ impl Controller {
                 } else if self.defer_restore {
                     self.load_draft()
                 } else {
-                    self.restore(&self.playback_gate()?, id, false, true)
+                    self.restore(&self.playback_gate()?, id, false, true, emit)
                 }
             }
             Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
             Action::SetScreensaverEnabled(enabled) => self.set_screensaver_enabled(enabled),
-            Action::ApplyPipes(profile) => {
+            Action::ApplyPipes(profile) | Action::ApplyDrop(profile) => {
                 let gate = self.playback_gate()?;
                 if self.recovery {
                     return Err("Profile needs recovery. Inspect the file, then Retry.".into());
                 }
-                crate::pipes::args(&profile).map_err(|e| e.to_string())?;
+                // The decoded engine determines the adapter; validation is also
+                // done before stopping the current child on Restore and Retry.
+                profile.validate()?;
                 self.defer_restore = false;
                 self.waiting = None;
                 self.submit(
@@ -899,11 +958,17 @@ impl Controller {
                         if crate::bundle::path(&path) {
                             // The current wallpaper may still be recording. Keep
                             // its stop controls live across every snapshot sync.
-                            let install =
-                                self.save_while_watching(&gate, id, emit, true, move |dir, _| {
+                            let install = self.save_while_watching(
+                                &gate,
+                                id,
+                                emit,
+                                true,
+                                None,
+                                move |dir, _| {
                                     store::snapshots::install_bundle(dir, &source)
                                         .map_err(|e| io::Error::other(e).into())
-                                })?;
+                                },
+                            )?;
                             if let Some(reason) = install.revoked {
                                 // No witness, profile mutation, or renderer trial
                                 // has started. Never resume this interrupted Apply.
@@ -1033,8 +1098,25 @@ impl Controller {
         // by relaunching the saved snapshot, never the failed draft or origin.
         let epoch = self.quiet.epoch;
         let was_running = self.renderer.is_some();
+        let was_drop = matches!(self.renderer, Some(OwnedRenderer::Drop(_)));
         let mut may_restore = false;
-        match self.submit_once(gate, id, submission, emit, &mut may_restore) {
+        let mut drop_stop = None;
+        let result = self.submit_once(gate, id, submission, emit, &mut may_restore, &mut drop_stop);
+        // On paths that never reached save settlement, close the slot here.
+        // Honor an accepted stop even if validation failed or startup lost its output.
+        if let Some(quiet) = drop_stop.and_then(|stop| stop.take(true)) {
+            let was_running = self.renderer.take().is_some();
+            self.paused |= was_running || (may_restore && self.saved.is_some());
+            self.waiting = None;
+            self.retry = false;
+            self.defer_restore = true;
+            return Err(if quiet {
+                self.set_quiet(true).unwrap_or_else(|e| e)
+            } else {
+                "MilkDrop change cancelled. Wallpaper stopped.".into()
+            });
+        }
+        match result {
             Err(why)
                 if may_restore
                     && self.quiet.epoch == epoch
@@ -1042,8 +1124,26 @@ impl Controller {
                     && !self.recovery
                     && !self.stop.load(Ordering::Acquire) =>
             {
-                let result = self.restore_previous(gate, id).unwrap_or_else(|e| e);
+                let result = self.restore_previous(gate, id, emit).unwrap_or_else(|e| e);
                 Err(format!("Wallpaper change failed. {why} {result}"))
+            }
+            Ok(waiting)
+                if may_restore
+                    && self.quiet.epoch == epoch
+                    && self.renderer.is_none()
+                    && !self.stop.load(Ordering::Acquire)
+                    && self.waiting.as_ref().is_some_and(|c| {
+                        was_drop || matches!(c.profile.engine, store::Engine::Drop { .. })
+                    }) =>
+            {
+                let candidate = self.waiting.take();
+                let result = self.restore_previous(gate, id, emit).unwrap_or_else(|e| e);
+                if !self.recovery && !self.defer_restore && !self.stop.load(Ordering::Acquire) {
+                    // Retry the pending display request, but never reuse mic consent.
+                    self.waiting = candidate;
+                    self.retry = true;
+                }
+                Ok(format!("{waiting} {result}"))
             }
             Err(why) if was_running && self.quiet.epoch != epoch && self.saved.is_some() => {
                 self.paused = true;
@@ -1061,28 +1161,111 @@ impl Controller {
         }
         Ok(())
     }
+    fn check_drop_presets(
+        &mut self,
+        settings: &store::DropSettings,
+        id: u64,
+        emit: &mut dyn FnMut(Report),
+        stop: &SaveStop,
+    ) -> Result<(), String> {
+        // A kernel metadata lookup may never return. Do not join it on
+        // cancellation, or start more such workers while one is stuck.
+        if let Some(previous) = self.preset_preflight.take() {
+            if !previous.is_finished() {
+                self.preset_preflight = Some(previous);
+                return Err("An earlier MilkDrop preset check is still blocked. Try again when its storage is available.".into());
+            }
+            let _ = previous.join();
+        }
+        let mut progress =
+            self.status_report(id, "Checking MilkDrop preset locations…".into(), false);
+        progress.save_progress = true;
+        progress.save_stop = Some(stop.clone());
+        emit(progress);
+
+        let deadline = Instant::now() + PRESET_PREFLIGHT_TIMEOUT;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let settings = settings.clone();
+        #[cfg(test)]
+        let mut before_metadata = self.before_preset_metadata.take();
+        let worker = std::thread::Builder::new()
+            .name("runepaper-preset-check".into())
+            .spawn(move || {
+                crate::drop::preflight(&settings, &worker_cancelled, |path| {
+                    #[cfg(test)]
+                    if let Some(before) = before_metadata.take() {
+                        before(path);
+                    }
+                    fs::metadata(path)
+                })
+            });
+        let result = loop {
+            let finished = worker.as_ref().is_ok_and(|w| w.is_finished());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let closing = finished || worker.is_err() || remaining.is_zero();
+            if self.stop.load(Ordering::Acquire) {
+                self.renderer.take();
+                break Err("Quitting; playback stopped.".into());
+            }
+            if stop.requested() {
+                break Err("MilkDrop preset check cancelled.".into());
+            }
+            if let Err(text) = self.check_quiet_transaction() {
+                break Err(text);
+            }
+            if closing {
+                break if !remaining.is_zero() || worker.is_err() {
+                    Ok(())
+                } else {
+                    Err("MilkDrop preset check timed out. Check that the preset storage is available.".into())
+                };
+            }
+            std::thread::sleep(remaining.min(SAVE_POLL));
+        };
+        if let Err(error) = result {
+            cancelled.store(true, Ordering::Release);
+            self.preset_preflight = worker.ok();
+            return Err(error);
+        }
+        worker
+            .map_err(|e| format!("Cannot start MilkDrop preset check: {e}"))?
+            .join()
+            .map_err(|_| "MilkDrop preset check stopped unexpectedly".to_string())?
+            .map_err(|e| e.to_string())
+    }
+
     fn save_while_watching<T: Send + 'static>(
         &mut self,
         gate: &Arc<PlaybackGate>,
         id: u64,
         emit: &mut dyn FnMut(Report),
         installing_bundle: bool,
+        transaction_stop: Option<&SaveStop>,
         write: impl FnOnce(&Path, &PlaybackGate) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<SaveSettlement<T>, String> {
         // Advertise the stop slot before the writer can enter a blocking call.
         // This is a progress update, not a confirmation of the saved profile.
-        let stop_capture = self
-            .renderer
-            .as_ref()
-            .filter(|r| installing_bundle || r.audio().is_some_and(AudioMode::uses_microphone))
-            .map(|_| SaveStop::default());
+        let stop_capture = transaction_stop.cloned().or_else(|| {
+            self.renderer
+                .as_ref()
+                .filter(|r| installing_bundle || r.audio().is_some_and(AudioMode::uses_microphone))
+                .map(|_| SaveStop::default())
+        });
         if let Some(stop) = &stop_capture {
             let mut progress = self.report(
                 id,
                 if installing_bundle {
                     "Saving bundle snapshot…".into()
-                } else {
+                } else if self
+                    .renderer
+                    .as_ref()
+                    .and_then(OwnedRenderer::audio)
+                    .is_some_and(AudioMode::uses_microphone)
+                {
                     "Microphone capture requested. Saving wallpaper…".into()
+                } else {
+                    "Saving wallpaper…".into()
                 },
                 false,
             );
@@ -1181,7 +1364,6 @@ impl Controller {
     }
 
     fn adopt_published(&mut self, saved: SavedProfile) {
-        self.saved_pipes = matches!(saved.profile.engine, store::Engine::Pipes { .. });
         self.saved = Some(saved);
     }
 
@@ -1211,6 +1393,11 @@ impl Controller {
             Ok(Some(actual))
                 if Some(actual.revision) == candidate_revision && actual.profile == c.profile =>
             {
+                if matches!(actual.profile.engine, store::Engine::Drop { .. })
+                    && self.drop_renderer.is_some()
+                {
+                    self.restored_drop = Some(actual.profile.clone());
+                }
                 self.adopt_published(actual);
                 Some("Candidate is visible in the saved profile.")
             }
@@ -1263,6 +1450,7 @@ impl Controller {
         submission: Submission,
         emit: &mut dyn FnMut(Report),
         may_restore: &mut bool,
+        drop_stop: &mut Option<SaveStop>,
     ) -> Result<String, String> {
         self.check_quiet_transaction()?;
         let (c, confirmed, explicit_request) = match submission {
@@ -1272,15 +1460,21 @@ impl Controller {
         };
         let paper = match &c.profile.engine {
             store::Engine::PaperToy { .. } => Some(wire::shader(&c.profile)?),
-            store::Engine::Pipes { .. } => None,
+            store::Engine::Pipes { .. } | store::Engine::Drop { .. } => None,
         };
+        let drop_settings = crate::drop::settings(&c.profile.engine).ok();
+        if drop_settings.is_some() && self.drop_renderer.is_none() {
+            return Err(crate::drop::MISSING.into());
+        }
         let plan = paper.as_ref().map_or(ApplyPlan::StartOrReplace, |shader| {
             self.apply_plan(&c, shader)
         });
         // Only an explicit Apply keeping this exact capture stream can reuse consent.
         if paper
             .as_ref()
-            .is_some_and(|shader| shader.audio.uses_microphone())
+            .map(|shader| shader.audio)
+            .or_else(|| drop_settings.map(|s| s.audio))
+            .is_some_and(AudioMode::uses_microphone)
             && !confirmed
             && !(explicit_request && plan != ApplyPlan::StartOrReplace)
         {
@@ -1379,9 +1573,34 @@ impl Controller {
             }
             (title, Some(shader.brightness))
         } else {
-            let bin = self.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?;
-            crate::pipes::args(&c.profile).map_err(|e| e.to_string())?;
+            let (bin, title) = if let Some(settings) = drop_settings {
+                crate::drop::args(&c.profile, confirmed).map_err(|e| e.to_string())?;
+                if crate::drop::has_external_presets(settings) {
+                    let stop = drop_stop.insert(SaveStop::default());
+                    self.check_drop_presets(settings, id, emit, stop)?;
+                }
+                (
+                    self.drop_renderer.clone().ok_or(crate::drop::MISSING)?,
+                    "MilkDrop",
+                )
+            } else {
+                crate::pipes::args(&c.profile).map_err(|e| e.to_string())?;
+                (
+                    self.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
+                    "3D Pipes",
+                )
+            };
             self.check_quiet_transaction()?;
+            let check_stop = || {
+                if drop_stop.as_ref().is_some_and(SaveStop::requested) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "MilkDrop change cancelled",
+                    ));
+                }
+                Ok(())
+            };
+            check_stop().map_err(|e| e.to_string())?;
             // Reap the old child first, including any active microphone stream.
             let previous = self.renderer.take();
             let stopped_microphone = previous
@@ -1392,21 +1611,39 @@ impl Controller {
             drop(previous);
             if stopped_microphone {
                 let mut progress =
-                    self.report(id, "Microphone stopped. Starting 3D Pipes…".into(), false);
+                    self.report(id, format!("Microphone stopped. Starting {title}…"), false);
                 // Keep Apply pending, but clear the capture indicator before
                 // waiting for a native renderer that may never report READY.
                 progress.save_progress = true;
+                progress.save_stop = drop_stop.clone();
                 emit(progress);
             }
-            let started = crate::pipes::PipesRenderer::start(
-                &bin,
-                &c.profile,
-                &self.stop,
-                self.quiet.guard(&self.dir),
-            );
+            let started = if drop_settings.is_some() {
+                let mut quiet_guard = self.quiet.guard(&self.dir);
+                crate::drop::DropRenderer::start(
+                    &bin,
+                    &c.profile,
+                    &self.stop,
+                    || {
+                        quiet_guard()?;
+                        check_stop()
+                    },
+                    confirmed,
+                )
+                .map(|r| r.map(OwnedRenderer::Drop))
+            } else {
+                crate::pipes::PipesRenderer::start(
+                    &bin,
+                    &c.profile,
+                    &self.stop,
+                    self.quiet.guard(&self.dir),
+                )
+                .map(|r| r.map(OwnedRenderer::Pipes))
+            };
+            check_stop().map_err(|e| e.to_string())?;
             self.check_quiet_transaction()?;
-            match started.map_err(|e| self.lost(format!("Cannot start 3D Pipes: {e}")))? {
-                Some(r) => self.renderer = Some(OwnedRenderer::Pipes(r)),
+            match started.map_err(|e| self.lost(format!("Cannot start {title}: {e}")))? {
+                Some(r) => self.renderer = Some(r),
                 None => {
                     let msg = Self::waiting_message(&c.profile.selected_output);
                     self.waiting = Some(c);
@@ -1414,7 +1651,7 @@ impl Controller {
                     return Ok(msg);
                 }
             }
-            ("3D Pipes", None)
+            (title, None)
         };
         // A rejected or not-yet-ready replacement hasn't ended a pause.
         self.paused = false;
@@ -1438,9 +1675,14 @@ impl Controller {
         }
         let intent = intent.expect("save has a recovery witness");
         let candidate = c.clone();
-        let settlement = self.save_while_watching(gate, id, emit, false, move |dir, gate| {
-            save_attempt(dir, gate, &candidate, intent)
-        })?;
+        let settlement = self.save_while_watching(
+            gate,
+            id,
+            emit,
+            false,
+            drop_stop.as_ref(),
+            move |dir, gate| save_attempt(dir, gate, &candidate, intent),
+        )?;
         if settlement.revoked.is_some()
             || matches!(
                 &settlement.result,
@@ -1521,21 +1763,7 @@ impl Controller {
         }
     }
     fn report(&mut self, id: u64, text: String, quiet_event: bool) -> Report {
-        let microphone_prompt = self.microphone_prompt.as_ref().and_then(|(token, c)| {
-            let g = wire::shader(&c.profile).ok()?;
-            Some((
-                *token,
-                g.audio,
-                format!("{} on {}", g.shader_path, c.profile.selected_output.label()),
-            ))
-        });
         Report {
-            save_progress: false,
-            save_stop: None,
-            microphone_prompt,
-            running_audio: self.renderer.as_ref().and_then(OwnedRenderer::audio),
-            id,
-            text,
             restored_bundle: self.restored.as_ref().and_then(|_| {
                 match &self.saved.as_ref()?.profile.engine {
                     store::Engine::PaperToy {
@@ -1547,9 +1775,41 @@ impl Controller {
             }),
             restored: self.restored.take(),
             restored_pipes: self.restored_pipes.take(),
-            saved_pipes: std::mem::take(&mut self.saved_pipes),
+            restored_drop: self.restored_drop.take(),
             restored_brightness: self.restored_brightness.take(),
             confirmed_apply: self.confirmed_apply.take(),
+            ..self.status_report(id, text, quiet_event)
+        }
+    }
+    fn status_report(&self, id: u64, text: String, quiet_event: bool) -> Report {
+        let microphone_prompt = self.microphone_prompt.as_ref().and_then(|(token, c)| {
+            let (audio, name) = if let Ok(s) = crate::drop::settings(&c.profile.engine) {
+                (s.audio, "MilkDrop")
+            } else {
+                let g = wire::shader(&c.profile).ok()?;
+                (g.audio, g.shader_path)
+            };
+            Some((
+                *token,
+                audio,
+                format!("{name} on {}", c.profile.selected_output.label()),
+            ))
+        });
+        Report {
+            save_progress: false,
+            save_stop: None,
+            microphone_prompt,
+            running_audio: self.renderer.as_ref().and_then(OwnedRenderer::audio),
+            id,
+            text,
+            saved_drop: self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| matches!(saved.profile.engine, store::Engine::Drop { .. })),
+            saved_pipes: self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| matches!(saved.profile.engine, store::Engine::Pipes { .. })),
             waiting_apply: self
                 .waiting
                 .as_ref()
@@ -1566,9 +1826,7 @@ impl Controller {
             quiet: self.quiet(),
             quiet_epoch: self.quiet.epoch,
             quiet_event,
-            screensaver: false,
-            manual_screensaver: false,
-            screensaver_enabled: None,
+            ..Default::default()
         }
     }
     pub fn run(mut self, inbox: Receiver<Job>, mut emit: impl FnMut(Report)) {

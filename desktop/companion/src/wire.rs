@@ -217,27 +217,33 @@ pub enum ContentId {
 pub enum OwnedRenderer {
     PaperToy(Renderer),
     Pipes(crate::pipes::PipesRenderer),
+    Drop(crate::drop::DropRenderer),
 }
 impl OwnedRenderer {
     pub fn papertoy(&self) -> Option<&Renderer> {
         match self {
             Self::PaperToy(r) => Some(r),
-            Self::Pipes(_) => None,
+            Self::Pipes(_) | Self::Drop(_) => None,
         }
     }
     pub fn papertoy_mut(&mut self) -> Option<&mut Renderer> {
         match self {
             Self::PaperToy(r) => Some(r),
-            Self::Pipes(_) => None,
+            Self::Pipes(_) | Self::Drop(_) => None,
         }
     }
     pub fn audio(&self) -> Option<store::AudioMode> {
-        self.papertoy().map(|r| r.audio)
+        match self {
+            Self::PaperToy(r) => Some(r.audio),
+            Self::Pipes(_) => None,
+            Self::Drop(r) => Some(r.audio),
+        }
     }
     pub fn output(&self) -> &DisplayTarget {
         match self {
             Self::PaperToy(r) => &r.output,
-            Self::Pipes(r) => &r.output,
+            Self::Pipes(r) => r.output(),
+            Self::Drop(r) => &r.native.output,
         }
     }
     pub fn poll_output_lost(
@@ -246,7 +252,8 @@ impl OwnedRenderer {
     ) -> io::Result<bool> {
         match self {
             Self::PaperToy(r) => r.poll_output_lost(guard),
-            Self::Pipes(r) => Ok(r.event()? == Some(crate::pipes::Status::WaitingForOutput)),
+            Self::Pipes(r) => Ok(r.event()? == Some(crate::native::Status::WaitingForOutput)),
+            Self::Drop(r) => Ok(r.native.event()? == Some(crate::native::Status::WaitingForOutput)),
         }
     }
 }
@@ -282,7 +289,7 @@ pub(super) fn read_snapshot(dir: &Path, snapshot: &store::BundleRef) -> Result<V
     crate::bundle::decode(&bytes).map_err(|e| format!("{e}. Apply a new wallpaper."))?;
     Ok(bytes)
 }
-pub(super) const UNSUPPORTED: &str = "This companion does not support 3D Pipes.";
+pub(super) const UNSUPPORTED: &str = "Expected a PaperToy shader or bundle.";
 pub(super) struct Shader<'a> {
     pub content: &'a PaperToyContent,
     pub shader_path: &'a str,

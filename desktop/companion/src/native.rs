@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Status pipe and process ownership shared by the external wallpaper engines.
+use papertoy_profile_store::DisplayTarget;
+use std::{
+    ffi::OsStr,
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+pub(crate) struct OwnedChild(pub(crate) Child);
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let child = &mut self.0;
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // An unreaped child retains its PID until wait.
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+pub fn discover(
+    executable_name: &str,
+    cli: Option<PathBuf>,
+    env: Option<PathBuf>,
+    path: Option<&OsStr>,
+) -> Option<PathBuf> {
+    fn executable(path: PathBuf) -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        if !path.is_file() {
+            return None;
+        }
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: cpath is a NUL-terminated path valid for the call.
+        (unsafe { libc::faccessat(libc::AT_FDCWD, cpath.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
+            == 0)
+            .then_some(path)
+    }
+    // An explicit setting is authoritative, even if it is stale. Do not
+    // silently execute a different binary from PATH in that case.
+    if let Some(explicit) = cli.or(env) {
+        if explicit.as_os_str().is_empty() {
+            return None;
+        }
+        return executable(explicit);
+    }
+    std::env::split_paths(path?).find_map(|dir| executable(dir.join(executable_name)))
+}
+
+pub fn protect_child(cmd: &mut Command) {
+    let parent = std::process::id();
+    cmd.env_remove("PAPERTOY_MANAGED");
+    // SAFETY: Linux prctl and getppid use no allocations after fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent as i32 {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    Ready,
+    WaitingForOutput,
+}
+
+pub struct NativeRenderer {
+    child: OwnedChild,
+    status: io::PipeReader,
+    line: Vec<u8>,
+    label: &'static str,
+    pub output: DisplayTarget,
+}
+impl NativeRenderer {
+    pub fn start(
+        label: &'static str,
+        bin: &Path,
+        args: Vec<String>,
+        output: DisplayTarget,
+        stop: &AtomicBool,
+        mut guard: impl FnMut() -> io::Result<()>,
+        timeout: Duration,
+    ) -> io::Result<Option<Self>> {
+        let (status, writer) = io::pipe()?;
+        crate::validator::nonblocking(&status)?;
+        let fd = writer.as_raw_fd();
+        let mut cmd = Command::new(bin);
+        cmd.args(args).arg("--status-fd").arg(fd.to_string());
+        // SAFETY: only the child clears CLOEXEC on our pinned write end.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut check = || {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Quitting"));
+            }
+            guard()
+        };
+        check()?;
+        protect_child(&mut cmd);
+        let child = OwnedChild(cmd.stdin(Stdio::null()).spawn()?);
+        drop(writer);
+        let mut r = Self {
+            child,
+            status,
+            line: Vec::new(),
+            label,
+            output,
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            check()?;
+            if let Some(status) = r.event()? {
+                return Ok((status == Status::Ready).then_some(r));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{label} timed out before READY"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    #[cfg(test)]
+    pub fn pid(&self) -> u32 {
+        self.child.0.id()
+    }
+
+    pub fn event(&mut self) -> io::Result<Option<Status>> {
+        let exited = self.child.0.try_wait()?;
+        let eof = || {
+            io::Error::other(exited.map_or_else(
+                || format!("{} closed its status pipe", self.label),
+                |exit| format!("{} exited: {exit}", self.label),
+            ))
+        };
+        let mut byte = [0];
+        loop {
+            match self.status.read(&mut byte) {
+                Ok(0) => return Err(eof()),
+                Ok(_) => self.line.push(byte[0]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return if exited.is_some() {
+                        Err(eof())
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            if self.line.len() > 256 || byte[0] == b'\n' {
+                return match std::mem::take(&mut self.line).as_slice() {
+                    b"READY\n" if exited.is_none() => Ok(Some(Status::Ready)),
+                    b"READY\n" => Err(eof()),
+                    b"WAITING_FOR_OUTPUT\n" => Ok(Some(Status::WaitingForOutput)),
+                    line if line.starts_with(b"ERROR ") && line.ends_with(b"\n") => {
+                        let reason =
+                            std::str::from_utf8(&line[6..line.len() - 1])
+                                .ok()
+                                .filter(|reason| {
+                                    !reason.is_empty() && !reason.chars().any(char::is_control)
+                                });
+                        Err(io::Error::other(reason.map_or_else(
+                            || format!("Invalid {} status", self.label),
+                            |reason| format!("{}: {reason}", self.label),
+                        )))
+                    }
+                    _ => Err(io::Error::other(format!("Invalid {} status", self.label))),
+                };
+            }
+        }
+    }
+}

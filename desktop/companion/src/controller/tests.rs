@@ -3745,3 +3745,574 @@ fn interrupted_pipes_publication_replaces_the_confirmed_glsl_cue_without_confirm
     assert!(matches!(&job.1, Action::Apply(ShaderSource::Library(path), ..) if path == &source));
     assert!(c.work(job).unwrap().contains("Confirmed music"));
 }
+
+fn drop_fixture(root: &Path) -> Controller {
+    let mut c = quiet_fixture(root);
+    c.drop_renderer = Some(crate::drop::mock_binary(root));
+    c
+}
+
+fn drop_pid(root: &Path) -> PathBuf {
+    Path::new("/proc").join(fs::read_to_string(root.join("drop-pid")).unwrap())
+}
+
+#[test]
+fn failed_drop_handoff_restores_only_the_owned_revision() {
+    for peer_changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = drop_fixture(root);
+        c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+            .unwrap();
+        let saved = c.saved.clone().unwrap();
+        if peer_changed {
+            store::save_confirmed(&c.dir, Some(&saved), &crate::pipes::fixture()).unwrap();
+        }
+        let visible = store::load(&c.dir).unwrap();
+        let original = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+        fs::write(root.join("drop-error"), "").unwrap();
+        let err = c
+            .work(Job(2, Action::ApplyDrop(crate::drop::fixture()), 0))
+            .unwrap_err();
+        assert!(err.contains("BadPreset"), "{err}");
+        assert!(!original.exists() && !drop_pid(root).exists());
+        assert_eq!(store::load(&c.dir).unwrap(), visible);
+        if peer_changed {
+            assert!(
+                err.contains("no wallpaper was restarted") && c.renderer.is_none(),
+                "{err}"
+            );
+            c.work(Job(3, Action::Retry, 0)).unwrap();
+            assert!(c.renderer.is_none());
+        } else {
+            assert!(err.contains("Restored music"), "{err}");
+            assert_eq!(paper(&c).audio, AudioMode::Off);
+        }
+    }
+}
+
+#[test]
+fn drop_microphone_consent_is_nonblanking_and_consumed_on_start_and_failed_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = drop_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let original = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+    let mut profile = crate::drop::fixture();
+    let store::Engine::Drop { settings } = &mut profile.engine else {
+        unreachable!()
+    };
+    settings.audio = AudioMode::Microphone;
+    assert!(
+        c.work(Job(2, Action::ApplyDrop(profile.clone()), 0))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    assert!(original.exists() && !root.join("drop-pid").exists());
+    assert_eq!(
+        c.report(2, String::new(), false).microphone_prompt,
+        Some((2, AudioMode::Microphone, "MilkDrop on All Displays".into()))
+    );
+    c.work(Job(3, Action::CancelMicrophone, 0)).unwrap();
+    assert!(c.work(Job(4, Action::ConfirmMicrophone(2), 0)).is_err());
+    assert!(original.exists());
+    assert!(
+        c.work(Job(5, Action::ApplyDrop(profile.clone()), 0))
+            .is_err()
+    );
+    c.work(Job(6, Action::ConfirmMicrophone(5), 0)).unwrap();
+    let live = drop_pid(root);
+    assert!(!original.exists() && live.exists());
+    assert!(
+        fs::read_to_string(root.join("drop-args"))
+            .unwrap()
+            .contains("--audio\n--audio-source\nmic")
+    );
+    assert_eq!(
+        c.report(6, String::new(), false).running_audio,
+        Some(AudioMode::Microphone)
+    );
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
+    c.work(Job(7, Action::Pause, 0)).unwrap();
+    assert!(!live.exists());
+    assert!(
+        c.work(Job(8, Action::Resume, 0))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    assert!(!drop_pid(root).exists());
+    c.work(Job(9, Action::ConfirmMicrophone(8), 0)).unwrap();
+    let live = drop_pid(root);
+    fs::write(root.join("drop-error"), "").unwrap();
+    let err = c
+        .work(Job(10, Action::ApplyDrop(crate::drop::fixture()), 0))
+        .unwrap_err();
+    assert!(err.contains("Resume and confirm"), "{err}");
+    assert!(!live.exists() && !drop_pid(root).exists() && c.paused);
+    assert!(c.renderer.is_none() && c.microphone_prompt.is_none());
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
+}
+
+#[test]
+fn waiting_drop_handoff_keeps_previous_wallpaper_and_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = drop_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let saved = c.saved.clone();
+    fs::write(root.join("drop-wait"), "").unwrap();
+    let text = c
+        .work(Job(2, Action::ApplyDrop(crate::drop::fixture()), 0))
+        .unwrap();
+    assert!(
+        text.contains("Waiting for display") && text.contains("Restored music"),
+        "{text}"
+    );
+    assert!(c.retry && c.waiting.is_some() && c.renderer.as_ref().unwrap().papertoy().is_some());
+    assert!(!drop_pid(root).exists());
+    assert_eq!(store::load(&c.dir).unwrap(), saved);
+    fs::remove_file(root.join("drop-wait")).unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry, 0))
+            .unwrap()
+            .contains("Confirmed MilkDrop")
+    );
+}
+
+#[test]
+fn interrupted__replaces_the_confirmed_glsl_cue_without_confirming_playback() {
+    use crate::{
+        catalog::Listing,
+        settings::{Settings, Workspace, view},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = drop_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let source = root.join("music.glsl");
+    c.work(Job(2, Action::LoadDraft, 0)).unwrap();
+    let (jobs, incoming) = mpsc::sync_channel(2);
+    let mut ui = Settings {
+        profile_dir: c.dir.clone(),
+        generation: 2,
+        drop_renderer: c.drop_renderer.clone(),
+        worker: Some(jobs),
+        ..Default::default()
+    };
+    ui.refresh(Arc::new(Listing {
+        files: vec![source.clone()],
+        ..Default::default()
+    }));
+    ui.report(c.report(2, String::new(), false));
+    assert_eq!(ui.confirmed_shader.as_ref(), Some(&source));
+    ui.switch_workspace(Workspace::Drop);
+
+    let (entered, held) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let _hook = store::test_hooks::before_next_replace(&c.dir, move || {
+        entered.send(()).map_err(io::Error::other)?;
+        blocked
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)
+    });
+    let profile = crate::drop::fixture();
+    let result = std::thread::scope(|scope| {
+        let pending = profile.clone();
+        let apply = scope.spawn(|| c.work(Job(3, Action::ApplyDrop(pending), 0)));
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        let native = drop_pid(root);
+        fs::write(root.join("drop-lose-output"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while native.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped_before_publication = !native.exists();
+        release.send(()).unwrap();
+        assert!(stopped_before_publication);
+        apply.join().unwrap()
+    });
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("playback unconfirmed") && error.contains("Candidate is visible"),
+        "{error}"
+    );
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
+    let report = c.report(3, error, false);
+    assert_eq!(report.playback, Playback::Idle);
+    assert!(report.confirmed_apply.is_none() && report.saved_drop);
+    ui.generation = 3;
+    ui.report(report);
+    assert!(ui.confirmed_shader.is_none());
+    let mut rt = rune::Runtime::new(ui, view, (900., 650.), rune::Env::new(true, 1.));
+    rt.update(|ui, tx| {
+        ui.switch_workspace(Workspace::Local);
+        ui.apply(tx);
+    });
+    let job = incoming
+        .try_recv()
+        .expect("Local Apply must submit the Library file");
+    assert!(matches!(&job.1, Action::Apply(ShaderSource::Library(path), ..) if path == &source));
+    assert!(c.work(job).unwrap().contains("Confirmed music"));
+}
+
+fn drop_with_deck_b(path: &Path) -> ConfirmedProfile {
+    let mut profile = crate::drop::fixture();
+    let store::Engine::Drop { settings } = &mut profile.engine else {
+        unreachable!()
+    };
+    settings.deck_b = Some(path.to_str().unwrap().into());
+    profile
+}
+
+#[test]
+fn milkdrop_preflight_stop_survives_delayed_reports_and_stops_capture_during_save() {
+    use crate::settings::Settings;
+    for quiet in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = drop_fixture(root);
+        c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+            .unwrap();
+        let dir = c.dir.clone();
+        let deck = root.join("deck.milk");
+        fs::write(&deck, "").unwrap();
+        let mut profile = drop_with_deck_b(&deck);
+        let store::Engine::Drop { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        settings.audio = AudioMode::Microphone;
+        let (entered, held) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let _hook = store::test_hooks::before_next_replace(&dir, move || {
+            entered.send(()).map_err(io::Error::other)?;
+            blocked
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(io::Error::other)
+        });
+        let (jobs, rx) = mpsc::sync_channel(1);
+        let (report, reports) = mpsc::channel();
+        let mut ui = Settings {
+            worker: Some(jobs),
+            generation: 1,
+            ..Default::default()
+        };
+        ui.report(c.report(1, String::new(), false));
+        let worker = std::thread::spawn(move || {
+            c.run(rx, |r| {
+                let _ = report.send(r);
+            });
+        });
+        let next = || {
+            reports
+                .recv_timeout(Duration::from_secs(2))
+                .expect("controller report")
+        };
+        ui.send(Action::ApplyDrop(profile.clone()));
+        ui.report(next());
+        ui.send(Action::ConfirmMicrophone(2));
+        let preflight = next();
+        assert!(preflight.text.starts_with("Checking MilkDrop preset"));
+        ui.report(preflight);
+
+        // Keep the save progress queued while metadata completes, capture
+        // starts and the actual profile writer reaches its blocking call.
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        let live = drop_pid(root);
+        assert!(live.exists());
+        assert!(
+            fs::read_to_string(root.join("drop-args"))
+                .unwrap()
+                .contains("\n--audio\n--audio-source\nmic\n")
+        );
+        if quiet {
+            ui.toggle_quiet();
+        } else {
+            crate::tray::pause(&mut ui);
+        }
+
+        // Consume the queued save progress, but don't deliver it to Settings:
+        // the only stop authority Settings saw was the preflight report.
+        let saving = next();
+        assert_eq!(saving.running_audio, Some(AudioMode::Microphone));
+        let stopped = next();
+        assert!(stopped.save_progress && stopped.running_audio.is_none());
+        assert!(stopped.playback == Playback::Paused && !live.exists());
+        assert!(matches!(store::load(&dir), Err(StoreError::Busy)));
+        assert_eq!(ui.generation, 3, "stop must not be stranded in the inbox");
+        ui.report(stopped);
+        if quiet {
+            ui.report(next());
+            assert_eq!(ui.quiet, Quiet::On);
+        }
+        release.send(()).unwrap();
+        let settled = next();
+        assert!(settled.confirmed_apply.is_none() && settled.saved_drop);
+        assert!(settled.running_audio.is_none() && !live.exists());
+        assert_eq!(store::load(&dir).unwrap().unwrap().profile, profile);
+        drop(ui);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn milkdrop_stop_after_preflight_prevents_microphone_spawn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = drop_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Microphone, 100), 0))
+        .unwrap_err();
+    c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+    let old = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+    let saved = c.saved.clone();
+    let deck = root.join("deck.milk");
+    fs::write(&deck, "").unwrap();
+    let mut profile = drop_with_deck_b(&deck);
+    let store::Engine::Drop { settings } = &mut profile.engine else {
+        unreachable!()
+    };
+    settings.audio = AudioMode::Microphone;
+    c.work(Job(3, Action::ApplyDrop(profile), 0)).unwrap_err();
+    let mut preflight = None;
+    let text = c
+        .work_reporting(Job(4, Action::ConfirmMicrophone(3), 0), &mut |r| {
+            if r.text.starts_with("Checking MilkDrop preset") {
+                preflight = r.save_stop;
+            } else if r.text.starts_with("Microphone stopped. Starting MilkDrop") {
+                // Preflight is done and the old renderer is reaped, but the new
+                // child has not yet started. Use the original advertised slot.
+                assert!(preflight.take().unwrap().request(false));
+            }
+        })
+        .unwrap_err();
+    assert!(text.contains("cancelled") && preflight.is_none(), "{text}");
+    assert!(c.paused && c.renderer.is_none());
+    assert!(!old.exists() && !root.join("drop-pid").exists());
+    assert_eq!(store::load(&c.dir).unwrap(), saved);
+}
+
+#[test]
+fn pause_quiet_and_quit_stop_recording_while_milkdrop_metadata_is_blocked() {
+    use crate::settings::Settings;
+    for action in [Some(Action::Pause), Some(Action::SetQuiet(true)), None] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("mock-recorder"), "").unwrap();
+        let mut c = drop_fixture(root);
+        assert!(
+            c.work(Job(1, audio_apply(root, AudioMode::Microphone, 100), 0))
+                .is_err()
+        );
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        let dir = c.dir.clone();
+        let saved = fs::read(dir.join(store::PROFILE_FILENAME)).unwrap();
+        let processes = ["pid", "recorder-pid"]
+            .map(|file| Path::new("/proc").join(fs::read_to_string(root.join(file)).unwrap()));
+        let deck = root.join("stalled deck.milk");
+        fs::write(&deck, "").unwrap();
+        let (entered, held) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        c.before_preset_metadata = Some(Box::new(move |path| {
+            entered.send(path.to_path_buf()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(10));
+        }));
+        let (jobs, rx) = mpsc::sync_channel(1);
+        let (report, reports) = mpsc::channel();
+        let (token, quit_workers) = mpsc::channel();
+        let mut ui = Settings {
+            worker: Some(jobs),
+            quit_workers: Some(quit_workers),
+            stop: c.stop.clone(),
+            drop_renderer: c.drop_renderer.clone(),
+            generation: 2,
+            ..Default::default()
+        };
+        ui.report(c.report(2, String::new(), false));
+        let worker = std::thread::spawn(move || {
+            let _token = token;
+            c.run(rx, |r| {
+                let _ = report.send(r);
+            });
+        });
+        ui.send(Action::ApplyDrop(drop_with_deck_b(&deck)));
+        assert_eq!(held.recv_timeout(Duration::from_secs(5)).unwrap(), deck);
+        ui.report(reports.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(ui.save_stop.is_some());
+        assert_eq!(ui.live_microphone(), Some(AudioMode::Microphone));
+        assert!(processes.iter().all(|p| p.exists()));
+        let quitting = action.is_none();
+        let quiet = matches!(action, Some(Action::SetQuiet(true)));
+        let start = Instant::now();
+        match action {
+            Some(Action::Pause) => crate::tray::pause(&mut ui),
+            Some(Action::SetQuiet(true)) => ui.toggle_quiet(),
+            None => crate::quit(&mut ui),
+            _ => unreachable!(),
+        }
+        let stopped = reports
+            .recv_timeout(Duration::from_secs(2))
+            .expect("never wait for metadata to stop capture");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stop waited for the blocked metadata lookup"
+        );
+        assert!(stopped.running_audio.is_none());
+        assert!(processes.iter().all(|p| !p.exists()));
+        assert!(!root.join("drop-pid").exists());
+        assert_eq!(fs::read(dir.join(store::PROFILE_FILENAME)).unwrap(), saved);
+        if !quitting {
+            assert!(stopped.playback == Playback::Paused);
+            assert_eq!(stopped.quiet, if quiet { Quiet::On } else { Quiet::Off });
+            assert!(stopped.save_stop.is_none() && stopped.confirmed_apply.is_none());
+            ui.report(stopped);
+            assert!(ui.live_microphone().is_none());
+        }
+        drop(ui);
+        // The whole controller, not just playback, must finish before the
+        // detached kernel call gets a chance to return.
+        worker.join().unwrap();
+        release.send(()).unwrap();
+    }
+}
+
+#[test]
+fn milkdrop_preflight_timeout_and_validation_failure_keep_recording_and_allow_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = drop_fixture(root);
+    c.work(Job(1, audio_apply(root, AudioMode::Microphone, 100), 0))
+        .unwrap_err();
+    c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+    let original = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+    let saved = c.saved.clone();
+    let deck = root.join("missing.milk");
+    let profile = drop_with_deck_b(&deck);
+    let (release, blocked) = mpsc::channel();
+    c.before_preset_metadata = Some(Box::new(move |_| {
+        let _ = blocked.recv_timeout(Duration::from_secs(10));
+    }));
+    let start = Instant::now();
+    let apply = |c: &mut Controller, id| c.work(Job(id, Action::ApplyDrop(profile.clone()), 0));
+    assert!(
+        apply(&mut c, 3)
+            .unwrap_err()
+            .contains("preset check timed out")
+    );
+    assert!(start.elapsed() < PRESET_PREFLIGHT_TIMEOUT + Duration::from_secs(2));
+    assert!(
+        apply(&mut c, 4)
+            .unwrap_err()
+            .contains("earlier MilkDrop preset check")
+    );
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !c.preset_preflight.as_ref().unwrap().is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(apply(&mut c, 5).unwrap_err().contains("Cannot read"));
+    assert!(original.exists() && !root.join("drop-pid").exists());
+    assert_eq!(paper(&c).audio, AudioMode::Microphone);
+    assert_eq!(store::load(&c.dir).unwrap(), saved);
+    fs::write(&deck, "").unwrap();
+    assert!(apply(&mut c, 6).unwrap().contains("Confirmed MilkDrop"));
+    assert!(!original.exists() && drop_pid(root).exists());
+}
+
+#[test]
+fn late_pause_report_clears_the_shader_and_snapshot_after_a_drop_save() {
+    check_drop_saved_engine_report(false);
+}
+
+#[test]
+fn resume_of_peer_written_drop_clears_the_shader_and_snapshot_without_restoring_the_draft() {
+    check_drop_saved_engine_report(true);
+}
+
+fn check_drop_saved_engine_report(peer_resume: bool) {
+    use crate::{
+        catalog::Listing,
+        settings::{Settings, Workspace},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = drop_fixture(root);
+    c.work(Job(1, bundle_apply(root, AudioMode::Off), 0))
+        .unwrap();
+    let (jobs, incoming) = mpsc::sync_channel(1);
+    let source = root.join("Audio.ptbundle");
+    let mut ui = Settings {
+        profile_dir: c.dir.clone(),
+        generation: 2,
+        drop_renderer: c.drop_renderer.clone(),
+        worker: Some(jobs),
+        ..Default::default()
+    };
+    ui.refresh(Arc::new(Listing {
+        files: vec![source.clone()],
+        ..Default::default()
+    }));
+    c.work(Job(2, Action::LoadDraft, 0)).unwrap();
+    ui.report(c.report(2, String::new(), false));
+    assert_eq!(ui.confirmed_shader.as_ref(), Some(&source));
+    assert!(ui.confirmed_bundle.is_some());
+
+    let mut profile = crate::drop::fixture();
+    if peer_resume {
+        // Resume should read the new saved engine but keep the current UI
+        // workspace and local selection as a library draft.
+        ui.send(Action::Pause);
+        let text = c.work(incoming.try_recv().unwrap()).unwrap();
+        ui.report(c.report(3, text, false));
+        store::save_confirmed(&c.dir, c.saved.as_ref(), &profile).unwrap();
+        ui.send(Action::Resume);
+        let text = c.work(incoming.try_recv().unwrap()).unwrap();
+        let resumed = c.report(4, text, false);
+        assert!(resumed.restored_drop.is_none());
+        assert!(resumed.playback == Playback::Running);
+        ui.report(resumed);
+        assert!(ui.workspace == Workspace::Local);
+    } else {
+        ui.switch_workspace(Workspace::Drop);
+        let store::Engine::Drop { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        settings.audio = AudioMode::Microphone;
+        ui.send(Action::ApplyDrop(profile.clone()));
+        let text = c.work(incoming.try_recv().unwrap()).unwrap_err();
+        ui.report(c.report(3, text, false));
+        ui.send(Action::ConfirmMicrophone(3));
+        let text = c
+            .work_reporting(incoming.try_recv().unwrap(), &mut |r| ui.report(r))
+            .unwrap();
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
+        assert!(ui.save_stop.is_some() && ui.confirmed_bundle.is_some());
+        let completed = c.report(4, text, false);
+        ui.send(Action::Pause);
+        let pause = incoming.try_recv().unwrap();
+        assert!(matches!(pause, Job(5, Action::Pause, 0)));
+        ui.report(completed); // Superseded by the queued Pause.
+        let text = c.work(pause).unwrap();
+        ui.report(c.report(5, text, false));
+        assert!(ui.playback == Playback::Paused);
+    }
+    assert!(ui.confirmed_shader.is_none() && ui.confirmed_bundle.is_none());
+    let mut rt = rune::Runtime::new(
+        ui,
+        crate::settings::view,
+        (900., 650.),
+        rune::Env::new(true, 1.),
+    );
+    rt.update(|ui, tx| {
+        ui.switch_workspace(Workspace::Local);
+        assert_eq!(ui.selected(), Some(&source));
+        ui.apply(tx);
+    });
+    let apply = incoming
+        .try_recv()
+        .expect("Local Apply must use the library file");
+    assert!(matches!(&apply.1, Action::Apply(ShaderSource::Library(path), ..) if path == &source));
+    assert!(c.work(apply).unwrap().contains("Confirmed Audio"));
+}
