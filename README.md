@@ -44,6 +44,10 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
 - **Audio-reactive playback:** Choose **Off**, **System playback**,
   **Microphone**, or **System + Microphone** with ephemeral microphone
   authorization, global defaults, strength controls, and per-item overrides.
+  While **System playback** wallpaper is running, opt in to **Live desktop
+  meter** under **Shader & Audio** to see bass, mid, treble, and kick levels.
+  The meter is off by default, uses the renderer's existing capture, and
+  stops polling when you hide Settings or collapse the fold.
 - **Independent Wallpaper, Screensaver, and Lock Screen still:** Set a separate
   shader and render budget for idle screensavers, toggle screensaver admission
   on or off from Settings or the tray without touching wallpaper playback, and

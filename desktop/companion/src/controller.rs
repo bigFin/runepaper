@@ -2,15 +2,17 @@
 #[cfg(test)]
 mod tests;
 use crate::{
+    live_meter::{Demand, Ticket},
     playback_gate::PlaybackGate,
     recovery::{self, Intent},
     screensaver::{self, ScreensaverState},
-    wire::{self, OwnedRenderer, Renderer},
+    wire::{self, MeterOp, MeterReply, OwnedRenderer, Renderer},
 };
 use papertoy_profile_store::{
     self as store, AudioControls, AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget,
     OutputOverrides, RenderPreferences, SavedProfile, StoreError,
 };
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -23,6 +25,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const QUIET_POLL: Duration = Duration::from_millis(150);
+const METER_INTERVAL: Duration = Duration::from_millis(200);
+const METER_REVOCATION_POLL: Duration = Duration::from_millis(20);
+const METER_QUIET_POLL: Duration = Duration::from_millis(10);
 const SAVE_POLL: Duration = Duration::from_millis(25);
 const PRESET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -64,6 +69,47 @@ pub enum Action {
     Retry,
 }
 pub struct Job(pub u64, pub Action, pub u64);
+impl Job {
+    fn stops_playback(&self, quiet_epoch: u64) -> bool {
+        matches!(self.1, Action::Pause)
+            || (matches!(self.1, Action::SetQuiet(true)) && self.2 == quiet_epoch)
+    }
+}
+
+struct Inbox {
+    incoming: Receiver<Job>,
+    ready: VecDeque<Job>,
+}
+impl Inbox {
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Job, RecvTimeoutError> {
+        self.ready
+            .pop_front()
+            .map_or_else(|| self.incoming.recv_timeout(timeout), Ok)
+    }
+
+    // The meter is the sole pipe owner, so check for an urgent stop while
+    // polling I/O. Retain every job in FIFO order for the regular loop.
+    fn stop_pending(&mut self, quiet_epoch: u64) -> bool {
+        if self.ready.iter().any(|job| job.stops_playback(quiet_epoch)) {
+            return true;
+        }
+        // Bound work per pipe poll. The UI inbox holds at most two jobs.
+        for _ in 0..2 {
+            match self.incoming.try_recv() {
+                Ok(job) => {
+                    let urgent = job.stops_playback(quiet_epoch);
+                    self.ready.push_back(job);
+                    if urgent {
+                        return true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return self.ready.is_empty(),
+            }
+        }
+        false
+    }
+}
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Playback {
     #[default]
@@ -179,6 +225,7 @@ pub struct Report {
     pub save_stop: Option<SaveStop>,
     pub microphone_prompt: Option<(u64, AudioMode, String)>,
     pub running_audio: Option<AudioMode>,
+    pub meter_renderer: Option<u64>,
     pub id: u64,
     pub text: String,
     pub screensaver: bool,
@@ -280,6 +327,9 @@ pub struct Controller {
     dir: PathBuf,
     stop: Arc<AtomicBool>,
     renderer: Option<OwnedRenderer>,
+    meter: Demand,
+    meter_enabled: Option<Ticket>,
+    next_meter_sample: Instant,
     renderer_matches_saved: bool,
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
@@ -400,6 +450,9 @@ impl Controller {
             dir,
             stop,
             renderer: None,
+            meter: Demand::default(),
+            meter_enabled: None,
+            next_meter_sample: Instant::now(),
             renderer_matches_saved: false,
             pipes_renderer: None,
             drop_renderer: None,
@@ -428,6 +481,157 @@ impl Controller {
     }
     pub fn quiet(&self) -> Quiet {
         self.quiet.state
+    }
+    pub fn meter_demand(&self) -> Demand {
+        self.meter.clone()
+    }
+    fn meter_renderer(&self) -> Option<u64> {
+        if self.paused || self.quiet().blocks_playback() {
+            return None;
+        }
+        self.renderer.as_ref()?.papertoy()?.meter_identity()
+    }
+    fn take_renderer(&mut self) -> Option<OwnedRenderer> {
+        let enabled = self.meter_enabled.take().is_some();
+        if let Some(renderer) = self.renderer.as_mut().and_then(OwnedRenderer::papertoy_mut)
+            && let Some(id) = renderer.meter_identity()
+        {
+            self.meter.retire(id);
+            if enabled {
+                renderer.disable_meter_on_close();
+            }
+        }
+        self.next_meter_sample = Instant::now();
+        self.renderer.take()
+    }
+    fn meter_ticket(&self) -> Option<Ticket> {
+        self.meter_renderer()
+            .and_then(|renderer| self.meter.ticket(renderer))
+    }
+    fn meter_wait(&self) -> Duration {
+        let desired = self.meter_ticket();
+        if self.meter_enabled.is_some() && self.meter_enabled != desired {
+            return Duration::ZERO;
+        }
+        if desired.is_some() {
+            return self
+                .next_meter_sample
+                .saturating_duration_since(Instant::now())
+                .min(METER_REVOCATION_POLL);
+        }
+        QUIET_POLL
+    }
+    fn meter_exchange(
+        &mut self,
+        op: MeterOp,
+        inbox: &mut Inbox,
+    ) -> Result<Option<MeterReply>, String> {
+        let epoch = self.quiet.epoch;
+        let mut next_quiet = Instant::now();
+        let mut current = || {
+            if inbox.stop_pending(epoch) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "playback stop pending",
+                ));
+            }
+            let now = Instant::now();
+            if now >= next_quiet {
+                self.quiet.refresh(&self.dir, true);
+                next_quiet = now + METER_QUIET_POLL;
+            }
+            if self.quiet.epoch != epoch || self.quiet.state.blocks_playback() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Quiet mode changed",
+                ));
+            }
+            Ok(())
+        };
+        let renderer = self
+            .renderer
+            .as_mut()
+            .and_then(OwnedRenderer::papertoy_mut)
+            .unwrap();
+        let reply = renderer.meter(op, &mut current);
+        if reply
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+        {
+            if renderer.meter_aborted() {
+                // The pipe is closed and the group has already been killed.
+                // Keep ownership until the stop action settles so Pause still
+                // sees the renderer and Quiet records a paused wallpaper.
+                self.meter.retire(renderer.meter_identity().unwrap());
+                self.meter_enabled = None;
+            }
+            return Ok(None);
+        }
+        match reply {
+            Ok(MeterReply::OutputLost) => Err(self.output_lost()),
+            Ok(reply) => Ok(Some(reply)),
+            Err(e) => Err(self.lost(e)),
+        }
+    }
+    fn disable_meter(&mut self, inbox: &mut Inbox) -> Result<(), String> {
+        if self.meter_enabled.is_some() && self.meter_exchange(MeterOp::Disable, inbox)?.is_some() {
+            self.meter_enabled = None;
+        }
+        Ok(())
+    }
+    fn idle_meter(&mut self, inbox: &mut Inbox) -> Option<(String, bool)> {
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let ticket = self.meter_ticket();
+        let now = Instant::now();
+        let op = if self.meter_enabled.is_some() && self.meter_enabled != ticket {
+            MeterOp::Disable
+        } else if ticket.is_none() || now < self.next_meter_sample {
+            return None;
+        } else if self.meter_enabled.is_none() {
+            MeterOp::Enable
+        } else {
+            self.next_meter_sample = now + METER_INTERVAL;
+            MeterOp::Sample
+        };
+        if let Some(text) = self.refresh_quiet() {
+            return Some((text, true));
+        }
+        if op != MeterOp::Disable && ticket != self.meter_ticket() {
+            return None;
+        }
+        let reply = self.meter_exchange(op, inbox);
+        if let Some(text) = self.refresh_quiet() {
+            return Some((text, true));
+        }
+        match reply {
+            Ok(None) => (),
+            Ok(Some(reply)) => match reply {
+                MeterReply::Ack => {
+                    self.meter_enabled = if op == MeterOp::Enable { ticket } else { None }
+                }
+                MeterReply::Data([_, bass, mid, treble, kick, ..]) => {
+                    self.meter
+                        .publish(ticket.unwrap(), [bass, mid, treble, kick]);
+                }
+                MeterReply::Unavailable => {
+                    self.meter.publish(ticket.unwrap(), [0; 4]);
+                    // Unavailable is not a broken pipe. Disable now, and probe
+                    // again on the next cadence while visible so capture can recover.
+                    let disabled = self.disable_meter(inbox);
+                    if let Some(text) = self.reconcile_quiet() {
+                        return Some((text, true));
+                    }
+                    if let Err(text) = disabled {
+                        return Some((text, false));
+                    }
+                }
+                MeterReply::OutputLost => unreachable!("meter_exchange handles output loss"),
+            },
+            Err(text) => return Some((text, false)),
+        }
+        None
     }
     pub fn manual_screensaver(&self) -> screensaver::Manual {
         self.manual_screensaver.clone()
@@ -483,7 +687,7 @@ impl Controller {
     fn blocked_by_witness(&mut self, why: impl std::fmt::Display) -> String {
         // A rejected witness revokes our own playback. Ordinary I/O failure
         // without a witness does not revoke a renderer already authorized.
-        if self.renderer.take().is_some() && self.saved.is_some() {
+        if self.take_renderer().is_some() && self.saved.is_some() {
             self.paused = true;
         }
         self.needs_inspection(why)
@@ -613,7 +817,7 @@ impl Controller {
         self.microphone_prompt = None;
         // A different Off record can mean we missed a whole On/Off cycle.
         // Don't keep an old renderer or allow Retry to replay anything parked.
-        if self.renderer.take().is_some() && self.saved.is_some() {
+        if self.take_renderer().is_some() && self.saved.is_some() {
             self.paused = true;
         }
         self.waiting = None;
@@ -685,7 +889,7 @@ impl Controller {
         self.retry = false;
         let Some(saved) = saved else {
             self.paused = false;
-            self.renderer.take();
+            self.take_renderer();
             if required {
                 return Err(
                     "No saved wallpaper. Choose a shader and Apply wallpaper first.".into(),
@@ -829,7 +1033,7 @@ impl Controller {
                 self.submit(&gate, id, Submission::Confirmed(candidate), emit)
             }
             Action::Pause => {
-                if self.renderer.take().is_none() {
+                if self.take_renderer().is_none() {
                     return Err("No running wallpaper to pause.".into());
                 }
                 self.paused = true;
@@ -1044,7 +1248,7 @@ impl Controller {
     }
     fn lost(&mut self, why: impl std::fmt::Display) -> String {
         self.microphone_prompt = None;
-        self.renderer.take();
+        self.take_renderer();
         self.retry = true;
         format!("Renderer stopped: {why}.")
     }
@@ -1058,7 +1262,7 @@ impl Controller {
     }
     fn output_lost(&mut self) -> String {
         self.microphone_prompt = None;
-        let r = self.renderer.take().expect("owned renderer reported loss");
+        let r = self.take_renderer().expect("owned renderer reported loss");
         // Never replay an interrupted trial. Retry reads whichever revision
         // actually made it to disk, even if loss interrupted FINALIZE.
         self.waiting = None;
@@ -1105,7 +1309,7 @@ impl Controller {
         // On paths that never reached save settlement, close the slot here.
         // Honor an accepted stop even if validation failed or startup lost its output.
         if let Some(quiet) = drop_stop.and_then(|stop| stop.take(true)) {
-            let was_running = self.renderer.take().is_some();
+            let was_running = self.take_renderer().is_some();
             self.paused |= was_running || (may_restore && self.saved.is_some());
             self.waiting = None;
             self.retry = false;
@@ -1205,7 +1409,7 @@ impl Controller {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let closing = finished || worker.is_err() || remaining.is_zero();
             if self.stop.load(Ordering::Acquire) {
-                self.renderer.take();
+                self.take_renderer();
                 break Err("Quitting; playback stopped.".into());
             }
             if stop.requested() {
@@ -1289,7 +1493,7 @@ impl Controller {
         let mut revoked = None;
         let mut observe = |closing: bool| -> Result<(), String> {
             if self.stop.load(Ordering::Acquire) {
-                self.renderer.take();
+                self.take_renderer();
                 // A blocked fsync cannot be cancelled by a thread. On shutdown
                 // only, leave it to settle or die with the process. No more jobs
                 // run here; the writer still holds the playback gate.
@@ -1368,7 +1572,7 @@ impl Controller {
     }
 
     fn reconcile_stopped_save(&mut self, c: &Candidate, settlement: SaveSettlement<i64>) -> String {
-        self.renderer.take();
+        self.take_renderer();
         self.waiting = None;
         let next_revision = c.expected.as_ref().map_or(0, |s| s.revision).checked_add(1);
         let (status, allow_prior, candidate_revision) = match settlement.result {
@@ -1542,7 +1746,7 @@ impl Controller {
             } else if plan == ApplyPlan::StartOrReplace {
                 self.check_quiet_transaction()?;
                 // Never overlap surfaces or restart after a rejected live trial.
-                *may_restore = self.renderer.take().is_some_and(|r| {
+                *may_restore = self.take_renderer().is_some_and(|r| {
                     r.papertoy().is_none_or(|r| {
                         r.brightness != shader.brightness || r.version != shader.version()
                     })
@@ -1566,7 +1770,10 @@ impl Controller {
                 if op == wire::RESOURCE_LIMIT {
                     return Err(self.lost(wire::LIMIT_HINT));
                 }
-                if !matches!(op, wire::READY | wire::READY_PARAMS) {
+                if !matches!(
+                    op,
+                    wire::READY | wire::READY_PARAMS | wire::READY_PARAMS_METER
+                ) {
                     return Err(self.lost("unexpected startup reply"));
                 }
                 self.renderer = Some(OwnedRenderer::PaperToy(r));
@@ -1602,7 +1809,7 @@ impl Controller {
             };
             check_stop().map_err(|e| e.to_string())?;
             // Reap the old child first, including any active microphone stream.
-            let previous = self.renderer.take();
+            let previous = self.take_renderer();
             let stopped_microphone = previous
                 .as_ref()
                 .and_then(OwnedRenderer::audio)
@@ -1730,7 +1937,7 @@ impl Controller {
                 if trial {
                     self.decide(3, id, wire::ROLLED_BACK)?;
                 } else if plan == ApplyPlan::StartOrReplace {
-                    self.renderer.take();
+                    self.take_renderer();
                 }
                 if previous_intent.is_none()
                     && let Err(e) = intent.retire(gate.directory())
@@ -1800,6 +2007,7 @@ impl Controller {
             save_stop: None,
             microphone_prompt,
             running_audio: self.renderer.as_ref().and_then(OwnedRenderer::audio),
+            meter_renderer: self.meter_renderer(),
             id,
             text,
             saved_drop: self
@@ -1830,7 +2038,12 @@ impl Controller {
         }
     }
     pub fn run(mut self, inbox: Receiver<Job>, mut emit: impl FnMut(Report)) {
+        let mut inbox = Inbox {
+            incoming: inbox,
+            ready: VecDeque::new(),
+        };
         let mut id = 0;
+        let mut next_watch = Instant::now() + QUIET_POLL;
         while !self.stop.load(Ordering::Acquire) {
             if let Some(text) = self.manual_screensaver.poll() {
                 emit(Report {
@@ -1839,7 +2052,30 @@ impl Controller {
                     ..Default::default()
                 });
             }
-            let text = match inbox.recv_timeout(QUIET_POLL) {
+            let job = inbox.recv_timeout(
+                self.meter_wait()
+                    .min(next_watch.saturating_duration_since(Instant::now())),
+            );
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            if job
+                .as_ref()
+                .is_ok_and(|job| !job.stops_playback(self.quiet.epoch))
+            {
+                // Never leave an enabled stream across a trial or a blocking
+                // save, even if visibility changes while the job is running.
+                let disabled = self.disable_meter(&mut inbox);
+                if let Some(text) = self.reconcile_quiet() {
+                    emit(self.report(id, text, true));
+                } else if let Err(text) = disabled {
+                    emit(self.report(id, text, false));
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            let text = match job {
                 Ok(Job(_, Action::StartScreensaverNow(outputs), quiet_epoch)) => {
                     if let Some(text) = self.refresh_quiet() {
                         emit(self.report(id, text, true));
@@ -1881,31 +2117,59 @@ impl Controller {
                 }
                 Ok(job) => {
                     id = job.0;
-                    self.work_reporting(job, &mut emit).unwrap_or_else(|e| e)
+                    let result = self.work_reporting(job, &mut emit).unwrap_or_else(|e| e);
+                    // Quiet persistence can fail, but an interrupted renderer
+                    // cannot be revived or reported as running in that case.
+                    if self
+                        .renderer
+                        .as_ref()
+                        .and_then(OwnedRenderer::papertoy)
+                        .is_some_and(Renderer::meter_aborted)
+                    {
+                        self.take_renderer();
+                        self.paused = self.saved.is_some();
+                    }
+                    result
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if self.refresh_screensaver_enabled() {
-                        emit(Report {
-                            screensaver_enabled: Some(self.screensaver_enabled()),
-                            ..Default::default()
-                        });
-                    }
-                    if let Some(text) = self.refresh_quiet() {
-                        emit(self.report(id, text, true));
-                        continue;
-                    }
-                    let loss = self
-                        .renderer
-                        .as_mut()
-                        .map(|r| r.poll_output_lost(&mut self.quiet.guard(&self.dir)));
-                    if let Some(text) = self.reconcile_quiet() {
-                        emit(self.report(id, text, true));
-                        continue;
-                    }
-                    match loss {
-                        Some(Ok(true)) => self.output_lost(),
-                        Some(Err(e)) => self.lost(e),
-                        _ => continue,
+                    let loss = if Instant::now() >= next_watch {
+                        next_watch = Instant::now() + QUIET_POLL;
+                        if self.refresh_screensaver_enabled() {
+                            emit(Report {
+                                screensaver_enabled: Some(self.screensaver_enabled()),
+                                ..Default::default()
+                            });
+                        }
+                        if let Some(text) = self.refresh_quiet() {
+                            emit(self.report(id, text, true));
+                            continue;
+                        }
+                        let loss = self
+                            .renderer
+                            .as_mut()
+                            .map(|r| r.poll_output_lost(&mut self.quiet.guard(&self.dir)));
+                        if let Some(text) = self.reconcile_quiet() {
+                            emit(self.report(id, text, true));
+                            continue;
+                        }
+                        match loss {
+                            Some(Ok(true)) => Some(self.output_lost()),
+                            Some(Err(e)) => Some(self.lost(e)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match loss
+                        .map(|text| (text, false))
+                        .or_else(|| self.idle_meter(&mut inbox))
+                    {
+                        Some((text, true)) => {
+                            emit(self.report(id, text, true));
+                            continue;
+                        }
+                        Some((text, false)) => text,
+                        None => continue,
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1917,6 +2181,7 @@ impl Controller {
             };
             emit(self.report(id, text, false));
         }
+        self.take_renderer();
         self.manual_screensaver.shutdown();
     }
 }

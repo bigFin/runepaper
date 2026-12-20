@@ -13,6 +13,7 @@ mod editor;
 mod emblem;
 mod file_browser;
 mod folders;
+mod live_meter;
 mod live_preview;
 mod lock_export;
 mod lock_still;
@@ -147,13 +148,14 @@ fn parse_options(
 
 fn quit(s: &mut Settings) {
     s.lock_export.cancel();
+    s.set_meter_window_visible(false);
     s.stop.store(true, Ordering::Release);
     s.manual_screensaver.shutdown();
     s.worker.take();
     s.validator.take();
     s.emblem.take();
     s.tray.take();
-    if s.pipes_renderer.is_some() || s.drop_renderer.is_some() {
+    if s.pipes_renderer.is_some() || s.drop_renderer.is_some() || s.meter_renderer.is_some() {
         s.reset_preview();
         // Rune exits directly after this callback. Wait for both the wallpaper
         // and preview owners to reap their children, with one shared deadline.
@@ -252,6 +254,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (transactions_alive, quit_workers) = std::sync::mpsc::channel();
     let validator_alive = transactions_alive.clone();
     let manual_screensaver = owned.manual_screensaver();
+    let live_meter = owned.meter_demand();
     let quiet = owned.quiet();
     let screensaver_enabled = owned.screensaver_enabled();
     // Let an Apply follow microphone cancellation without a UI round trip.
@@ -288,6 +291,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .ok()
                 .map(|p| rune::Pixels::from_rgba(p.width(), p.height(), p.into_raw())),
             worker: Some(tx),
+            live_meter,
             validator: Some(validate_tx),
             preview_enabled,
             quiet,
@@ -336,6 +340,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     })
     .keep_running()
     .release_gpu_when_closed()
+    .on_visibility(|s, visible, tx| {
+        s.set_meter_window_visible(visible);
+        tx.live_only();
+    })
     .on_close(|s, _| {
         s.lock_export.cancel();
         s.editor.invalidate();
@@ -368,9 +376,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = app.on_ready(move |_| {
         let file_browser = lookup.clone();
-        lookup.update(move |s, _| {
+        lookup.update(move |s, tx| {
             s.folders.set_file_browser_handle(file_browser);
             s.ready();
+            s.set_meter_window_visible(tx.window_visible());
         });
     });
     let icon = tray::create(app.handle(), quiet, screensaver_enabled);

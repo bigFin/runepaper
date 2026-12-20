@@ -11,15 +11,36 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
+const METER_TIMEOUT: Duration = Duration::from_millis(100);
+pub const METER_NAMESPACE: u64 = 1 << 63;
 const LOG_BYTES: usize = 4096;
 pub const READY: u8 = 0x80;
 pub const READY_PARAMS: u8 = 0x84;
 pub const PARAMS_PREPARED: u8 = 0x85;
+pub const READY_PARAMS_METER: u8 = 0x86;
+const METER_ACK: u8 = 0x87;
+const METER_DATA: u8 = 0x88;
+const METER_UNAVAILABLE: u8 = 0x89;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MeterOp {
+    Enable = 0x06,
+    Sample = 0x07,
+    Disable = 0x08,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MeterReply {
+    Ack,
+    Data([u8; 8]),
+    Unavailable,
+    OutputLost,
+}
 pub const OP_SET_PARAMS: u8 = 0x04;
 pub const OP_APPLY_WITH_PARAMS: u8 = 0x05;
 pub const INVALID_PARAMS: u8 = 0x97;
@@ -260,6 +281,10 @@ impl OwnedRenderer {
 
 pub struct Renderer {
     pub supports_params: bool,
+    pub supports_meter: bool,
+    meter_identity: u64,
+    meter_id: u64,
+    meter_broken: bool,
     pub content_id: ContentId,
     pub version: u8,
     pub brightness: u8,
@@ -448,6 +473,7 @@ impl Renderer {
             .process_group(0)
             .env("PAPERTOY_MANAGED", "1")
             .env("PAPERTOY_MANAGED_PARAMS", "1")
+            .env("PAPERTOY_MANAGED_METER", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -481,6 +507,10 @@ impl Renderer {
         let mut err = child.stderr.take().unwrap();
         let mut r = Self {
             supports_params: false,
+            supports_meter: false,
+            meter_identity: 0,
+            meter_id: METER_NAMESPACE - 1,
+            meter_broken: false,
             content_id: shader.content_id(),
             version: shader.version(),
             brightness: shader.brightness,
@@ -528,8 +558,17 @@ impl Renderer {
                     io::Error::other(format!("{e}. {reason}"))
                 }
             })?;
-        r.supports_params = op == READY_PARAMS;
+        r.supports_params = matches!(op, READY_PARAMS | READY_PARAMS_METER);
+        r.supports_meter = op == READY_PARAMS_METER;
+        if r.supports_meter {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            r.meter_identity = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
         Ok((r, op))
+    }
+    pub fn meter_identity(&self) -> Option<u64> {
+        (self.supports_meter && self.audio == AudioMode::SystemPlayback)
+            .then_some(self.meter_identity)
     }
     pub fn detail(&self) -> String {
         String::from_utf8_lossy(&self.log.lock().unwrap())
@@ -607,7 +646,7 @@ impl Renderer {
             }
             _ => false,
         };
-        if id == 0 || !valid {
+        if id == 0 || id >= METER_NAMESPACE || !valid || self.meter_broken {
             return Err(io::Error::other("invalid renderer request"));
         }
         for part in [&header(self.version, op, id, bytes.len() as u32)[..], bytes] {
@@ -619,6 +658,7 @@ impl Renderer {
                 (self.tx.as_ref().unwrap().as_raw_fd(), libc::POLLOUT),
                 |n| self.tx.as_mut().unwrap().write(&part[n..]),
             ) {
+                self.meter_broken = true;
                 // Output loss can race writing even the request header. A
                 // broken pipe alone is not evidence that the output went away.
                 if e.kind() == io::ErrorKind::BrokenPipe && self.poll_output_lost(quiet_current)? {
@@ -627,7 +667,145 @@ impl Renderer {
                 return Err(e);
             }
         }
-        self.receive(id, deadline, quiet_current)
+        let result = self.receive(id, deadline, quiet_current);
+        self.meter_broken |= result.is_err();
+        result
+    }
+    pub fn meter(
+        &mut self,
+        op: MeterOp,
+        current: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<MeterReply> {
+        if self.meter_identity().is_none() || self.meter_broken {
+            return Err(io::Error::other("desktop meter is not negotiated"));
+        }
+        let id = self
+            .meter_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("meter IDs exhausted"))?;
+        self.meter_id = id;
+        let stop = self.stop.clone();
+        let mut guard = || {
+            if stop.load(Ordering::Acquire) {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "quitting"))
+            } else {
+                current()
+            }
+        };
+        let mut sent = false;
+        let result = self.meter_exchange(
+            op,
+            id,
+            Instant::now() + METER_TIMEOUT,
+            &mut guard,
+            &mut sent,
+        );
+        // Recheck before returning even a complete frame or timeout: a stop
+        // may have arrived between the last guard and the pipe read.
+        let result = guard().and(result);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+        {
+            if sent || self.meter_broken {
+                // The child may be wedged inside this command. Neither a Disable
+                // round trip nor the usual EOF courtesy period is safe here.
+                self.meter_broken = true;
+                self.tx.take();
+                self.kill_group();
+            }
+            // A stop noticed before any byte was written leaves a healthy
+            // pipe eligible for the final one-way Disable.
+        } else {
+            self.meter_broken |= !matches!(
+                result,
+                Ok(MeterReply::Ack | MeterReply::Data(_) | MeterReply::Unavailable)
+            );
+        }
+        result
+    }
+    pub fn meter_aborted(&self) -> bool {
+        self.tx.is_none()
+    }
+    /// Send at most one Disable frame on a healthy pipe that is about to close.
+    /// The controller calls this only after a completed exchange with the meter
+    /// still enabled. The nonblocking 16-byte write fits in PIPE_BUF; a full
+    /// pipe is fine. Never poll, retry, or read its ACK.
+    pub fn disable_meter_on_close(&mut self) {
+        if self.meter_broken || self.meter_identity().is_none() {
+            return;
+        }
+        // The caller must retire this pipe even if the write fails: an ACK
+        // could otherwise be mistaken for the reply to a later transaction.
+        self.meter_broken = true;
+        if let Some(tx) = self.tx.as_mut()
+            && let Some(id) = self.meter_id.checked_add(1)
+        {
+            self.meter_id = id;
+            let _ = tx.write(&header(self.version, MeterOp::Disable as u8, id, 0));
+        }
+    }
+    fn meter_exchange(
+        &mut self,
+        op: MeterOp,
+        id: u64,
+        deadline: Instant,
+        guard: &mut dyn FnMut() -> io::Result<()>,
+        sent: &mut bool,
+    ) -> io::Result<MeterReply> {
+        let stop = &self.stop;
+        let request = header(self.version, op as u8, id, 0);
+        let tx = self.tx.as_mut().unwrap();
+        if let Err(e) = transfer(
+            deadline,
+            stop,
+            guard,
+            16,
+            (tx.as_raw_fd(), libc::POLLOUT),
+            |n| {
+                let written = tx.write(&request[n..])?;
+                *sent |= written != 0;
+                Ok(written)
+            },
+        ) {
+            if e.kind() == io::ErrorKind::BrokenPipe && self.poll_output_lost(guard)? {
+                return Ok(MeterReply::OutputLost);
+            }
+            return Err(e);
+        }
+        let mut h = [0; 16];
+        let pipe = (self.rx.as_raw_fd(), libc::POLLIN);
+        transfer(deadline, stop, guard, h.len(), pipe, |n| {
+            self.rx.read(&mut h[n..])
+        })?;
+        if h == header(self.version, loss(self.version), 0, 0) {
+            self.wait_absent(guard)?;
+            return Ok(MeterReply::OutputLost);
+        }
+        let reply = match op {
+            MeterOp::Enable | MeterOp::Disable if h == header(self.version, METER_ACK, id, 0) => {
+                MeterReply::Ack
+            }
+            MeterOp::Sample if h == header(self.version, METER_UNAVAILABLE, id, 0) => {
+                MeterReply::Unavailable
+            }
+            MeterOp::Sample if h == header(self.version, METER_DATA, id, 8) => {
+                let mut data = [0; 8];
+                transfer(deadline, stop, guard, data.len(), pipe, |n| {
+                    self.rx.read(&mut data[n..])
+                })?;
+                MeterReply::Data(data)
+            }
+            _ => return Err(io::Error::other("invalid or stale desktop meter reply")),
+        };
+        if let Err(e) = self.check_alive() {
+            return if self.poll_output_lost(guard)? {
+                Ok(MeterReply::OutputLost)
+            } else {
+                Err(e)
+            };
+        }
+        Ok(reply)
     }
     /// Observe, but do not reap. The child's PID reserves our private process
     /// group ID until Drop has stopped any remaining recorder/helper in it.
@@ -671,7 +849,7 @@ impl Renderer {
         // terminal record precedence. Zig sends each header in one atomic write.
         let alive = self.check_alive();
         let mut b = [0; 16];
-        match self.rx.read(&mut b) {
+        let result = match self.rx.read(&mut b) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => alive.map(|()| false),
             Ok(16) if b == header(self.version, loss(self.version), 0, 0) => {
                 self.wait_absent(quiet_current).map(|()| true)
@@ -679,9 +857,14 @@ impl Renderer {
             Ok(0) => alive.and(Err(io::Error::other("renderer closed control pipe"))),
             Ok(_) => Err(io::Error::other("unsolicited renderer reply")),
             Err(e) => Err(e),
-        }
+        };
+        self.meter_broken |= result.is_err();
+        result
     }
     fn wait_absent(&mut self, quiet_current: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        self.meter_broken = true;
+        // A complete terminal record starts a separate exit-verification
+        // window, including when it arrived at the end of a short meter read.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             quiet_current()?;
@@ -702,24 +885,26 @@ impl Renderer {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    fn kill_group(&self) {
+        // SAFETY: process_group(0) created this group; the leader has not been
+        // reaped. Never look up, adopt or signal a user-started renderer.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+    }
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
         // EOF lets an active renderer tear down and reap its recorder first.
         // Bound that courtesy period: a wedged helper/renderer must not keep
         // capturing after Quit, an audio-mode change, or a failed Apply.
-        self.tx.take();
-        if self.audio != AudioMode::Off {
+        if self.tx.take().is_some() && self.audio != AudioMode::Off {
             let deadline = Instant::now() + Duration::from_millis(300);
             while Instant::now() < deadline && matches!(self.exit_info(), Ok(None)) {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        // SAFETY: process_group(0) created this group; the leader has not been
-        // reaped. Never look up, adopt or signal a user-started renderer.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
+        self.kill_group();
         let _ = self.child.wait();
     }
 }
@@ -764,6 +949,257 @@ fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn meter_peer(version: u8, ready: u8, reply: &str) -> (tempfile::TempDir, Renderer, u8) {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("peer");
+        let log = root.path().join("requests");
+        // The package's check phase patches this shebang to its locked Python.
+        let python = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        std::fs::write(
+            &bin,
+            format!(
+                r#"{python}
+import os, struct, sys, time
+assert os.environ['PAPERTOY_MANAGED_PARAMS'] == os.environ['PAPERTOY_MANAGED_METER'] == '1'
+version = {version}
+def record(op, id, body=b'', ver=version):
+    return struct.pack('>2sBBQI', b'PT', ver, op, id, len(body)) + body
+def send(op, id, body=b'', ver=version):
+    os.write(1, record(op, id, body, ver))
+send({ready}, 0)
+while h := sys.stdin.buffer.read(16):
+    _, ver, op, id, n = struct.unpack('>2sBBQI', h)
+    assert ver == version
+    body = sys.stdin.buffer.read(n)
+    with open({log:?}, 'a') as f:
+        print(op, id, len(body), file=f)
+    if op in (6, 7, 8):
+        assert {ready} == 0x86 and not body
+        {reply}
+    else:
+        send({{1: 0x81, 2: 0x82, 3: 0x83, 4: 0x85, 5: 0x81}}[op], id)
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = ConfirmedProfile {
+            selected_output: DisplayTarget::All,
+            render: Default::default(),
+            overrides: Default::default(),
+            engine: store::Engine::PaperToy {
+                content: if version == 1 {
+                    PaperToyContent::Glsl {
+                        shader_path: "/test.glsl".into(),
+                        shader_source: "test".into(),
+                    }
+                } else {
+                    PaperToyContent::Bundle {
+                        origin: "/test.ptbundle".into(),
+                        snapshot: store::BundleRef {
+                            blake3: "a".repeat(64),
+                            bytes: 4,
+                        },
+                    }
+                },
+                brightness: 100,
+                audio: store::AudioSettings {
+                    mode: AudioMode::SystemPlayback,
+                    ..Default::default()
+                },
+            },
+        };
+        let (renderer, op) = Renderer::start(
+            &bin,
+            root.path(),
+            &profile,
+            b"test",
+            Default::default(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        (root, renderer, op)
+    }
+
+    const METER_OK: &str = "send(0x88, id, bytes(range(8))) if op == 7 else send(0x87, id)";
+    fn pull(r: &mut Renderer, op: MeterOp) -> io::Result<MeterReply> {
+        r.meter(op, &mut || Ok(()))
+    }
+
+    #[test]
+    fn meter_stop_before_first_byte_leaves_pipe_healthy_for_one_way_disable() {
+        let (root, mut r, _) =
+            meter_peer(1, READY_PARAMS_METER, "send(0x87, id) if op == 6 else None");
+        assert_eq!(pull(&mut r, MeterOp::Enable).unwrap(), MeterReply::Ack);
+        let stop = r.meter(MeterOp::Sample, &mut || {
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(stop.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!r.meter_aborted());
+        r.disable_meter_on_close();
+        r.disable_meter_on_close();
+        assert!(r.request(1, 1, b"shader", &mut || Ok(())).is_err());
+        drop(r);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("requests")).unwrap(),
+            format!("6 {} 0\n8 {} 0\n", METER_NAMESPACE, METER_NAMESPACE + 2)
+        );
+    }
+
+    #[test]
+    fn meter_negotiation_matrix_never_sends_to_legacy_pt1_or_pt2() {
+        for version in [1, 2] {
+            for ready in [READY, READY_PARAMS, READY_PARAMS_METER] {
+                let (root, mut r, op) = meter_peer(version, ready, METER_OK);
+                assert_eq!(op, ready);
+                assert_eq!(r.supports_params, ready != READY);
+                assert_eq!(r.supports_meter, ready == READY_PARAMS_METER);
+                if r.supports_meter {
+                    assert_eq!(pull(&mut r, MeterOp::Enable).unwrap(), MeterReply::Ack);
+                    assert_eq!(pull(&mut r, MeterOp::Disable).unwrap(), MeterReply::Ack);
+                    assert_eq!(
+                        std::fs::read_to_string(root.path().join("requests")).unwrap(),
+                        format!("6 {} 0\n8 {} 0\n", METER_NAMESPACE, METER_NAMESPACE + 1)
+                    );
+                } else {
+                    for op in [MeterOp::Enable, MeterOp::Sample, MeterOp::Disable] {
+                        assert!(pull(&mut r, op).is_err());
+                    }
+                    assert_eq!(r.request(1, 1, b"shader", &mut || Ok(())).unwrap(), SWAPPED);
+                    assert_eq!(
+                        std::fs::read_to_string(root.path().join("requests")).unwrap(),
+                        "1 1 6\n"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meter_accepts_fragmented_frames_and_unavailable_without_poisoning_apply() {
+        for version in [1, 2] {
+            let (_root, mut r, _) = meter_peer(
+                version,
+                READY_PARAMS_METER,
+                r#"
+        if op == 6 or op == 8: send(0x87, id)
+        elif id % 2 == 0: send(0x89, id)
+        else:
+            msg = record(0x88, id, bytes(range(8)))
+            for part in (msg[:3], msg[3:19], msg[19:]):
+                os.write(1, part)
+                time.sleep(.002)
+"#,
+            );
+            assert_eq!(pull(&mut r, MeterOp::Enable).unwrap(), MeterReply::Ack);
+            assert_eq!(
+                pull(&mut r, MeterOp::Sample).unwrap(),
+                MeterReply::Data([0, 1, 2, 3, 4, 5, 6, 7])
+            );
+            assert_eq!(
+                pull(&mut r, MeterOp::Sample).unwrap(),
+                MeterReply::Unavailable
+            );
+            assert_eq!(pull(&mut r, MeterOp::Disable).unwrap(), MeterReply::Ack);
+            assert_eq!(r.request(1, 1, b"shader", &mut || Ok(())).unwrap(), SWAPPED);
+        }
+    }
+
+    #[test]
+    fn invalid_meter_frames_cannot_escape_into_a_later_trial() {
+        for (op, reply) in [
+            (MeterOp::Enable, "send(0x87, id, b'x')"),
+            (MeterOp::Disable, "send(0x89, id)"),
+            (MeterOp::Sample, "send(0x88, id, b'1234567')"),
+            (MeterOp::Sample, "send(0x89, id, b'x')"),
+            (MeterOp::Sample, "send(0x89, id + 1)"),
+            (MeterOp::Sample, "send(0x89, id, ver=2)"),
+            (MeterOp::Sample, "send(0x87, id)"),
+            (MeterOp::Sample, "send(0x81, id)"),
+            (
+                MeterOp::Sample,
+                "os.write(1, record(0x88, id, bytes(8))[:19]); os._exit(0)",
+            ),
+            (
+                MeterOp::Sample,
+                "os.write(1, record(0x88, id, bytes(8))[:19]); time.sleep(2)",
+            ),
+        ] {
+            let (root, mut r, _) = meter_peer(1, READY_PARAMS_METER, reply);
+            let start = Instant::now();
+            assert!(pull(&mut r, op).is_err(), "{reply}");
+            assert!(start.elapsed() < Duration::from_secs(1), "{reply}");
+            assert!(r.request(1, 1, b"shader", &mut || Ok(())).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("requests"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn meter_preserves_terminal_loss_and_checks_exit_status() {
+        for version in [1, 2] {
+            for exit in [3, 9] {
+                let reply = format!("send({}, 0); os._exit({exit})", loss(version));
+                let (_root, mut r, _) = meter_peer(version, READY_PARAMS_METER, &reply);
+                let result = pull(&mut r, MeterOp::Sample);
+                if exit == 3 {
+                    assert_eq!(result.unwrap(), MeterReply::OutputLost);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("unexpected absent-target exit")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meter_interleaves_with_each_trial_operation_using_disjoint_ids() {
+        for version in [1, 2] {
+            let (root, mut r, _) = meter_peer(version, READY_PARAMS_METER, METER_OK);
+            pull(&mut r, MeterOp::Enable).unwrap();
+            let mut expected = vec![format!("6 {} 0", METER_NAMESPACE)];
+            for (index, (op, id, body, reply)) in [
+                (OP_SET_PARAMS, 1, &[0; 12][..], PARAMS_PREPARED),
+                (1, 1, &b"shader"[..], SWAPPED),
+                (2, 1, &[][..], FINALIZED),
+                (OP_APPLY_WITH_PARAMS, 2, &[0; 13][..], SWAPPED),
+                (3, 2, &[][..], ROLLED_BACK),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(r.request(op, id, body, &mut || Ok(())).unwrap(), reply);
+                assert_eq!(
+                    pull(&mut r, MeterOp::Sample).unwrap(),
+                    MeterReply::Data([0, 1, 2, 3, 4, 5, 6, 7])
+                );
+                expected.push(format!("{op} {id} {}", body.len()));
+                expected.push(format!("7 {} 0", METER_NAMESPACE + index as u64 + 1));
+            }
+            assert!(r.request(2, METER_NAMESPACE, &[], &mut || Ok(())).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("requests"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
     #[test]
     fn managed_params_match_papertoy_records() {
         use store::{AudioRecipe::*, AudioVisualStyle::*};

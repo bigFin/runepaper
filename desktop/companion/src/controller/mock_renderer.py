@@ -27,8 +27,8 @@ if '--screensaver' in sys.argv:
         time.sleep(0.005)
     sys.exit(0)
 
-def send(op, request):
-    sys.stdout.buffer.write(wire.pack(b'PT', protocol, op, request, 0))
+def send(op, request, body=b''):
+    sys.stdout.buffer.write(wire.pack(b'PT', protocol, op, request, len(body)) + body)
     sys.stdout.buffer.flush()
 
 def lose_output(_signum, _frame):
@@ -65,14 +65,41 @@ if '--audio-capture' in sys.argv and (root / 'mock-recorder').exists():
                                 stdin=subprocess.PIPE)
     (root / 'recorder-pid').write_text(str(recorder.pid))
 params = (root / 'params').exists()
-send(0x84 if params else 0x80, 0)
+meter = (root / 'meter').exists() and '--audio-reactive' in sys.argv and '--audio-capture' not in sys.argv
+params = params or meter
+send(0x86 if meter else 0x84 if params else 0x80, 0)
 pending = None
 last_id = 0
+meter_on = False
+last_meter = 0
 while header := sys.stdin.buffer.read(wire.size):
     magic, version, op, request, size = wire.unpack(header)
     assert (magic, version) == (b'PT', protocol)
     body = sys.stdin.buffer.read(size)
     assert len(body) == size
+    if meter:
+        with (root / 'meter-operations').open('a') as f:
+            print(op, request, file=f)
+    if op in (6, 7, 8):
+        assert meter and not body and request > last_meter and pending is None
+        last_meter = request
+        if op == 6 or op == 8:
+            meter_on = op == 6
+            if op == 6 or not (root / 'meter-no-disable-ack').exists():
+                send(0x87, request)
+        else:
+            assert meter_on
+            gate('meter-sample')
+            if (root / 'meter-output-lost').exists():
+                time.sleep(0.055)
+                send(0x95 if protocol == 2 else 0x96, 0)
+                time.sleep(0.150)
+                sys.exit(3)
+            if (root / 'meter-unavailable').exists():
+                send(0x89, request)
+            else:
+                send(0x88, request, bytes([1, 96, 128, 160, 192, 0, 0, 255]))
+        continue
     if op in (1, 4, 5):
         assert pending is None and request > last_id
         last_id = request

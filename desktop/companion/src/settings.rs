@@ -214,6 +214,11 @@ pub struct Settings {
     pub(super) still_only: bool,
     pub(super) test_beat: bool,
     pub(super) meter: Option<[rune::Pixels; 4]>,
+    pub(super) live_meter: crate::live_meter::Demand,
+    pub(super) meter_renderer: Option<u64>,
+    pub(super) live_meter_opt_in: bool,
+    pub(super) meter_window_visible: bool,
+    pub(super) meter_panel_visible: bool,
     pub(super) window_open: bool,
     pub(super) preview_request: Option<Arc<StillPreview>>,
     pub(super) still_attempt: Option<Arc<StillPreview>>,
@@ -405,6 +410,7 @@ impl Settings {
             self.send(Action::CancelMicrophone);
         }
         self.window_open = false;
+        self.set_meter_window_visible(false);
         if !matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
             self.switch_workspace(Workspace::Local);
         }
@@ -573,6 +579,7 @@ impl Settings {
         })
     }
     pub fn sync_live_preview(&mut self) {
+        self.sync_meter_demand();
         let target = if !matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
             && !self.still_only
             && self.preview_visible()
@@ -660,16 +667,7 @@ impl Settings {
                     let bars = self
                         .meter
                         .get_or_insert_with(|| std::array::from_fn(|_| rune::Pixels::new()));
-                    for ((bar, level), color) in bars.iter().zip([bass, mid, treble, beat]).zip([
-                        [59, 196, 163, 255],
-                        [66, 163, 237, 255],
-                        [169, 132, 245, 255],
-                        [247, 152, 77, 255],
-                    ]) {
-                        let mut strip = [[76, 85, 101, 255]; 56];
-                        strip[..(usize::from(level) * 56 + 127) / 255].fill(color);
-                        bar.set(56, 6, strip.as_flattened().repeat(6));
-                    }
+                    crate::live_meter::draw(bars, [bass, mid, treble, beat]);
                     "Test beat · 124 BPM · Simulated audio · No audio captured. Wallpaper unchanged."
                 } else {
                     self.meter = None;
@@ -801,6 +799,7 @@ impl Settings {
     }
     fn set_status(&mut self, kind: StatusKind, value: String) {
         self.status_kind = kind;
+        self.sync_meter_demand();
         eprintln!("Papertoy: {value}");
         self.status = value;
         self.refresh_tray();
@@ -964,7 +963,11 @@ impl Settings {
             return;
         }
         let Some(worker) = &self.worker else { return };
-        let Some(id) = self.generation.checked_add(1) else {
+        let Some(id) = self
+            .generation
+            .checked_add(1)
+            .filter(|id| *id < crate::wire::METER_NAMESPACE)
+        else {
             self.status("Request IDs exhausted. Restart Settings.".into());
             return;
         };
@@ -985,6 +988,8 @@ impl Settings {
             Action::ConfirmMicrophone(_) => "Microphone capture requested. Waiting for renderer…",
             _ => "Waiting for renderer…",
         };
+        // A sample already in flight must not repaint a superseded session.
+        self.live_meter.set(None);
         if worker.try_send(Job(id, action, self.quiet_epoch)).is_err() {
             let message = "Worker unavailable. Restart Settings.".into();
             if screensaver_toggle {
@@ -994,6 +999,7 @@ impl Settings {
             } else {
                 self.status(message);
             }
+            self.sync_meter_demand();
             return;
         }
         if is_shader_apply {
@@ -1009,6 +1015,7 @@ impl Settings {
                 self.screensaver_status("Saving screensaver…".into());
             }
             self.refresh_tray();
+            self.sync_meter_demand();
         } else {
             self.microphone_prompt = None;
             if starting_quiet {
@@ -1036,6 +1043,7 @@ impl Settings {
                 self.screensaver_toggle_notice.clear();
             }
             self.refresh_tray();
+            self.sync_meter_demand();
             return;
         }
         if r.screensaver {
@@ -1043,6 +1051,7 @@ impl Settings {
                 self.screensaver_status(r.text);
                 self.refresh_tray();
             }
+            self.sync_meter_demand();
             return;
         }
         if !r.quiet_event && r.id != self.generation {
@@ -1056,6 +1065,7 @@ impl Settings {
         self.retry = r.retry;
         self.playback = r.playback;
         self.running_audio = r.running_audio;
+        self.meter_renderer = r.meter_renderer;
         self.save_stop = r.save_stop;
         self.microphone_prompt = r.microphone_prompt;
         self.quiet = r.quiet;
@@ -1085,6 +1095,7 @@ impl Settings {
             // or changing the user's draft/editor state.
             self.preference_draft.submitted.retain(|id, _| *id > r.id);
             if self.status_kind.pending() {
+                self.sync_meter_demand();
                 self.refresh_tray();
             } else {
                 self.status(r.text);
@@ -1422,6 +1433,43 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
 }
 
 impl Settings {
+    fn meter_available(&self) -> bool {
+        self.meter_renderer.is_some()
+            && self.playback == Playback::Running
+            && self.running_audio == Some(AudioMode::SystemPlayback)
+            && !self.quiet.blocks_playback()
+            && !self.quiet_starting
+    }
+
+    pub fn set_meter_window_visible(&mut self, visible: bool) {
+        self.meter_window_visible = visible;
+        self.sync_meter_demand();
+    }
+
+    fn sync_meter_demand(&mut self) {
+        if !self.live_meter_opt_in
+            || !self.meter_available()
+            || !self.folds.audio
+            || self.workspace != Workspace::Local
+            || self.folders.open
+        {
+            self.meter_panel_visible = false;
+        }
+        // Rune can retain the last viewport observation across a hide, or
+        // report a new one before ready. Require both window and panel gates.
+        self.live_meter.set(
+            if self.window_open
+                && self.meter_panel_visible
+                && self.meter_window_visible
+                && !self.pending()
+            {
+                self.meter_renderer
+            } else {
+                None
+            },
+        );
+    }
+
     fn set_audio_mode(&mut self, mode: AudioMode) {
         if self.audio == mode {
             return;
@@ -1935,24 +1983,25 @@ fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
 }
 
 pub(super) fn preview_meter(s: &Settings, k: &Kit) -> Option<El> {
-    let mut meter = row().key("beat-meter").gap(space::S2).flex_wrap();
-    for (label, pixels) in ["Bass", "Mid", "Treble", "Kick"]
-        .into_iter()
-        .zip(s.meter.as_ref()?)
-    {
+    Some(meter_bars(k, "meter", s.meter.as_ref()?).key("beat-meter"))
+}
+
+fn meter_bars(k: &Kit, key: &str, bars: &[rune::Pixels; 4]) -> El {
+    let mut meter = row().gap(space::S2).flex_wrap();
+    for (label, pixels) in crate::live_meter::LABELS.into_iter().zip(bars) {
         meter = meter.child(
             col()
                 .gap(space::S1)
                 .child(text(label).font(k.ty.ui).color(k.c.text_base))
                 .child(
                     rune::el()
-                        .key(format!("meter-{label}"))
+                        .key(format!("{key}-{label}"))
                         .size(56., 6.)
                         .pixels(pixels),
                 ),
         );
     }
-    Some(meter)
+    meter
 }
 
 fn preview_card(s: &Settings, k: &Kit) -> El {
@@ -2359,6 +2408,22 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
     };
     let audio = || {
         col().gap(space::S1)
+            .children(s.meter_available().then(|| {
+                col().gap(space::S1)
+                    .child(crate::displays::choice(k, "Live desktop meter", s.live_meter_opt_in, |s| {
+                        s.live_meter_opt_in = !s.live_meter_opt_in;
+                        s.sync_meter_demand();
+                    }).key("live-desktop-meter-toggle"))
+                    .children(s.live_meter_opt_in.then(|| {
+                        meter_bars(k, "live-meter", s.live_meter.bars())
+                            .key("live-meter-bars")
+                            .on_visible(|s: &mut Settings, visible, tx| {
+                                s.meter_panel_visible = visible;
+                                s.sync_meter_demand();
+                                tx.live_only();
+                            })
+                    }))
+            }))
             .children(s.supports_wallpaper_audio.then(|| audio_controls(s, k)))
             .children((s.supports_wallpaper_audio && s.audio != AudioMode::Off).then(|| {
                 caption("Playback monitors system output. Microphone requires confirmation each time wallpaper starts.")
@@ -2413,7 +2478,10 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
             } else {
                 "Shader preferences"
             },
-            |s, _| s.folds.audio = !s.folds.audio,
+            |s, _| {
+                s.folds.audio = !s.folds.audio;
+                s.sync_meter_demand();
+            },
             audio,
         ))
         .child(fold(
@@ -3387,6 +3455,134 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(Request::Preview(req)) if req.document == Document::Library("/B.glsl".into()))
         );
+    }
+
+    #[test]
+    fn desktop_meter_is_opt_in_visibility_scoped_and_does_not_commit_on_samples() {
+        let s = Settings {
+            window_open: true,
+            meter_window_visible: true,
+            meter_renderer: Some(7),
+            playback: Playback::Running,
+            running_audio: Some(AudioMode::SystemPlayback),
+            meter: Some(Default::default()), // Test beat surfaces must stay independent.
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(s, view, (1000., 820.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let demand = rt.state.live_meter.clone();
+        assert!(demand.ticket(7).is_none());
+        assert!(rt.find("live-meter-Bass").is_none());
+        click(&mut rt, "live-desktop-meter-toggle");
+        rt.frame(0.);
+        let ticket = demand.ticket(7).expect("visible opt-in bars");
+        let commits = rt.stats.commits;
+        assert!(demand.publish(ticket, [255; 4]));
+        rt.frame(0.);
+        assert_eq!(rt.stats.commits, commits);
+        assert_eq!(rt.state.generation, 0);
+        let pixel = |bar: &rune::Pixels| bar.with_rgba(|_, _, rgba| rgba[..4].to_vec());
+        assert_eq!(pixel(&demand.bars()[0]).unwrap(), [59, 196, 163, 255]);
+        assert!(pixel(&rt.state.meter.as_ref().unwrap()[0]).is_none());
+        click(&mut rt, "Shader & Audio");
+        assert!(demand.ticket(7).is_none());
+        assert!(!demand.publish(ticket, [255; 4]));
+        assert_eq!(pixel(&demand.bars()[0]).unwrap(), [76, 85, 101, 255]);
+        assert!(rt.find("live-desktop-meter-toggle").is_none());
+        click(&mut rt, "Shader & Audio");
+        rt.frame(0.);
+        let new_ticket = demand.ticket(7).expect("visible again");
+        assert_ne!(new_ticket, ticket);
+        assert!(!demand.publish(ticket, [255; 4]));
+        click(&mut rt, "live-desktop-meter-toggle");
+        assert!(demand.ticket(7).is_none());
+        assert!(!demand.publish(new_ticket, [255; 4]));
+    }
+
+    #[test]
+    fn desktop_meter_revokes_on_hide_pause_quiet_and_renderer_or_workspace_change() {
+        for cause in [
+            "hide",
+            "close",
+            "pause",
+            "quiet",
+            "stopped",
+            "replacement",
+            "pipes",
+            "milkdrop",
+            "mic",
+            "mixed",
+            "legacy",
+        ] {
+            let (tx, jobs) = std::sync::mpsc::sync_channel(2);
+            let mut s = Settings {
+                worker: Some(tx),
+                window_open: true,
+                meter_window_visible: true,
+                meter_panel_visible: true,
+                meter_renderer: Some(1),
+                playback: Playback::Running,
+                running_audio: Some(AudioMode::SystemPlayback),
+                live_meter_opt_in: true,
+                pipes_renderer: Some("/pipes".into()),
+                drop_renderer: Some("/milkdrop".into()),
+                ..Default::default()
+            };
+            s.sync_meter_demand();
+            let ticket = s.live_meter.ticket(1).unwrap();
+            assert!(s.live_meter.publish(ticket, [128; 4]));
+            match cause {
+                "hide" => s.set_meter_window_visible(false),
+                "close" => s.preview_window_closed(),
+                "pause" => {
+                    s.send(Action::Pause);
+                    assert!(matches!(jobs.try_recv().unwrap().1, Action::Pause));
+                }
+                "quiet" => {
+                    s.send(Action::SetQuiet(true));
+                    assert!(matches!(jobs.try_recv().unwrap().1, Action::SetQuiet(true)));
+                }
+                "stopped" => s.report(Report::default()),
+                "replacement" => s.report(Report {
+                    meter_renderer: Some(2),
+                    playback: Playback::Running,
+                    running_audio: Some(AudioMode::SystemPlayback),
+                    ..Default::default()
+                }),
+                "pipes" => s.switch_workspace(Workspace::Pipes),
+                "milkdrop" => s.switch_workspace(Workspace::Drop),
+                "mic" | "mixed" | "legacy" => s.report(Report {
+                    playback: Playback::Running,
+                    running_audio: Some(match cause {
+                        "mic" => AudioMode::Microphone,
+                        "mixed" => AudioMode::SystemAndMicrophone,
+                        _ => AudioMode::SystemPlayback,
+                    }),
+                    ..Default::default()
+                }),
+                _ => unreachable!(),
+            }
+            assert!(s.live_meter.ticket(1).is_none(), "{cause}");
+            assert!(!s.live_meter.publish(ticket, [255; 4]), "{cause}");
+            assert_eq!(
+                s.live_meter.bars()[0]
+                    .with_rgba(|_, _, rgba| rgba[..4].to_vec())
+                    .unwrap(),
+                [76, 85, 101, 255],
+                "{cause}"
+            );
+            if cause == "replacement" {
+                assert!(s.live_meter.ticket(2).is_some());
+            }
+            if cause == "close" {
+                assert!(s.meter_panel_visible); // Rune can reuse an unchanged viewport.
+                s.set_meter_window_visible(true);
+                assert!(s.live_meter.ticket(1).is_none());
+                s.window_open = true;
+                s.sync_meter_demand();
+                assert_ne!(s.live_meter.ticket(1).unwrap(), ticket);
+            }
+        }
     }
 
     #[test]

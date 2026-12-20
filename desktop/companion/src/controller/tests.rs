@@ -54,6 +54,310 @@ fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
 }
 
 #[test]
+fn live_meter_retries_unavailable_but_stays_off_during_apply_and_pause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("meter"), "").unwrap();
+    fs::write(root.join("meter-unavailable"), "").unwrap();
+    let mut controller = quiet_fixture(root);
+    controller
+        .work(Job(1, audio_apply(root, AudioMode::SystemPlayback, 100), 0))
+        .unwrap();
+    let renderer = controller.meter_renderer().unwrap();
+    let demand = controller.meter_demand();
+    let (jobs, rx) = mpsc::channel();
+    let (emit, reports) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        controller.run(rx, |r| {
+            let _ = emit.send(r);
+        })
+    });
+    let wait = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let operations = || fs::read_to_string(root.join("meter-operations")).unwrap_or_default();
+    let codes = || {
+        operations()
+            .lines()
+            .map(|line| line.as_bytes()[0])
+            .collect::<Vec<_>>()
+    };
+    let bass = || {
+        demand.bars()[0]
+            .with_rgba(|_, _, rgba| rgba[..4].to_vec())
+            .unwrap()
+    };
+    std::thread::sleep(Duration::from_millis(230));
+    assert!(operations().is_empty());
+    demand.set(Some(renderer));
+    let ticket = demand.ticket(renderer).unwrap();
+    wait(&|| codes().starts_with(b"678"));
+    assert_eq!(bass(), [76, 85, 101, 255]);
+    fs::remove_file(root.join("meter-unavailable")).unwrap();
+    wait(&|| bass() == [59, 196, 163, 255]);
+
+    let apply = audio_apply(root, AudioMode::SystemPlayback, 100);
+    fs::write(root.join("music.glsl"), "music changed").unwrap();
+    fs::write(root.join("hold-swapped"), "").unwrap();
+    jobs.send(Job(2, apply, 0)).unwrap();
+    wait(&|| root.join("at-swapped").exists());
+    let at_trial = codes();
+    assert!(at_trial.ends_with(b"81"), "{at_trial:?}");
+    std::thread::sleep(METER_INTERVAL + METER_REVOCATION_POLL);
+    assert_eq!(codes(), at_trial);
+    // Wait for a new frame from the resumed meter, not just a request logged
+    // by the peer while the controller might still be reading its response.
+    assert!(demand.publish(ticket, [0; 4]));
+    fs::remove_file(root.join("hold-swapped")).unwrap();
+    wait(&|| codes()[at_trial.len()..].starts_with(b"267"));
+    let applied = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(applied.confirmed_apply, Some(2));
+    wait(&|| bass() == [59, 196, 163, 255]);
+
+    fs::write(root.join("meter-no-disable-ack"), "").unwrap();
+    jobs.send(Job(3, Action::Pause, 0)).unwrap();
+    let paused = reports
+        .recv_timeout(Duration::from_millis(90))
+        .expect("healthy Pause waited for a Disable ACK");
+    assert_eq!(
+        (paused.id, paused.playback, paused.meter_renderer),
+        (3, Playback::Paused, None)
+    );
+    assert!(codes().ends_with(b"78"));
+    assert!(!demand.publish(ticket, [255; 4]));
+    assert_eq!(bass(), [76, 85, 101, 255]);
+    let after_pause = codes();
+    std::thread::sleep(METER_INTERVAL + METER_REVOCATION_POLL);
+    assert_eq!(codes(), after_pause);
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
+fn healthy_quiet_sends_disable_without_waiting_for_ack() {
+    for external in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for marker in ["meter", "meter-no-disable-ack"] {
+            fs::write(root.join(marker), "").unwrap();
+        }
+        let mut controller = quiet_fixture(root);
+        controller
+            .work(Job(1, audio_apply(root, AudioMode::SystemPlayback, 100), 0))
+            .unwrap();
+        let renderer = controller.meter_renderer().unwrap();
+        let demand = controller.meter_demand();
+        let dir = controller.dir.clone();
+        let (jobs, rx) = mpsc::sync_channel(2);
+        let (emit, reports) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            controller.run(rx, |r| {
+                let _ = emit.send(r);
+            })
+        });
+        demand.set(Some(renderer));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while demand.bars()[0]
+            .with_rgba(|_, _, rgba| rgba[..4] == [76, 85, 101, 255])
+            .unwrap()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "never received the initial meter sample"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if external {
+            crate::quiet::set_enabled(&dir, true).unwrap();
+        } else {
+            jobs.send(Job(2, Action::SetQuiet(true), 0)).unwrap();
+        }
+        // External Quiet is observed by the idle watcher, not the action inbox.
+        let budget = if external {
+            QUIET_POLL + Duration::from_millis(90)
+        } else {
+            Duration::from_millis(90)
+        };
+        let r = reports
+            .recv_timeout(budget)
+            .expect("healthy Quiet waited for a Disable ACK");
+        assert_eq!(
+            (r.quiet, r.playback, r.meter_renderer, r.quiet_event),
+            (Quiet::On, Playback::Paused, None, external)
+        );
+        let operations = fs::read_to_string(root.join("meter-operations")).unwrap();
+        assert!(
+            operations
+                .lines()
+                .map(|line| line.as_bytes()[0])
+                .collect::<Vec<_>>()
+                .ends_with(b"78")
+        );
+        drop(jobs);
+        worker.join().unwrap();
+    }
+}
+
+enum HeldMeterStop {
+    Pause,
+    Quiet,
+    ExternalQuiet,
+    Quit,
+}
+
+fn stop_held_meter_sample(stop_by: HeldMeterStop) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for marker in ["meter", "hold-meter-sample"] {
+        fs::write(root.join(marker), "").unwrap();
+    }
+    let mut controller = quiet_fixture(root);
+    controller
+        .work(Job(1, audio_apply(root, AudioMode::SystemPlayback, 100), 0))
+        .unwrap();
+    let renderer = controller.meter_renderer().unwrap();
+    let pid = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
+    let demand = controller.meter_demand();
+    let stop = controller.stop.clone();
+    let dir = controller.dir.clone();
+    let (jobs, rx) = mpsc::sync_channel(2);
+    let (emit, reports) = mpsc::channel();
+    let (done, joined) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        controller.run(rx, |r| {
+            let _ = emit.send(r);
+        });
+        done.send(()).unwrap();
+    });
+    demand.set(Some(renderer));
+    let ticket = demand.ticket(renderer).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !root.join("at-meter-sample").exists() {
+        assert!(Instant::now() < deadline, "did not reach the held sample");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pid.exists());
+    let prompt = Duration::from_millis(90); // Less than the 100 ms meter deadline.
+    match stop_by {
+        HeldMeterStop::Pause => jobs.send(Job(2, Action::Pause, 0)).unwrap(),
+        HeldMeterStop::Quiet => jobs.send(Job(2, Action::SetQuiet(true), 0)).unwrap(),
+        HeldMeterStop::ExternalQuiet => crate::quiet::set_enabled(&dir, true).unwrap(),
+        HeldMeterStop::Quit => stop.store(true, Ordering::Release),
+    }
+    if matches!(stop_by, HeldMeterStop::Quit) {
+        joined
+            .recv_timeout(prompt)
+            .expect("Quit waited for the held meter");
+    } else {
+        let r = reports
+            .recv_timeout(prompt)
+            .expect("playback stop waited for the held meter");
+        assert_eq!(
+            (r.playback, r.meter_renderer, r.retry),
+            (Playback::Paused, None, false)
+        );
+        match stop_by {
+            HeldMeterStop::Pause => assert!(r.id == 2 && r.text.starts_with("Paused.")),
+            HeldMeterStop::Quiet => assert!(r.id == 2 && r.quiet == Quiet::On),
+            HeldMeterStop::ExternalQuiet => assert!(r.quiet_event && r.quiet == Quiet::On),
+            HeldMeterStop::Quit => unreachable!(),
+        }
+    }
+    assert!(!pid.exists(), "stopped renderer was not reaped");
+    // Release only after the action is done: this peer never finished its
+    // original exchange, nor was a new Disable round trip started against it.
+    fs::remove_file(root.join("hold-meter-sample")).unwrap();
+    let operations = fs::read_to_string(root.join("meter-operations")).unwrap();
+    assert_eq!(
+        operations
+            .lines()
+            .map(|line| line.as_bytes()[0])
+            .collect::<Vec<_>>(),
+        b"67"
+    );
+    assert!(!demand.publish(ticket, [255; 4]));
+    assert_eq!(
+        demand.bars()[0]
+            .with_rgba(|_, _, rgba| rgba[..4].to_vec())
+            .unwrap(),
+        [76, 85, 101, 255]
+    );
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
+fn pause_preempts_a_held_live_meter_sample() {
+    stop_held_meter_sample(HeldMeterStop::Pause);
+}
+
+#[test]
+fn queued_quiet_preempts_a_held_live_meter_sample() {
+    stop_held_meter_sample(HeldMeterStop::Quiet);
+}
+
+#[test]
+fn external_quiet_epoch_preempts_a_held_live_meter_sample() {
+    stop_held_meter_sample(HeldMeterStop::ExternalQuiet);
+}
+
+#[test]
+fn quit_preempts_a_held_live_meter_sample() {
+    stop_held_meter_sample(HeldMeterStop::Quit);
+}
+
+#[test]
+fn late_meter_terminal_exit_preserves_waiting_for_display_and_retry_for_pt1_and_pt2() {
+    for version in [1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for marker in ["meter", "meter-output-lost"] {
+            fs::write(root.join(marker), "").unwrap();
+        }
+        let mut controller = quiet_fixture(root);
+        let mut action = if version == 1 {
+            audio_apply(root, AudioMode::SystemPlayback, 100)
+        } else {
+            bundle_apply(root, AudioMode::SystemPlayback)
+        };
+        let Action::Apply(_, target, ..) = &mut action else {
+            unreachable!()
+        };
+        *target = DisplayTarget::Named("DP-2".into());
+        controller.work(Job(1, action, 0)).unwrap();
+        assert_eq!(paper(&controller).version, version);
+        let renderer = controller.meter_renderer().unwrap();
+        let demand = controller.meter_demand();
+        let (jobs, rx) = mpsc::sync_channel(2);
+        let (emit, reports) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            controller.run(rx, |r| {
+                let _ = emit.send(r);
+            })
+        });
+        demand.set(Some(renderer));
+        let lost = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            lost.text,
+            "Waiting for display: DP-2. Reconnect it, then Retry."
+        );
+        assert!(lost.retry && lost.meter_renderer.is_none());
+        assert!(demand.ticket(renderer).is_none());
+        fs::remove_file(root.join("meter-output-lost")).unwrap();
+        jobs.send(Job(2, Action::Retry, 0)).unwrap();
+        let resumed = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(resumed.playback, Playback::Running, "{}", resumed.text);
+        assert!(!resumed.retry && resumed.meter_renderer.is_some_and(|id| id != renderer));
+        drop(jobs);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn manual_screensaver_replaces_reaps_and_stops_without_touching_wallpaper() {
     use crate::render_preferences::{Mode, Policy, Store};
     let tmp = tempfile::tempdir().unwrap();

@@ -23,6 +23,18 @@ Vulkan ICD for the companion with `--vulkan-icd`. The app starts with an empty
 command, not an actual user sign-in. `--with-tray` also checks the status
 notifier icon in a private tray.
 
+To exercise the opt-in live desktop meter on the same package:
+
+```sh
+python3 tests/live-meter.py --package "$desktop" --renderer "$renderer" \
+  --evidence "$new_meter_evidence_dir"
+```
+
+This also needs `strace` and `pw-play`. It plays a pulsed three-band tone on
+the private default sink, checks the four rendered bars and the actual managed
+wire requests, and watches for extra recorder processes and streams. It verifies
+that toggling off, folding the panel, hiding Settings, and pausing stop pulls.
+
 The preview CLI's default gate requires valid GLSL without a trailing newline
 to work. For the published bring-up pin only, `--baseline-final-newline`
 exercises the other preview and formatter checks and prints that parity is
