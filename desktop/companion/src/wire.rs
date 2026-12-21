@@ -1,7 +1,6 @@
 //! Private v1/v2 control pipes, owned solely by the transaction worker. See tests/managed-apply.py.
 use papertoy_profile_store::{
-    self as store, AudioMode, ConfirmedProfile, DisplayTarget, MAX_IDENTIFIER_BYTES,
-    PaperToyContent, RenderPreferences,
+    self as store, AudioMode, ConfirmedProfile, DisplayTarget, PaperToyContent, RenderPreferences,
 };
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -99,12 +98,7 @@ pub fn encode_render_params(
 }
 
 pub fn valid_output(s: &str) -> bool {
-    !s.is_empty()
-        && s.trim() == s
-        && s.len() <= MAX_IDENTIFIER_BYTES
-        && !s.starts_with('-')
-        && !s.contains([',', '='])
-        && !s.chars().any(char::is_control)
+    store::valid_output(s)
 }
 fn display_args(output: &DisplayTarget, render: RenderPreferences) -> io::Result<Vec<String>> {
     render.validate().map_err(io::Error::other)?;
@@ -228,10 +222,21 @@ fn header(version: u8, op: u8, id: u64, len: u32) -> [u8; 16] {
     h[12..].copy_from_slice(&len.to_be_bytes());
     h
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentId {
     Glsl(blake3::Hash),
     Bundle(store::BundleRef),
+}
+
+impl ContentId {
+    pub(super) fn of(content: &PaperToyContent) -> Self {
+        match content {
+            PaperToyContent::Glsl { shader_source, .. } => {
+                Self::Glsl(blake3::hash(shader_source.as_bytes()))
+            }
+            PaperToyContent::Bundle { snapshot, .. } => Self::Bundle(snapshot.clone()),
+        }
+    }
 }
 
 /// A native wallpaper has no managed PaperToy socket or audio stream.
@@ -325,12 +330,7 @@ pub(super) struct Shader<'a> {
 }
 impl<'a> Shader<'a> {
     pub fn content_id(&self) -> ContentId {
-        match self.content {
-            PaperToyContent::Glsl { shader_source, .. } => {
-                ContentId::Glsl(blake3::hash(shader_source.as_bytes()))
-            }
-            PaperToyContent::Bundle { snapshot, .. } => ContentId::Bundle(snapshot.clone()),
-        }
+        ContentId::of(self.content)
     }
     pub fn version(&self) -> u8 {
         match self.content {

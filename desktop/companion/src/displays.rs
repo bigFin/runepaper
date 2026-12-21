@@ -13,6 +13,10 @@ pub struct Discovery {
 }
 
 impl Discovery {
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     pub fn install(self, s: &mut Settings) {
         s.outputs = self.names;
         s.output_sizes = self.sizes;
@@ -369,6 +373,182 @@ pub(super) fn diagnostics(s: &Settings, k: &Kit) -> El {
     card
 }
 
+pub(super) fn per_monitor_choice(s: &Settings, k: &Kit) -> El {
+    use papertoy_profile_store::WallpaperProfile;
+    let first = s
+        .outputs
+        .first()
+        .cloned()
+        .or_else(|| match s.saved_wallpaper.as_ref()? {
+            WallpaperProfile::Independent { assignments, .. } => assignments.keys().next().cloned(),
+            WallpaperProfile::LegacyNamed(p) => match &p.selected_output {
+                DisplayTarget::Named(output) => Some(output.clone()),
+                DisplayTarget::All => None,
+            },
+            WallpaperProfile::Shared(_) => None,
+        });
+    choice(k, "Per Monitor", s.per_monitor, move |s| {
+        if !s.per_monitor
+            && let Some(output) = &first
+        {
+            s.edit_monitor(output.clone());
+        }
+    })
+}
+
+pub(super) fn replacing_assignments(s: &Settings) -> bool {
+    !s.per_monitor
+        && matches!(
+            s.saved_wallpaper,
+            Some(papertoy_profile_store::WallpaperProfile::Independent { .. })
+        )
+}
+
+pub(super) fn legacy_target_choices(s: &Settings) -> bool {
+    !s.per_monitor && !s.wallpaper_v3 && !replacing_assignments(s)
+}
+
+pub(super) fn wallpaper_targets(s: &Settings, k: &Kit) -> El {
+    use papertoy_profile_store::{AudioMode, Engine, PaperToyContent, WallpaperProfile};
+    let caption = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let saved = s.saved_wallpaper.as_ref();
+    let keys: std::collections::BTreeSet<_> = s
+        .outputs
+        .iter()
+        .cloned()
+        .chain(match saved {
+            Some(WallpaperProfile::Independent { assignments, .. }) => {
+                assignments.keys().cloned().collect::<Vec<_>>()
+            }
+            Some(WallpaperProfile::LegacyNamed(profile)) => match &profile.selected_output {
+                DisplayTarget::Named(key) => vec![key.clone()],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        })
+        .collect();
+    if !s.per_monitor {
+        return if replacing_assignments(s) {
+            caption("Applying to All Displays replaces the independent assignments.")
+        } else {
+            col()
+        };
+    }
+    let mut panel = col().gap(space::S1).child(
+        row()
+            .flex_wrap()
+            .gap(space::S2)
+            .child(choice(k, "All Displays", false, |s| s.edit_shared()))
+            .child(per_monitor_choice(s, k)),
+    );
+    let selected = match &s.output {
+        Some(DisplayTarget::Named(output)) => Some(output),
+        _ => None,
+    };
+    for output in &keys {
+        let p = s.monitor_profile(output);
+        let title = match p.as_ref().map(|profile| &profile.engine) {
+            Some(Engine::PaperToy {
+                content: PaperToyContent::Glsl { shader_path, .. },
+                ..
+            }) => crate::controller::name(std::path::Path::new(shader_path)),
+            Some(Engine::PaperToy {
+                content: PaperToyContent::Bundle { origin, .. },
+                ..
+            }) => crate::controller::name(std::path::Path::new(origin)),
+            Some(Engine::Pipes { .. }) => "3D Pipes",
+            Some(Engine::Drop { .. }) => "MilkDrop",
+            None => "No wallpaper",
+        };
+        let state = if p.is_none() {
+            "Unassigned"
+        } else if s.running_outputs.contains(output) {
+            "Running"
+        } else if s.playback == crate::controller::Playback::Paused || s.quiet.blocks_playback() {
+            "Paused"
+        } else {
+            "Waiting"
+        };
+        let connector = output.clone();
+        panel = panel.child(
+            row()
+                .gap(space::S2)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    choice(k, output, selected == Some(output), move |s| {
+                        s.edit_monitor(connector.clone())
+                    })
+                    .key(format!("monitor:{output}")),
+                )
+                .child(caption(title))
+                .child(caption(state))
+                .children((s.audio_output.as_ref() == Some(output)).then(|| caption("Audio"))),
+        );
+    }
+    let busy = s.apply_pending() || s.microphone_prompt.is_some() || s.quiet.blocks_playback();
+    if matches!(saved, Some(WallpaperProfile::Shared(_))) {
+        panel = panel.child(
+            Button::new("Copy shared to all monitors")
+                .disabled(busy || s.outputs.is_empty())
+                .on_press_tx(|s: &mut Settings, _| s.send(crate::controller::Action::CopyShared))
+                .build(k),
+        );
+    }
+    if let Some(selected) = selected {
+        let count = keys
+            .iter()
+            .filter(|key| s.monitor_profile(key).is_some())
+            .count();
+        if let Some(profile) = s.monitor_profile(selected) {
+            let output = selected.clone();
+            panel = panel.child(
+                Button::new("Remove assignment")
+                    .disabled(busy || count <= 1)
+                    .on_press_tx(move |s: &mut Settings, _| {
+                        s.send(crate::controller::Action::RemoveAssignment(output.clone()))
+                    })
+                    .build(k),
+            );
+            if count <= 1 {
+                panel = panel.child(caption("Use Pause to stop the last assignment."));
+            }
+            if !matches!(profile.engine, Engine::Pipes { .. })
+                && keys.iter().any(|key| {
+                    key != selected
+                        && s.monitor_profile(key)
+                            .is_some_and(|p| p.engine.audio_mode() != AudioMode::Off)
+                })
+            {
+                let output = selected.clone();
+                panel = panel.child(
+                    Button::new("Move audio here")
+                        .disabled(busy)
+                        .on_press_tx(move |s: &mut Settings, _| {
+                            s.send(crate::controller::Action::MoveAudio(output.clone()))
+                        })
+                        .build(k),
+                );
+            }
+        }
+        let mut copies = row().flex_wrap().gap(space::S1);
+        for output in keys
+            .iter()
+            .filter(|key| *key != selected && s.monitor_profile(key).is_some())
+        {
+            let source = output.clone();
+            copies = copies.child(
+                Button::new(format!("Copy from {output}"))
+                    .disabled(busy)
+                    .on_press_tx(move |s: &mut Settings, _| s.copy_monitor(source.clone()))
+                    .build(k),
+            );
+        }
+        panel = panel.child(copies);
+    }
+    panel
+}
+
 pub fn view(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
     let editing = s.editing_name.as_ref();
@@ -378,18 +558,18 @@ pub fn view(s: &Settings, k: &Kit) -> El {
         .gap(space::S2)
         .role("group")
         .label("Apply to");
-    if !s.editing_overrides {
+    if !s.editing_overrides && !s.per_monitor {
         targets = targets.child(
             choice(
                 k,
                 "All Displays",
                 s.output == Some(DisplayTarget::All),
-                |s| set_target(s, DisplayTarget::All),
+                |s| s.edit_shared(),
             )
             .key("display-policy:all"),
         );
     }
-    for output in &s.outputs {
+    for output in s.outputs.iter().filter(|_| legacy_target_choices(s)) {
         let target = DisplayTarget::Named(output.clone());
         targets = targets.child(choice(
             k,
@@ -402,7 +582,11 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             move |s| set_target(s, target.clone()),
         ));
     }
-    if let Some(DisplayTarget::Named(target)) = &s.output
+    if !s.per_monitor && !s.editing_overrides {
+        targets = targets.child(per_monitor_choice(s, k));
+    }
+    if !s.per_monitor
+        && let Some(DisplayTarget::Named(target)) = &s.output
         && !s.outputs.contains(target)
     {
         targets = targets.child(caption(&format!("Unavailable: {target} (still selected)")));
@@ -531,6 +715,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
     col()
         .w_full()
         .gap(space::S2)
+        .children((s.per_monitor || replacing_assignments(s)).then(|| wallpaper_targets(s, k)))
         .child(
             col()
                 .gap(space::S1)

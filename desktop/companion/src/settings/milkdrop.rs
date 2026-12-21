@@ -86,6 +86,13 @@ impl DropDraft {
         AUDIO[self.audio]
     }
 
+    pub(super) fn set_audio(&mut self, mode: AudioMode) {
+        self.audio = AUDIO
+            .iter()
+            .position(|&value| value == mode)
+            .expect("validated MilkDrop audio mode");
+    }
+
     pub(super) fn engine(&self, silent: bool) -> Result<Engine, String> {
         let number = |edit: &rune::TextEdit, label: &str| {
             edit.text
@@ -117,7 +124,7 @@ impl DropDraft {
         Ok(Engine::Drop { settings })
     }
 
-    pub(super) fn profile(&self) -> Result<ConfirmedProfile, String> {
+    pub(crate) fn profile(&self) -> Result<ConfirmedProfile, String> {
         let fps_cap = if self.rate.text.is_empty() {
             None
         } else {
@@ -217,6 +224,7 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
             &["Off", "System playback", "Microphone"],
             d.audio,
             |s, i| {
+                s.mark_audio_edit(super::AudioEdit::DropMode);
                 s.drop_draft.audio = i;
                 edited(s, false);
             },
@@ -254,9 +262,13 @@ fn field(
 fn display_choices(s: &Settings, k: &Kit) -> El {
     let d = &s.drop_draft;
     let mut targets = row().flex_wrap().gap(space::S2);
-    for output in std::iter::once(DisplayTarget::All)
-        .chain(s.outputs.iter().cloned().map(DisplayTarget::Named))
-    {
+    for output in std::iter::once(DisplayTarget::All).chain(
+        s.outputs
+            .iter()
+            .filter(|_| crate::displays::legacy_target_choices(s))
+            .cloned()
+            .map(DisplayTarget::Named),
+    ) {
         let label = output.label().to_owned();
         let active = d.output == output;
         targets = targets.child(crate::displays::choice(k, &label, active, move |s| {
@@ -269,7 +281,7 @@ fn display_choices(s: &Settings, k: &Kit) -> El {
     {
         targets = targets.child(text(format!("{name} disconnected")).wrap().font(k.ty.ui));
     }
-    targets
+    targets.child(crate::displays::per_monitor_choice(s, k))
 }
 
 fn choices(
@@ -402,7 +414,11 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
             || {
                 col()
                     .gap(space::S2)
-                    .child(display_choices(s, k))
+                    .children(
+                        (s.per_monitor || crate::displays::replacing_assignments(s))
+                            .then(|| crate::displays::wallpaper_targets(s, k)),
+                    )
+                    .children((!s.per_monitor).then(|| display_choices(s, k)))
                     .child(field(
                         k,
                         &d.rate,

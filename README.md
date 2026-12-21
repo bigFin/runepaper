@@ -41,6 +41,11 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
 - **Spatial render-quality presets & per-display overrides:** Choose **Native**,
   **Balanced (75%)**, **Economy (50%)**, or **Custom** render sizes independently
   of frame rate, globally or per monitor, without changing display modes.
+- **Separate wallpapers on each monitor:** In **Wallpaper → Hardware & Displays**,
+  choose **Per Monitor**, select a connector, then use **Apply to** that monitor.
+  Switching rows keeps each monitor's draft without starting playback. Only one
+  monitor captures audio at a time. Applying in **All Displays** replaces the
+  separate assignments with one shared wallpaper.
 - **Audio-reactive playback:** Choose **Off**, **System playback**,
   **Microphone**, or **System + Microphone** with ephemeral microphone
   authorization, global defaults, strength controls, and per-item overrides.

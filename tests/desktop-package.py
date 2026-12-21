@@ -503,6 +503,9 @@ PanelWindow {
             F['push'](d, 'pause-before-mic', 'Pause wallpaper')
             until('paused with no renderer or audio', lambda: not live(child) and not streams())
             choose('select-after-system-pause', 'Magenta')
+            # At this window size the display controls can push the audio
+            # buttons below the details viewport. Scroll to the actual button.
+            scroll_details(d, 2)
             F['push'](d, 'select-synthetic-mic', 'Microphone')
             F['push'](d, 'request-mic-while-paused', 'Apply wallpaper')
             S['status'](d, 'paused-mic-prompt', 'Allow microphone capture')
@@ -514,6 +517,7 @@ PanelWindow {
             pids.append(mic_child)
             mic_streams = streams()
             require(len(mic_streams) == 1, 'expected one synthetic microphone stream')
+            scroll_details(d, -4)
             choose('select-mic-swap', 'Cyan')
             apply_color('swap-live-mic', 'Cyan')
             after_children, after_streams = wallpaper_children(owner), streams()
@@ -557,6 +561,7 @@ PanelWindow {
             F['push'](d, 'stop-synthetic-mic', 'Stop microphone & pause wallpaper')
             until('microphone and renderer stopped', lambda: not live(mic_child) and not streams())
             choose('select-after-mic-pause', 'Magenta')
+            scroll_details(d, 2)
             F['push'](d, 'select-off-while-paused', 'Off')
             apply_color('apply-off-from-mic-pause', 'Magenta')
             child = renderer(owner, '--no-audio', output=None)

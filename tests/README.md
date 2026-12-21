@@ -51,6 +51,19 @@ Home Manager flake and the RunePaper flake as `homeManager` and `papertoy`
 respectively and evaluates the generated package, service and marker choices
 without activating a configuration.
 
+To exercise independent wallpapers in the packaged Settings window:
+
+```sh
+python3 tests/multi-monitor.py --package "$desktop" --renderer "$renderer" \
+  --evidence "$new_monitor_evidence_dir"
+```
+
+The fixture uses private Sway with one landscape and one portrait output. It
+selects distinct shaders through the real Settings UI, samples both compositor
+outputs, and checks that updating one assignment does not replace its peer's
+renderer. Pause, Resume, Quiet, and Quit cover both children. Audio, CAS failure,
+mixed engines, and connector removal/reconnect also have mock-renderer tests.
+
 To verify the optional external engine, build `paperpipes` independently and
 pass its launcher to the private Sway fixture:
 

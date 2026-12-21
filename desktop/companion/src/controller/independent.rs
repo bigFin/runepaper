@@ -1,0 +1,964 @@
+//! The controller owns these children on the same worker as shared playback.
+use super::*;
+use std::sync::Mutex;
+use store::{Assignment, Engine};
+
+#[derive(Clone, Default)]
+pub struct Topology(Arc<Mutex<TopologyState>>);
+
+#[derive(Default)]
+struct TopologyState {
+    connected: Option<BTreeSet<String>>,
+    removed: BTreeSet<String>,
+}
+
+impl Topology {
+    pub fn publish(&self, names: impl IntoIterator<Item = String>) {
+        let mut current = self.0.lock().unwrap();
+        let names = names.into_iter().collect();
+        if let Some(previous) = current.connected.replace(names) {
+            let removed: Vec<_> = previous
+                .difference(current.connected.as_ref().unwrap())
+                .cloned()
+                .collect();
+            current.removed.extend(removed);
+        }
+    }
+
+    fn snapshot(&self) -> Option<BTreeSet<String>> {
+        self.0.lock().unwrap().connected.clone()
+    }
+
+    fn observe(&self) -> (Option<BTreeSet<String>>, BTreeSet<String>) {
+        let mut state = self.0.lock().unwrap();
+        (state.connected.clone(), std::mem::take(&mut state.removed))
+    }
+}
+
+pub(super) struct Slot {
+    pub renderer: OwnedRenderer,
+    pub applied: ConfirmedProfile,
+    pub generation: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct Change {
+    wallpaper: WallpaperProfile,
+    authorized_only: bool,
+    // An explicit Apply may start its named target even when the saved
+    // settings are identical. A metadata edit such as Remove never does.
+    target: Option<String>,
+}
+
+struct Prepared {
+    profile: ConfirmedProfile,
+    payload: Option<Vec<u8>>,
+    plan: ApplyPlan,
+}
+
+impl Controller {
+    pub(super) fn remove_slot(&mut self, key: &str) -> Option<ConfirmedProfile> {
+        let mut slot = self.active.named_mut()?.remove(key)?;
+        if let Some(renderer) = slot.renderer.papertoy_mut()
+            && let Some(id) = renderer.meter_identity()
+        {
+            self.meter.retire(id);
+            if self.meter_enabled.take().is_some() {
+                renderer.disable_meter_on_close();
+            }
+            self.next_meter_sample = Instant::now();
+        }
+        drop(slot.renderer);
+        Some(slot.applied)
+    }
+
+    pub(super) fn meter_loss(&mut self, why: &str) -> String {
+        let key = self.active.named().find_map(|(key, slot)| {
+            slot.renderer
+                .papertoy()?
+                .meter_identity()
+                .map(|_| key.clone())
+        });
+        if let Some(key) = key {
+            self.remove_slot(&key);
+            return format!("Renderer stopped on {key}: {why}.");
+        }
+        if why == "Output lost" {
+            self.output_lost()
+        } else {
+            self.lost(why)
+        }
+    }
+
+    fn editable_assignments(&self) -> (BTreeMap<String, Assignment>, OutputOverrides) {
+        match self.saved.as_ref().map(|s| &s.profile) {
+            Some(WallpaperProfile::Independent {
+                assignments,
+                overrides,
+            }) => (assignments.clone(), overrides.clone()),
+            Some(WallpaperProfile::LegacyNamed(profile)) => {
+                let DisplayTarget::Named(key) = &profile.selected_output else {
+                    unreachable!()
+                };
+                (
+                    BTreeMap::from([(
+                        key.clone(),
+                        Assignment {
+                            render: profile.render,
+                            engine: profile.engine.clone(),
+                        },
+                    )]),
+                    profile.overrides.clone(),
+                )
+            }
+            Some(WallpaperProfile::Shared(profile)) => (BTreeMap::new(), profile.overrides.clone()),
+            None => Default::default(),
+        }
+    }
+
+    pub(super) fn apply_candidate(
+        &self,
+        profile: ConfirmedProfile,
+        per_monitor: bool,
+        id: u64,
+    ) -> Result<Candidate, String> {
+        if !per_monitor {
+            if self.saved.as_ref().is_some_and(SavedProfile::is_v3)
+                && profile.selected_output != DisplayTarget::All
+            {
+                return Err(
+                    "Select an independent monitor or All Displays before applying.".into(),
+                );
+            }
+            return Ok(Candidate {
+                profile,
+                independent: None,
+                expected: self.saved.clone(),
+                restore: false,
+                initialize_draft: false,
+                apply_id: Some(id),
+            });
+        }
+        let DisplayTarget::Named(key) = &profile.selected_output else {
+            return Err("Choose a monitor first.".into());
+        };
+        let (mut assignments, mut overrides) = self.editable_assignments();
+        overrides.extend(profile.overrides.clone());
+        if profile.engine.audio_mode() != AudioMode::Off {
+            for (other, a) in &mut assignments {
+                if other != key {
+                    a.engine.disable_audio();
+                }
+            }
+        }
+        assignments.insert(
+            key.clone(),
+            Assignment {
+                render: profile.render,
+                engine: profile.engine.clone(),
+            },
+        );
+        let mut candidate = self.independent_candidate(
+            WallpaperProfile::Independent {
+                assignments,
+                overrides,
+            },
+            false,
+            Some(id),
+        )?;
+        candidate.independent.as_mut().unwrap().target = Some(key.clone());
+        candidate.profile = profile;
+        Ok(candidate)
+    }
+
+    pub(super) fn independent_candidate(
+        &self,
+        wallpaper: WallpaperProfile,
+        restore: bool,
+        apply_id: Option<u64>,
+    ) -> Result<Candidate, String> {
+        wallpaper.validate()?;
+        let WallpaperProfile::Independent { assignments, .. } = &wallpaper else {
+            return Err("Expected independent wallpaper assignments.".into());
+        };
+        let (key, assignment) = assignments
+            .iter()
+            .find(|(_, a)| a.engine.audio_mode().uses_microphone())
+            .or_else(|| assignments.first_key_value())
+            .ok_or("No wallpaper assignments.")?;
+        Ok(Candidate {
+            profile: assignment.launch(key),
+            independent: Some(Change {
+                wallpaper,
+                authorized_only: false,
+                target: None,
+            }),
+            expected: self.saved.clone(),
+            restore,
+            initialize_draft: false,
+            apply_id,
+        })
+    }
+
+    pub(super) fn restore_authorized_independent(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        wallpaper: WallpaperProfile,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<String, String> {
+        let mut candidate = self.independent_candidate(wallpaper, true, None)?;
+        candidate.independent.as_mut().unwrap().authorized_only = true;
+        self.submit(gate, id, Submission::Request(candidate), emit)
+    }
+
+    pub(super) fn edit_assignments(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        action: Action,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<String, String> {
+        if self.recovery {
+            return Err("Profile needs recovery. Inspect the file, then Retry.".into());
+        }
+        let (mut assignments, overrides) = self.editable_assignments();
+        match action {
+            Action::RemoveAssignment(output) => {
+                if assignments.len() <= 1 {
+                    return Err("Use Pause to stop the last wallpaper assignment.".into());
+                }
+                assignments
+                    .remove(&output)
+                    .ok_or("This monitor has no assignment.")?;
+            }
+            Action::MoveAudio(output) => {
+                let owner = assignments
+                    .iter_mut()
+                    .find(|(key, a)| **key != output && a.engine.audio_mode() != AudioMode::Off)
+                    .map(|(_, a)| &mut a.engine)
+                    .ok_or("No other monitor owns audio.")?;
+                let audio = match owner {
+                    Engine::PaperToy { audio, .. } => *audio,
+                    Engine::Drop { settings } => store::AudioSettings {
+                        mode: settings.audio,
+                        ..Default::default()
+                    },
+                    Engine::Pipes { .. } => unreachable!(),
+                };
+                owner.disable_audio();
+                match &mut assignments
+                    .get_mut(&output)
+                    .ok_or("Assign a wallpaper to this monitor first.")?
+                    .engine
+                {
+                    Engine::PaperToy {
+                        audio: target,
+                        content,
+                        ..
+                    } => {
+                        *target = audio;
+                        if matches!(content, store::PaperToyContent::Bundle { .. }) {
+                            target.controls.bind_audio_channel0 = false;
+                        }
+                    }
+                    Engine::Drop { settings } => settings.audio = audio.mode,
+                    Engine::Pipes { .. } => return Err("3D Pipes does not capture audio.".into()),
+                }
+            }
+            Action::CopyShared => {
+                let Some(WallpaperProfile::Shared(profile)) =
+                    self.saved.as_ref().map(|p| &p.profile)
+                else {
+                    return Err("No shared wallpaper to copy.".into());
+                };
+                let outputs = self
+                    .topology
+                    .snapshot()
+                    .ok_or("No connected displays found.")?;
+                for (i, output) in outputs.into_iter().enumerate() {
+                    let mut engine = profile.engine.clone();
+                    if i != 0 {
+                        engine.disable_audio();
+                    }
+                    let render = overrides.get(&output).map_or(profile.render, |prefs| {
+                        crate::render_preferences::layer(profile.render, *prefs)
+                    });
+                    assignments.insert(output, Assignment { engine, render });
+                }
+            }
+            _ => unreachable!(),
+        }
+        self.waiting = None;
+        let candidate = self.independent_candidate(
+            WallpaperProfile::Independent {
+                assignments,
+                overrides,
+            },
+            false,
+            Some(id),
+        )?;
+        self.submit(gate, id, Submission::Request(candidate), emit)
+    }
+
+    fn prepare(
+        &self,
+        profile: ConfirmedProfile,
+        renderer: Option<&OwnedRenderer>,
+        restore: bool,
+    ) -> Result<Prepared, String> {
+        let (payload, plan) = match &profile.engine {
+            Engine::PaperToy { .. } => {
+                let shader = wire::shader(&profile)?;
+                (
+                    Some(shader.payload(&self.dir)?.into_owned()),
+                    Self::plan(renderer, &profile, &shader, restore),
+                )
+            }
+            Engine::Drop { .. } => {
+                self.drop_renderer.as_ref().ok_or(crate::drop::MISSING)?;
+                crate::drop::args(&profile, true).map_err(|e| e.to_string())?;
+                (None, ApplyPlan::StartOrReplace)
+            }
+            Engine::Pipes { .. } => {
+                self.pipes_renderer.as_ref().ok_or(crate::pipes::MISSING)?;
+                crate::pipes::args(&profile).map_err(|e| e.to_string())?;
+                (None, ApplyPlan::StartOrReplace)
+            }
+        };
+        Ok(Prepared {
+            profile,
+            payload,
+            plan,
+        })
+    }
+
+    fn spawn_slot(
+        &mut self,
+        prepared: Prepared,
+        confirmed: bool,
+        stop: &SaveStop,
+        generation: u64,
+    ) -> Result<Option<Slot>, String> {
+        let Prepared {
+            profile, payload, ..
+        } = prepared;
+        // A read-only inspection can adopt a peer's saved record without
+        // changing our children. Do not infer capture ownership from that
+        // record: every capture launch is fenced against the actual live set.
+        if profile.engine.audio_mode() != AudioMode::Off && self.current_audio_owner().is_some() {
+            return Err(
+                "Another running monitor still owns audio. Pause and Resume before moving capture."
+                    .into(),
+            );
+        }
+        let mut quiet = self.quiet.guard(&self.dir);
+        let mut guard = || {
+            quiet()?;
+            if stop.requested() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Wallpaper change cancelled",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let renderer = match &profile.engine {
+            Engine::PaperToy { .. } => {
+                let (r, status) = Renderer::start(
+                    &self.bin,
+                    &self.runtime,
+                    &profile,
+                    payload.as_ref().unwrap(),
+                    self.stop.clone(),
+                    &mut guard,
+                )
+                .map_err(|e| e.to_string())?;
+                match status {
+                    wire::READY | wire::READY_PARAMS | wire::READY_PARAMS_METER => {
+                        Some(OwnedRenderer::PaperToy(r))
+                    }
+                    wire::WAITING | wire::OUTPUT_LOST => None,
+                    wire::RESOURCE_LIMIT => return Err(wire::LIMIT_HINT.into()),
+                    _ => return Err(format!("Unexpected startup reply: {status:#x}")),
+                }
+            }
+            Engine::Drop { .. } => crate::drop::DropRenderer::start(
+                self.drop_renderer.as_deref().unwrap(),
+                &profile,
+                &self.stop,
+                guard,
+                confirmed,
+            )
+            .map_err(|e| e.to_string())?
+            .map(OwnedRenderer::Drop),
+            Engine::Pipes { .. } => crate::pipes::PipesRenderer::start(
+                self.pipes_renderer.as_deref().unwrap(),
+                &profile,
+                &self.stop,
+                guard,
+            )
+            .map_err(|e| e.to_string())?
+            .map(OwnedRenderer::Pipes),
+        };
+        Ok(renderer.map(|renderer| Slot {
+            renderer,
+            applied: profile,
+            generation,
+        }))
+    }
+
+    fn slot_control(
+        &mut self,
+        output: &str,
+        op: u8,
+        id: u64,
+        bytes: &[u8],
+        stop: &SaveStop,
+    ) -> Result<u8, String> {
+        let request = self
+            .active
+            .named_mut()
+            .and_then(|slots| slots.get_mut(output))
+            .and_then(|s| s.renderer.papertoy_mut())
+            .ok_or("PaperToy slot stopped")?
+            .request(op, id, bytes, &mut {
+                let mut quiet = self.quiet.guard(&self.dir);
+                move || {
+                    quiet()?;
+                    if stop.requested() {
+                        Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Wallpaper change cancelled",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            });
+        match request {
+            Ok(status) if status != wire::OUTPUT_LOST => Ok(status),
+            result => {
+                self.remove_slot(output);
+                Err(format!(
+                    "Renderer stopped on {output}: {}",
+                    result
+                        .err()
+                        .map_or_else(|| "display lost".into(), |e| e.to_string())
+                ))
+            }
+        }
+    }
+
+    fn prepare_trial(
+        &mut self,
+        key: &str,
+        p: &Prepared,
+        id: u64,
+        stop: &SaveStop,
+    ) -> Result<(), String> {
+        let shader = wire::shader(&p.profile)?;
+        let params =
+            wire::encode_render_params(shader.brightness, shader.recipe, shader.audio_controls);
+        let payload = p.payload.as_ref().unwrap();
+        let (op, bytes, want) = match p.plan {
+            ApplyPlan::ShaderTrial => (1, payload.to_vec(), wire::SWAPPED),
+            ApplyPlan::ParamsTrial => (wire::OP_SET_PARAMS, params.to_vec(), wire::PARAMS_PREPARED),
+            ApplyPlan::ShaderAndParamsTrial => (
+                wire::OP_APPLY_WITH_PARAMS,
+                [params.as_slice(), payload.as_slice()].concat(),
+                wire::SWAPPED,
+            ),
+            _ => unreachable!(),
+        };
+        let reply = self.slot_control(key, op, id, &bytes, stop)?;
+        if reply != want {
+            return Err(format!(
+                "PaperToy rejected the change on {key} ({reply:#x})."
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_independent(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        submission: Submission,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<String, String> {
+        self.check_quiet_transaction()?;
+        let (mut c, confirmed) = match submission {
+            Submission::Request(c) | Submission::Retry(c) => (c, false),
+            Submission::Confirmed(c) => (c, true),
+        };
+        let change = c.independent.take().unwrap();
+        let wallpaper = &change.wallpaper;
+        let WallpaperProfile::Independent { assignments, .. } = wallpaper else {
+            unreachable!()
+        };
+        let previous_intent = self.read_witness(gate.directory())?;
+        if self.read_checked_profile(previous_intent)? != c.expected {
+            return Err(self.needs_inspection("Saved assignments changed before playback"));
+        }
+        let intent = if c.restore {
+            None
+        } else {
+            store::preflight(c.expected.as_ref(), wallpaper).map_err(|e| e.to_string())?;
+            Some(Intent::for_wallpaper(c.expected.as_ref(), wallpaper).map_err(|e| e.to_string())?)
+        };
+        let (prior, _) = self.editable_assignments();
+        let topology = self.topology.snapshot();
+        let mut prepared = Vec::new();
+        let mut skipped = Vec::new();
+        let mut requested = BTreeSet::new();
+        let mut resume_disconnected = BTreeSet::new();
+        for (key, assignment) in assignments {
+            if change.authorized_only
+                && (!self.authorized_connectors.contains(key)
+                    || assignment.engine.audio_mode().uses_microphone())
+            {
+                continue;
+            }
+            let target = change.target.as_ref() == Some(key);
+            let changed = prior.get(key) != Some(assignment);
+            let carry_legacy = self.renderer_matches_saved
+                && matches!(c.expected.as_ref().map(|s| &s.profile),
+                    Some(WallpaperProfile::LegacyNamed(previous))
+                    if previous.selected_output == DisplayTarget::Named(key.clone())
+                        && matches!(&self.active, ActiveSet::Shared(Some(slot)) if &slot.applied == previous));
+            if !c.restore && !changed && !target && !carry_legacy {
+                continue;
+            }
+            let slot = self
+                .active
+                .named()
+                .find(|(name, _)| *name == key)
+                .map(|(_, slot)| slot);
+            let launch = assignment.launch(key);
+            if slot.is_some_and(|s| s.applied == launch) {
+                requested.insert(key.clone());
+                continue;
+            }
+            if topology
+                .as_ref()
+                .is_some_and(|outputs| !outputs.contains(key))
+            {
+                if c.restore
+                    && !change.authorized_only
+                    && !assignment.engine.audio_mode().uses_microphone()
+                {
+                    resume_disconnected.insert(key.clone());
+                }
+                if !c.restore
+                    && (target || (changed && assignment.engine.audio_mode() != AudioMode::Off))
+                {
+                    let message = Self::waiting_message(&launch.selected_output);
+                    c.independent = Some(change);
+                    self.waiting = Some(c);
+                    self.retry = true;
+                    return Ok(message);
+                }
+                continue;
+            }
+            let p = match self.prepare(launch, slot.map(|s| &s.renderer), c.restore) {
+                Ok(plan) => plan,
+                Err(error) if c.restore => {
+                    skipped.push(format!("{key}: {error}"));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if assignment.engine.audio_mode().uses_microphone()
+                && p.plan == ApplyPlan::StartOrReplace
+                && !confirmed
+            {
+                c.profile = p.profile;
+                c.independent = Some(change);
+                self.microphone_prompt = Some((id, c));
+                return Err(
+                    "Open Settings to confirm microphone capture for this wallpaper.".into(),
+                );
+            }
+            requested.insert(key.clone());
+            prepared.push((key.clone(), p));
+        }
+        // Start the audio owner last. In particular, replacing a previous
+        // owner with a muted renderer must reap its capture before that point.
+        prepared.sort_by_key(|(_, p)| p.profile.engine.audio_mode() != AudioMode::Off);
+        let stop = SaveStop::default();
+        let mut progress = self.status_report(id, "Preparing monitor wallpapers…".into(), false);
+        progress.save_progress = true;
+        progress.save_stop = Some(stop.clone());
+        emit(progress);
+        let mut replaced = BTreeMap::new();
+        let mut started = Vec::new();
+        let mut trials = BTreeMap::new();
+        let mut unchanged = BTreeMap::new();
+        let mut waiting_for = None;
+        let epoch = self.quiet.epoch;
+        let mut stopped_save = false;
+        let previous_shared = self.active.shared().is_some();
+        let shared_matches = self.renderer_matches_saved
+            && matches!(&self.active, ActiveSet::Shared(Some(slot))
+                if c.expected.as_ref().and_then(|p| p.profile.single()) == Some(&slot.applied));
+        self.take_renderer();
+        if self.active.named_mut().is_none() {
+            self.active = ActiveSet::Independent(BTreeMap::new());
+        }
+        let result = (|| {
+            let removed: Vec<_> = self
+                .active
+                .named()
+                .map(|(key, _)| key)
+                .filter(|key| {
+                    !assignments.contains_key(*key)
+                        || topology
+                            .as_ref()
+                            .is_some_and(|outputs| !outputs.contains(*key))
+                })
+                .cloned()
+                .collect();
+            for key in removed {
+                if let Some(old) = self.remove_slot(&key) {
+                    replaced.insert(key, old);
+                }
+            }
+            for (key, p) in prepared {
+                self.check_quiet_transaction()?;
+                if stop.requested() {
+                    return Err("Wallpaper change cancelled.".into());
+                }
+                match p.plan {
+                    ApplyPlan::StartOrReplace => {
+                        if let Some(settings) = crate::drop::settings(&p.profile.engine)
+                            .ok()
+                            .filter(|s| crate::drop::has_external_presets(s))
+                        {
+                            self.check_drop_presets(settings, id, emit, &stop)?;
+                        }
+                        if let Some(old) = self.remove_slot(&key) {
+                            replaced.insert(key.clone(), old);
+                        }
+                        if let Some(slot) = self.spawn_slot(p, confirmed, &stop, id)? {
+                            self.active.named_mut().unwrap().insert(key.clone(), slot);
+                            started.push(key);
+                        } else if !c.restore {
+                            waiting_for = Some(Self::waiting_message(&DisplayTarget::Named(key)));
+                            return Err(waiting_for.clone().unwrap());
+                        }
+                    }
+                    ApplyPlan::Unchanged => {
+                        unchanged.insert(key, p.profile);
+                    }
+                    _ => {
+                        self.prepare_trial(&key, &p, id, &stop)?;
+                        trials.insert(key, p.profile);
+                    }
+                }
+            }
+            self.check_quiet_transaction()?;
+            if let Some(intent) = intent {
+                let expected = c.expected.clone();
+                let next = wallpaper.clone();
+                let settlement = self.save_while_watching(
+                    gate,
+                    id,
+                    emit,
+                    false,
+                    Some(&stop),
+                    move |dir, gate| {
+                        intent.publish(gate.directory())?;
+                        store::save_wallpaper(dir, expected.as_ref(), &next)
+                    },
+                )?;
+                let uncertain = matches!(
+                    &settlement.result,
+                    Err(_) | Ok(Err(StoreError::DurabilityUncertain(_)))
+                );
+                if settlement.revoked.is_some() || uncertain {
+                    stopped_save = true;
+                    self.stop_renderers();
+                    self.paused = true;
+                    self.defer_restore = true;
+                    match self.read_profile() {
+                        Ok(visible) if intent.check(visible.as_ref()).is_ok() => {
+                            self.adopt_saved(visible);
+                            if !uncertain {
+                                return Err("Save interrupted; playback stopped. Resume uses the saved wallpapers.".into());
+                            }
+                        }
+                        _ => (),
+                    }
+                    return Err(self.needs_inspection(
+                        "Save interrupted or not confirmed durable; playback stopped",
+                    ));
+                }
+                match settlement.result.unwrap() {
+                    Ok(revision) => {
+                        self.adopt_published(SavedProfile::for_save(
+                            revision,
+                            wallpaper.clone(),
+                            c.expected.as_ref(),
+                        ));
+                        for (key, profile) in std::mem::take(&mut trials) {
+                            if self.slot_control(&key, 2, id, &[], &stop) != Ok(wire::FINALIZED) {
+                                self.remove_slot(&key);
+                                skipped.push(format!("Playback unconfirmed on {key}."));
+                                continue;
+                            }
+                            let shader = wire::shader(&profile)?;
+                            let slot = self.active.named_mut().unwrap().get_mut(&key).unwrap();
+                            let renderer = slot.renderer.papertoy_mut().unwrap();
+                            renderer.brightness = shader.brightness;
+                            renderer.recipe = shader.recipe;
+                            renderer.audio_controls = shader.audio_controls;
+                            renderer.content_id = shader.content_id();
+                            slot.applied = profile;
+                            slot.generation = id;
+                        }
+                        for (key, profile) in unchanged {
+                            if let Some(slot) = self.active.named_mut().unwrap().get_mut(&key) {
+                                slot.applied = profile;
+                                slot.generation = id;
+                            }
+                        }
+                        self.confirmed_apply = c.apply_id;
+                        if let Err(e) = intent.retire(gate.directory()) {
+                            eprintln!("Papertoy: Cannot retire playback recovery record: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        if previous_intent.is_none() {
+                            let _ = intent.retire(gate.directory());
+                        }
+                        if matches!(
+                            e,
+                            StoreError::Conflict { .. }
+                                | StoreError::Corrupt(_)
+                                | StoreError::UnsupportedVersion(_)
+                        ) {
+                            return Err(self.needs_inspection(format!(
+                                "Could not save monitor assignments: {e}"
+                            )));
+                        }
+                        return Err(format!("Could not save monitor assignments: {e}"));
+                    }
+                }
+            }
+            if c.restore || self.active.is_running() {
+                self.paused = false;
+                self.defer_restore = false;
+            }
+            self.retry = false;
+            // Only authorize slots this operation actually applied or
+            // explicitly resumed. A peer's untouched assignment is not
+            // authorized just because it rode along in the saved record.
+            self.authorized_connectors.extend(
+                self.active
+                    .named()
+                    .filter(|(key, _)| requested.contains(*key))
+                    .map(|(key, _)| key.clone()),
+            );
+            // Resume authorizes the saved non-microphone assignments even
+            // if an output is absent. Record that absence now: it may connect
+            // before the worker's next topology poll.
+            self.authorized_connectors
+                .extend(resume_disconnected.iter().cloned());
+            self.disconnected.extend(resume_disconnected);
+            self.renderer_matches_saved = false;
+            let detail = if skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", skipped.join(" "))
+            };
+            Ok(format!(
+                "{} monitor wallpapers ({} running).{detail}",
+                if c.restore { "Restored" } else { "Confirmed" },
+                self.active.named().count()
+            ))
+        })();
+        if let Some(quiet) = stop.take(true) {
+            self.stop_renderers();
+            self.paused = true;
+            self.waiting = None;
+            return Err(if quiet {
+                self.set_quiet(true).unwrap_or_else(|e| e)
+            } else {
+                "Paused. Monitor wallpaper change cancelled.".into()
+            });
+        }
+        self.refresh_quiet();
+        // A successful replacement on disk is the authority after FINALIZE;
+        // never roll it back to the old snapshot or restart capture implicitly.
+        if result.is_err()
+            && !stopped_save
+            && self.saved == c.expected
+            && self.quiet.epoch == epoch
+            && !self.stop.load(Ordering::Acquire)
+        {
+            for key in started {
+                self.remove_slot(&key);
+            }
+            for key in trials.keys() {
+                if self.slot_control(key, 3, id, &[], &stop) != Ok(wire::ROLLED_BACK) {
+                    self.remove_slot(key);
+                }
+            }
+            if self.recovery && self.saved.is_some() && !self.active.is_running() {
+                self.paused = true;
+            }
+            if !self.recovery && self.read_profile().is_ok_and(|p| p == c.expected) {
+                for (key, old) in replaced {
+                    if old.engine.audio_mode().uses_microphone() {
+                        continue;
+                    }
+                    if self
+                        .topology
+                        .snapshot()
+                        .is_some_and(|outputs| !outputs.contains(&key))
+                    {
+                        continue;
+                    }
+                    if let Ok(plan) = self.prepare(old, None, true)
+                        && let Ok(Some(slot)) = self.spawn_slot(plan, false, &stop, id)
+                    {
+                        self.active.named_mut().unwrap().insert(key, slot);
+                    }
+                }
+                if previous_shared {
+                    self.paused = self.saved.is_some();
+                    if !shared_matches {
+                        let why = result.unwrap_err();
+                        return Err(format!("{why} {}", self.needs_inspection("The saved shared wallpaper was not the one playing; no wallpaper was restarted")));
+                    }
+                    if c.expected
+                        .as_ref()
+                        .and_then(|p| p.profile.single())
+                        .is_some_and(|p| !p.engine.audio_mode().uses_microphone())
+                    {
+                        let _ = self.restore_previous(gate, id, emit);
+                    }
+                }
+            }
+            if let Some(message) = waiting_for
+                && !self.recovery
+            {
+                c.independent = Some(change);
+                self.waiting = Some(c);
+                self.retry = true;
+                return Ok(message);
+            }
+        }
+        result
+    }
+
+    pub(super) fn poll_independent_loss(&mut self) -> Option<String> {
+        let (topology, removed) = self.topology.observe();
+        if let (Some(WallpaperProfile::Independent { assignments, .. }), Some(topology)) =
+            (self.saved.as_ref().map(|s| &s.profile), &topology)
+        {
+            for key in assignments.keys() {
+                if !topology.contains(key) || removed.contains(key) {
+                    self.disconnected.insert(key.clone());
+                    self.pending_reconnect.remove(key);
+                }
+            }
+        }
+        let mut lost = Vec::new();
+        for (key, slot) in self.active.named_mut().into_iter().flatten() {
+            if removed.contains(key)
+                || topology.as_ref().is_some_and(|t| !t.contains(key))
+                || !matches!(
+                    slot.renderer
+                        .poll_output_lost(&mut self.quiet.guard(&self.dir)),
+                    Ok(false)
+                )
+            {
+                lost.push(key.clone());
+            }
+        }
+        for key in &lost {
+            if removed.contains(key) || topology.as_ref().is_some_and(|t| !t.contains(key)) {
+                self.disconnected.insert(key.clone());
+                self.pending_reconnect.remove(key);
+            }
+            self.remove_slot(key);
+        }
+        (!lost.is_empty()).then(|| format!("Wallpaper stopped on {}.", lost.join(", ")))
+    }
+
+    pub(super) fn watch_independent(&mut self) -> Option<String> {
+        let loss = self.poll_independent_loss();
+        let (Some(saved), Some(topology)) = (self.saved.clone(), self.topology.snapshot()) else {
+            return loss;
+        };
+        let WallpaperProfile::Independent { assignments, .. } = &saved.profile else {
+            self.disconnected.clear();
+            self.pending_reconnect.clear();
+            return loss;
+        };
+        self.disconnected
+            .retain(|key| assignments.contains_key(key));
+        self.pending_reconnect
+            .retain(|key| assignments.contains_key(key));
+        for (key, assignment) in assignments {
+            if !self.authorized_connectors.contains(key)
+                || assignment.engine.audio_mode().uses_microphone()
+            {
+                self.disconnected.remove(key);
+                self.pending_reconnect.remove(key);
+            } else if !topology.contains(key) {
+                self.disconnected.insert(key.clone());
+                self.pending_reconnect.remove(key);
+            } else if self.disconnected.remove(key) {
+                self.pending_reconnect.insert(key.clone());
+            }
+        }
+        if self.pending_reconnect.is_empty()
+            || self.paused
+            || self.defer_restore
+            || self.recovery
+            || self.quiet().blocks_playback()
+            || self.active.shared().is_some()
+            || self.microphone_prompt.is_some()
+        {
+            return loss;
+        }
+        let Ok(gate) = self.playback_gate() else {
+            return loss;
+        };
+        let witness = match self.read_witness(gate.directory()) {
+            Ok(witness) => witness,
+            Err(text) => return Some(text),
+        };
+        match self.read_checked_profile(witness) {
+            Ok(actual) if actual.as_ref() == Some(&saved) => (),
+            Ok(_) => {
+                return Some(self.needs_inspection("Saved assignments changed before reconnect"));
+            }
+            Err(text) => return Some(text),
+        }
+        let mut restored = Vec::new();
+        for key in std::mem::take(&mut self.pending_reconnect) {
+            if self.active.named().any(|(name, _)| *name == key) {
+                continue;
+            }
+            if let Ok(p) = self.prepare(assignments[&key].launch(&key), None, true)
+                && let Ok(Some(slot)) = self.spawn_slot(p, false, &SaveStop::default(), 0)
+            {
+                if self.active.named_mut().is_none() {
+                    self.active = ActiveSet::Independent(BTreeMap::new());
+                }
+                self.active.named_mut().unwrap().insert(key.clone(), slot);
+                restored.push(key.clone());
+            }
+        }
+        if restored.is_empty() {
+            loss
+        } else {
+            Some(format!("Restored wallpaper on {}.", restored.join(", ")))
+        }
+    }
+}

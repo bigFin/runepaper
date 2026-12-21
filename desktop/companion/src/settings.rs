@@ -2,19 +2,22 @@ mod milkdrop;
 pub(crate) use milkdrop::DropDraft;
 
 use crate::catalog::{Command, Listing};
-use crate::controller::{Action, Job, Playback, Quiet, Report, ShaderSource, name};
+use crate::controller::{
+    Action, Controller, Job, Playback, Quiet, Report, ShaderSource, SharedShader, name,
+};
 use crate::live_preview::{Document, Frame, Generation, Mode};
 use crate::render_preferences::{Policy, Store, Wallpaper};
 use crate::screensaver::ScreensaverState;
 use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{
-    AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget, Engine, PipesJoints, PipesTheme,
-    RenderPreferences,
+    AudioMode, AudioRecipe, AudioSettings, ConfirmedProfile, DisplayTarget, Engine, PipesJoints,
+    PipesTheme, RenderPreferences,
 };
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -88,6 +91,14 @@ pub(super) enum Preference {
 }
 type PreferenceEdits = [u64; 5];
 
+#[derive(Clone, Copy)]
+pub(super) enum AudioEdit {
+    Mode,
+    Effects,
+    DropMode,
+}
+type AudioEdits = [u64; 3];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Workspace {
     #[default]
@@ -135,6 +146,47 @@ pub(super) struct PipesDraft {
     rate: rune::TextEdit,
     output: DisplayTarget,
     touched: bool,
+}
+
+#[derive(Default)]
+pub(super) struct MonitorDraft {
+    source_generation: u64,
+    audio_edits: AudioEdits,
+    workspace: Workspace,
+    pipes: PipesDraft,
+    drop: DropDraft,
+    shader: Option<PathBuf>,
+    confirmed: Option<PathBuf>,
+    bundle: Option<papertoy_profile_store::BundleRef>,
+    confirmed_output: Option<String>,
+    explicit: bool,
+    editor: crate::editor::Editor,
+    display: crate::displays::Draft,
+    policy: Policy,
+    brightness: BrightnessDraft,
+    audio: AudioMode,
+    recipe: AudioRecipe,
+    audio_draft: crate::audio_editor::Draft,
+    audio_editor: crate::audio_editor::Editor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonitorAudio {
+    PaperToy(AudioSettings),
+    Drop(AudioMode),
+}
+
+pub(super) struct MonitorSubmission {
+    copied_source: Option<CopiedSource>,
+    audio: BTreeMap<String, (Option<MonitorAudio>, AudioEdits)>,
+}
+
+struct CopiedSource {
+    target: String,
+    connector: String,
+    generation: u64,
+    path: PathBuf,
+    bundle: Option<papertoy_profile_store::BundleRef>,
 }
 impl Default for PipesDraft {
     fn default() -> Self {
@@ -261,6 +313,20 @@ pub struct Settings {
     pub(super) brightness_open: bool,
     pub(super) brightness: BrightnessDraft,
     pub output: Option<DisplayTarget>,
+    pub(super) per_monitor: bool,
+    pub(super) saved_wallpaper: Option<papertoy_profile_store::WallpaperProfile>,
+    pub(super) wallpaper_v3: bool,
+    pub(super) running_outputs: std::collections::BTreeSet<String>,
+    pub(super) audio_output: Option<String>,
+    pub(super) monitor_drafts: std::collections::BTreeMap<String, MonitorDraft>,
+    pub(super) shared_draft: Option<MonitorDraft>,
+    pub(super) shared_shader_snapshot: Option<SharedShader>,
+    pub(super) confirmed_output: Option<String>,
+    pub(super) draft_clock: u64,
+    pub(super) source_generation: u64,
+    pub(super) audio_edits: AudioEdits,
+    pub(super) monitor_submissions: BTreeMap<u64, MonitorSubmission>,
+    pub(super) pending_meter: Option<(u64, u64)>,
     pub outputs: Vec<String>,
     pub output_sizes: std::collections::BTreeMap<String, [u32; 2]>,
     pub display_draft: crate::displays::Draft,
@@ -312,6 +378,406 @@ pub struct Settings {
     pub login_notice: String,
 }
 impl Settings {
+    fn take_monitor_draft(&mut self) -> MonitorDraft {
+        MonitorDraft {
+            source_generation: std::mem::take(&mut self.source_generation),
+            audio_edits: std::mem::take(&mut self.audio_edits),
+            workspace: std::mem::take(&mut self.workspace),
+            pipes: std::mem::take(&mut self.pipes),
+            drop: std::mem::take(&mut self.drop_draft),
+            shader: self.draft.take(),
+            confirmed: self.confirmed_shader.take(),
+            bundle: self.confirmed_bundle.take(),
+            confirmed_output: self.confirmed_output.take(),
+            explicit: std::mem::take(&mut self.draft_explicit),
+            editor: std::mem::take(&mut self.editor),
+            display: std::mem::take(&mut self.display_draft),
+            policy: std::mem::take(&mut self.render_policy),
+            brightness: std::mem::take(&mut self.brightness),
+            audio: std::mem::take(&mut self.audio),
+            recipe: std::mem::take(&mut self.recipe),
+            audio_draft: std::mem::take(&mut self.audio_draft),
+            audio_editor: std::mem::take(&mut self.audio_editor),
+        }
+    }
+
+    fn install_monitor_draft(&mut self, d: MonitorDraft) {
+        self.source_generation = d.source_generation;
+        self.audio_edits = d.audio_edits;
+        self.workspace = d.workspace;
+        self.pipes = d.pipes;
+        self.drop_draft = d.drop;
+        self.draft = d.shader;
+        self.confirmed_shader = d.confirmed;
+        self.confirmed_bundle = d.bundle;
+        self.confirmed_output = d.confirmed_output;
+        self.draft_explicit = d.explicit;
+        self.editor = d.editor;
+        self.display_draft = d.display;
+        self.render_policy = d.policy;
+        self.brightness = d.brightness;
+        self.audio = d.audio;
+        self.recipe = d.recipe;
+        self.audio_draft = d.audio_draft;
+        self.audio_editor = d.audio_editor;
+        self.editing_overrides = false;
+        self.editing_name = None;
+        if let Some(output) = &self.output {
+            self.pipes.output = output.clone();
+            self.drop_draft.output = output.clone();
+        }
+        self.reset_preview();
+        self.sync_editor(false);
+        self.sync_live_preview();
+    }
+
+    pub(super) fn monitor_profile(&self, output: &str) -> Option<ConfirmedProfile> {
+        use papertoy_profile_store::WallpaperProfile;
+        match self.saved_wallpaper.as_ref()? {
+            WallpaperProfile::Independent { assignments, .. } => {
+                assignments.get(output).map(|a| a.launch(output))
+            }
+            WallpaperProfile::LegacyNamed(p)
+                if p.selected_output == DisplayTarget::Named(output.into()) =>
+            {
+                Some(p.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn monitor_draft_from(profile: ConfirmedProfile, source: Option<String>) -> MonitorDraft {
+        let mut draft = MonitorDraft {
+            display: profile.render.into(),
+            policy: Policy::Override,
+            ..Default::default()
+        };
+        match profile.engine {
+            Engine::PaperToy {
+                content,
+                brightness,
+                audio,
+            } => {
+                match content {
+                    papertoy_profile_store::PaperToyContent::Glsl { shader_path, .. } => {
+                        draft.confirmed = Some(shader_path.into())
+                    }
+                    papertoy_profile_store::PaperToyContent::Bundle { origin, snapshot } => {
+                        draft.confirmed = Some(origin.into());
+                        draft.bundle = Some(snapshot);
+                    }
+                }
+                draft.confirmed_output = source;
+                draft.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
+                draft.audio = audio.mode;
+                draft.recipe = audio.recipe;
+                draft.audio_draft = audio.controls.into();
+            }
+            Engine::Pipes {
+                theme,
+                joints,
+                seed,
+            } => {
+                draft.workspace = Workspace::Pipes;
+                draft.pipes = PipesDraft {
+                    jade: theme == PipesTheme::Jade,
+                    mixed: joints == PipesJoints::Mixed,
+                    seed: rune::TextEdit::new(seed.map_or_else(String::new, |v| v.to_string())),
+                    rate: rune::TextEdit::new(
+                        profile
+                            .render
+                            .fps_cap
+                            .map_or_else(String::new, |v| v.to_string()),
+                    ),
+                    output: profile.selected_output,
+                    touched: false,
+                };
+            }
+            Engine::Drop { .. } => {
+                draft.workspace = Workspace::Drop;
+                draft.drop = DropDraft::from_profile(profile).unwrap_or_default();
+            }
+        }
+        draft
+    }
+
+    pub(super) fn edit_monitor(&mut self, output: String) {
+        if self.apply_pending() || self.microphone_prompt.is_some() {
+            return;
+        }
+        if self.per_monitor && self.output == Some(DisplayTarget::Named(output.clone())) {
+            return;
+        }
+        let old = self.output.clone();
+        let draft = self.take_monitor_draft();
+        if !self.per_monitor {
+            self.shared_draft = Some(draft);
+        } else if let Some(DisplayTarget::Named(old)) = old {
+            self.monitor_drafts.insert(old, draft);
+        }
+        self.per_monitor = true;
+        self.output = Some(DisplayTarget::Named(output.clone()));
+        let d = self
+            .monitor_drafts
+            .remove(&output)
+            .or_else(|| {
+                self.monitor_profile(&output)
+                    .map(|p| Self::monitor_draft_from(p, Some(output.clone())))
+            })
+            .unwrap_or_default();
+        self.install_monitor_draft(d);
+    }
+
+    pub(super) fn edit_shared(&mut self) {
+        if self.per_monitor {
+            if self.apply_pending() || self.microphone_prompt.is_some() {
+                return;
+            }
+            let d = self.take_monitor_draft();
+            if let Some(DisplayTarget::Named(output)) = self.output.take() {
+                self.monitor_drafts.insert(output, d);
+            }
+            self.per_monitor = false;
+            self.output = Some(DisplayTarget::All);
+            let mut d = self.shared_draft.take().unwrap_or_default();
+            let stale = d.confirmed.is_some()
+                && self.shared_snapshot_required()
+                && self.saved_shared_snapshot().is_none();
+            if stale {
+                d.confirmed = None;
+                d.bundle = None;
+                d.confirmed_output = None;
+                d.editor = Default::default();
+                self.preserve_empty_draft = true;
+            }
+            self.install_monitor_draft(d);
+            if stale {
+                self.status(SharedShader::MISSING.into());
+            }
+        } else {
+            if self.output != Some(DisplayTarget::All) {
+                self.edit_preference(Preference::Target);
+                self.output = Some(DisplayTarget::All);
+            }
+            self.pipes.output = DisplayTarget::All;
+            self.drop_draft.output = DisplayTarget::All;
+        }
+    }
+
+    fn shared_snapshot_required(&self) -> bool {
+        !self.per_monitor
+            && matches!(
+                self.saved_wallpaper,
+                Some(papertoy_profile_store::WallpaperProfile::Independent { .. })
+            )
+    }
+
+    fn saved_shared_snapshot(&self) -> Option<&SharedShader> {
+        let snapshot = self.shared_shader_snapshot.as_ref()?;
+        snapshot
+            .resolve(self.saved_wallpaper.as_ref()?)
+            .map(|_| snapshot)
+    }
+
+    pub(super) fn copy_monitor(&mut self, source: String) {
+        if self.apply_pending() || self.microphone_prompt.is_some() {
+            return;
+        }
+        let Some(mut profile) = self.monitor_profile(&source) else {
+            return;
+        };
+        profile.engine.disable_audio();
+        let mut draft = Self::monitor_draft_from(profile, Some(source));
+        let generation = self.next_draft_generation();
+        draft.source_generation = generation;
+        draft.audio_edits = [generation; 3];
+        self.install_monitor_draft(draft);
+    }
+
+    fn next_draft_generation(&mut self) -> u64 {
+        self.draft_clock += 1;
+        self.draft_clock
+    }
+
+    fn active_monitor(&self) -> Option<&str> {
+        match (&self.output, self.per_monitor) {
+            (Some(DisplayTarget::Named(key)), true) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn confirmed_monitor_audio(&self, key: &str) -> Option<MonitorAudio> {
+        match self.confirmed_monitor_engine(key)? {
+            Engine::PaperToy { audio, .. } => Some(MonitorAudio::PaperToy(*audio)),
+            Engine::Drop { settings } => Some(MonitorAudio::Drop(settings.audio)),
+            Engine::Pipes { .. } => None,
+        }
+    }
+
+    fn confirmed_monitor_engine(&self, key: &str) -> Option<&Engine> {
+        let papertoy_profile_store::WallpaperProfile::Independent { assignments, .. } =
+            self.saved_wallpaper.as_ref()?
+        else {
+            return None;
+        };
+        Some(&assignments.get(key)?.engine)
+    }
+
+    fn monitor_submission(&self, action: &Action) -> Option<MonitorSubmission> {
+        if !matches!(
+            action,
+            Action::PerMonitor(_)
+                | Action::MoveAudio(_)
+                | Action::CopyShared
+                | Action::RemoveAssignment(_)
+        ) {
+            return None;
+        }
+        let active = self.active_monitor();
+        let copied_source = match action {
+            Action::PerMonitor(inner) => match inner.as_ref() {
+                Action::Apply(
+                    ShaderSource::ConfirmedOn(source),
+                    DisplayTarget::Named(target),
+                    ..,
+                ) if active == Some(target) => {
+                    self.confirmed_shader.as_ref().map(|path| CopiedSource {
+                        target: target.clone(),
+                        connector: source.clone(),
+                        generation: self.source_generation,
+                        path: path.clone(),
+                        bundle: self.confirmed_bundle.clone(),
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let target = if let Action::PerMonitor(inner) = action {
+            match inner.as_ref() {
+                Action::Apply(_, output, ..) => Some(output.label()),
+                Action::ApplyDrop(p) | Action::ApplyPipes(p) => Some(p.selected_output.label()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut audio = BTreeMap::new();
+        if let Some(papertoy_profile_store::WallpaperProfile::Independent { assignments, .. }) =
+            &self.saved_wallpaper
+        {
+            for key in assignments
+                .keys()
+                .filter(|key| Some(key.as_str()) != target)
+            {
+                let edits = if active == Some(key) {
+                    self.audio_edits
+                } else {
+                    self.monitor_drafts
+                        .get(key)
+                        .map_or([0; 3], |draft| draft.audio_edits)
+                };
+                audio.insert(key.clone(), (self.confirmed_monitor_audio(key), edits));
+            }
+        }
+        Some(MonitorSubmission {
+            copied_source,
+            audio,
+        })
+    }
+
+    fn acknowledge_monitor(&mut self, submission: MonitorSubmission) {
+        let active = self.active_monitor().map(str::to_owned);
+        use papertoy_profile_store::PaperToyContent;
+        if let Some(CopiedSource {
+            target,
+            connector,
+            generation,
+            path,
+            bundle,
+        }) = submission.copied_source
+            && let Some(Engine::PaperToy { content, .. }) = self.confirmed_monitor_engine(&target)
+            && match content {
+                PaperToyContent::Glsl { shader_path, .. } => {
+                    bundle.is_none() && path == std::path::Path::new(shader_path)
+                }
+                PaperToyContent::Bundle { origin, snapshot } => {
+                    bundle.as_ref() == Some(snapshot) && path == std::path::Path::new(origin)
+                }
+            }
+        {
+            let binding = if active.as_ref() == Some(&target) {
+                Some((&mut self.confirmed_output, self.source_generation))
+            } else {
+                self.monitor_drafts
+                    .get_mut(&target)
+                    .map(|d| (&mut d.confirmed_output, d.source_generation))
+            };
+            if let Some((output, current)) = binding
+                && current == generation
+                && output.as_ref() == Some(&connector)
+            {
+                *output = Some(target);
+            }
+        }
+        for (key, (before, submitted)) in submission.audio {
+            let after = self.confirmed_monitor_audio(&key);
+            let Some(after) = after.filter(|value| Some(*value) != before) else {
+                continue;
+            };
+            if active.as_ref() == Some(&key) {
+                let [mode, effects, drop_mode] = self.audio_edits;
+                match after {
+                    MonitorAudio::PaperToy(a) => {
+                        if mode == submitted[AudioEdit::Mode as usize] {
+                            self.audio = a.mode;
+                            self.audio_editor.clear_modes();
+                        }
+                        if effects == submitted[AudioEdit::Effects as usize] {
+                            self.recipe = a.recipe;
+                            self.audio_draft = a.controls.into();
+                            self.audio_editor.clear_effects();
+                        }
+                    }
+                    MonitorAudio::Drop(mode)
+                        if drop_mode == submitted[AudioEdit::DropMode as usize] =>
+                    {
+                        self.drop_draft.set_audio(mode)
+                    }
+                    _ => (),
+                }
+            } else if let Some(draft) = self.monitor_drafts.get_mut(&key) {
+                let [mode, effects, drop_mode] = draft.audio_edits;
+                match after {
+                    MonitorAudio::PaperToy(a) => {
+                        if mode == submitted[AudioEdit::Mode as usize] {
+                            draft.audio = a.mode;
+                            draft.audio_editor.clear_modes();
+                        }
+                        if effects == submitted[AudioEdit::Effects as usize] {
+                            draft.recipe = a.recipe;
+                            draft.audio_draft = a.controls.into();
+                            draft.audio_editor.clear_effects();
+                        }
+                    }
+                    MonitorAudio::Drop(mode)
+                        if drop_mode == submitted[AudioEdit::DropMode as usize] =>
+                    {
+                        draft.drop.set_audio(mode)
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    fn send_wallpaper(&mut self, action: Action) {
+        self.send(if self.per_monitor {
+            Action::PerMonitor(Box::new(action))
+        } else {
+            action
+        });
+    }
     pub(super) fn switch_page(&mut self, next: Page) {
         if self.page != next {
             if self.page == Page::Wallpaper {
@@ -412,6 +878,11 @@ impl Settings {
         }
         let edit = &mut self.preference_draft.current[field as usize];
         *edit = edit.wrapping_add(1);
+    }
+
+    pub(super) fn mark_audio_edit(&mut self, field: AudioEdit) {
+        self.edit_preference(Preference::Audio);
+        self.audio_edits[field as usize] = self.next_draft_generation();
     }
 
     fn preference_edited(&self, field: Preference) -> bool {
@@ -518,6 +989,7 @@ impl Settings {
     }
     pub(super) fn choose_shader(&mut self, path: PathBuf) {
         self.invalidate_microphone_prompt();
+        self.source_generation = self.next_draft_generation();
         self.copy_request = None;
         self.copy_focus = false;
         self.copy_notice.clear();
@@ -526,12 +998,17 @@ impl Settings {
         self.draft_explicit = true;
         self.confirmed_shader = None;
         self.confirmed_bundle = None;
+        self.confirmed_output = None;
+        if !self.per_monitor {
+            self.shared_shader_snapshot = None;
+        }
         self.editor = Default::default();
         self.sync_editor(false);
         self.request_preview();
     }
     pub(super) fn mark_shader_saved(&mut self, path: PathBuf) {
         self.invalidate_microphone_prompt();
+        self.source_generation = self.next_draft_generation();
         self.saved_shader_notice = format!(
             "Saved {}. Wallpaper unchanged.",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -542,6 +1019,10 @@ impl Settings {
         self.draft_explicit = true;
         self.confirmed_shader = None;
         self.confirmed_bundle = None;
+        self.confirmed_output = None;
+        if !self.per_monitor {
+            self.shared_shader_snapshot = None;
+        }
         self.reset_preview();
         self.sync_live_preview();
     }
@@ -990,6 +1471,7 @@ impl Settings {
         {
             let quiet = matches!(action, Action::SetQuiet(true));
             if stop.request(quiet) {
+                self.pending_meter = None;
                 if quiet {
                     self.quiet_starting = true;
                     self.suspend_previews();
@@ -1005,21 +1487,31 @@ impl Settings {
             // The blocking operation already settled. Queue the click behind its reply.
             late_stop = true;
         }
-        let is_shader_apply = matches!(action, Action::Apply(..));
-        let is_apply =
-            is_shader_apply || matches!(action, Action::ApplyPipes(_) | Action::ApplyDrop(_));
+        let is_shader_apply = matches!(action, Action::Apply(..))
+            || matches!(&action, Action::PerMonitor(inner) if matches!(**inner, Action::Apply(..)));
+        let is_apply = is_shader_apply
+            || matches!(
+                action,
+                Action::ApplyPipes(_)
+                    | Action::ApplyDrop(_)
+                    | Action::PerMonitor(_)
+                    | Action::RemoveAssignment(_)
+                    | Action::MoveAudio(_)
+                    | Action::CopyShared
+            );
         if (matches!(action, Action::ResumeFromQuiet) && !self.can_resume_from_quiet())
             || (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
             || (self.quiet.blocks_playback()
-                && matches!(
-                    action,
-                    Action::Apply(..)
-                        | Action::ApplyPipes(_)
-                        | Action::ApplyDrop(_)
-                        | Action::Resume
-                        | Action::Retry
-                        | Action::ConfirmMicrophone(_)
-                ))
+                && (is_apply
+                    || matches!(
+                        action,
+                        Action::Apply(..)
+                            | Action::ApplyPipes(_)
+                            | Action::ApplyDrop(_)
+                            | Action::Resume
+                            | Action::Retry
+                            | Action::ConfirmMicrophone(_)
+                    )))
         {
             return;
         }
@@ -1050,8 +1542,20 @@ impl Settings {
             Action::ConfirmMicrophone(_) => "Microphone capture requested. Waiting for renderer…",
             _ => "Waiting for renderer…",
         };
+        let monitor_submission = self.monitor_submission(&action);
+        let preserved_meter = self.meter_renderer.filter(|_| {
+            self.audio_output
+                .as_deref()
+                .is_some_and(|owner| Controller::keeps_monitor_meter(&action, owner))
+                && matches!(
+                    self.saved_wallpaper,
+                    Some(papertoy_profile_store::WallpaperProfile::Independent { .. })
+                )
+        });
         // A sample already in flight must not repaint a superseded session.
-        self.live_meter.set(None);
+        if preserved_meter.is_none() && !is_screensaver {
+            self.live_meter.set(None);
+        }
         if worker.try_send(Job(id, action, self.quiet_epoch)).is_err() {
             let message = "Worker unavailable. Restart Settings.".into();
             if screensaver_toggle {
@@ -1069,6 +1573,9 @@ impl Settings {
                 .submitted
                 .insert(id, self.preference_draft.current);
         }
+        if let Some(submission) = monitor_submission {
+            self.monitor_submissions.insert(id, submission);
+        }
         if is_screensaver {
             self.screensaver_pending = true;
             if screensaver_toggle {
@@ -1085,6 +1592,7 @@ impl Settings {
                 self.suspend_previews();
             }
             self.generation = id;
+            self.pending_meter = preserved_meter.map(|renderer| (id, renderer));
             self.set_status(pending, message.into());
         }
     }
@@ -1126,9 +1634,34 @@ impl Settings {
         }
         self.retry = r.retry;
         self.playback = r.playback;
+        let entering_independent = matches!(
+            r.wallpaper_profile,
+            Some(papertoy_profile_store::WallpaperProfile::Independent { .. })
+        ) && !matches!(
+            self.saved_wallpaper,
+            Some(papertoy_profile_store::WallpaperProfile::Independent { .. })
+        );
+        self.saved_wallpaper = r.wallpaper_profile.clone();
+        self.wallpaper_v3 = r.wallpaper_v3;
+        if self.wallpaper_v3 && !self.per_monitor {
+            // A peer can migrate the record while Settings is still editing
+            // a legacy target. Shared v3 never submits a literal connector.
+            self.output = Some(DisplayTarget::All);
+            self.pipes.output = DisplayTarget::All;
+            self.drop_draft.output = DisplayTarget::All;
+        }
+        self.running_outputs = r.running_outputs;
+        self.audio_output = r.audio_output;
         self.has_saved_wallpaper = r.has_saved_wallpaper;
         self.running_audio = r.running_audio;
         self.meter_renderer = r.meter_renderer;
+        if quiet_changed
+            || self
+                .pending_meter
+                .is_some_and(|(_, renderer)| Some(renderer) != self.meter_renderer)
+        {
+            self.pending_meter = None;
+        }
         self.save_stop = r.save_stop;
         self.microphone_prompt = r.microphone_prompt;
         self.quiet = r.quiet;
@@ -1139,7 +1672,7 @@ impl Settings {
         }
         // This is the current saved engine, not an acknowledgement of the
         // current draft. Even a later Pause report must clear a stale snapshot.
-        if r.saved_pipes || r.saved_drop {
+        if !self.per_monitor && (r.saved_pipes || r.saved_drop) {
             if let Some(path) = self.confirmed_shader.take() {
                 self.draft.get_or_insert(path);
                 if self.workspace == Workspace::Local {
@@ -1147,6 +1680,7 @@ impl Settings {
                 }
             }
             self.confirmed_bundle = None;
+            self.shared_shader_snapshot = None;
         }
         if r.save_progress {
             self.set_status(StatusKind::Pending, r.text);
@@ -1174,6 +1708,14 @@ impl Settings {
             StatusKind::Notice
         };
         self.quiet_starting = false;
+        if let Some(submission) = r
+            .confirmed_apply
+            .and_then(|id| self.monitor_submissions.remove(&id))
+        {
+            self.acknowledge_monitor(submission);
+        }
+        self.monitor_submissions
+            .retain(|id, _| Some(*id) == r.waiting_apply);
         // Retry may finish a previously parked Apply. Acknowledge the edits
         // it actually saved, not any typing that happened while it waited.
         if let Some(edits) = r
@@ -1185,6 +1727,37 @@ impl Settings {
         self.preference_draft
             .submitted
             .retain(|id, _| Some(*id) == r.waiting_apply);
+        if entering_independent && !self.per_monitor {
+            if let Some(papertoy_profile_store::WallpaperProfile::Independent {
+                overrides, ..
+            }) = &self.saved_wallpaper
+            {
+                self.override_drafts = overrides
+                    .iter()
+                    .map(|(key, render)| (key.clone(), (*render).into()))
+                    .collect();
+            }
+            let output = self
+                .outputs
+                .iter()
+                .find(|output| self.monitor_profile(output).is_some())
+                .cloned()
+                .or_else(|| {
+                    let papertoy_profile_store::WallpaperProfile::Independent {
+                        assignments, ..
+                    } = self.saved_wallpaper.as_ref()?
+                    else {
+                        return None;
+                    };
+                    assignments.keys().next().cloned()
+                });
+            if let Some(output) = output {
+                let was_pending = self.status_kind;
+                self.status_kind = StatusKind::Notice;
+                self.edit_monitor(output);
+                self.status_kind = was_pending;
+            }
+        }
         if let Some(brightness) = r.restored_brightness
             && !self.preference_edited(Preference::Brightness)
         {
@@ -1255,13 +1828,19 @@ impl Settings {
             if !self.draft_explicit {
                 self.reset_preview();
                 self.draft = None;
+                self.shared_shader_snapshot = self
+                    .saved_wallpaper
+                    .as_ref()
+                    .and_then(|wallpaper| SharedShader::from_single(wallpaper, &shader));
                 self.confirmed_shader = Some(shader);
                 self.confirmed_bundle = r.restored_bundle;
+                self.confirmed_output = None;
             }
         }
         self.sync_editor(false);
         self.sync_live_preview();
         self.set_status(kind, r.text);
+        self.pending_meter = None;
         if self.invalidated_prompt.take() == Some(r.id) && self.microphone_prompt.is_some() {
             self.invalidate_microphone_prompt();
         }
@@ -1303,12 +1882,12 @@ impl Settings {
         }
         if self.workspace == Workspace::Drop {
             match self.drop_draft.profile() {
-                Ok(profile) => self.send(Action::ApplyDrop(profile)),
+                Ok(profile) => self.send_wallpaper(Action::ApplyDrop(profile)),
                 Err(message) => self.status(message),
             }
         } else if self.workspace == Workspace::Pipes {
             match self.pipes.profile() {
-                Ok(profile) => self.send(Action::ApplyPipes(profile)),
+                Ok(profile) => self.send_wallpaper(Action::ApplyPipes(profile)),
                 Err(message) => self.status(message.into()),
             }
         } else {
@@ -1340,8 +1919,25 @@ impl Settings {
         }
         let shader = if let Some((path, digest)) = imported {
             Some(ShaderSource::Imported(path, digest))
+        } else if self.confirmed_shader.is_some() && self.shared_snapshot_required() {
+            let Some(snapshot) = self.saved_shared_snapshot().cloned() else {
+                self.confirmed_shader = None;
+                self.confirmed_bundle = None;
+                self.confirmed_output = None;
+                self.editor = Default::default();
+                self.preserve_empty_draft = true;
+                self.reset_preview();
+                self.sync_live_preview();
+                self.status(SharedShader::MISSING.into());
+                return;
+            };
+            Some(ShaderSource::SharedSnapshot(snapshot))
         } else if self.confirmed_shader.is_some() {
-            Some(ShaderSource::Confirmed)
+            Some(
+                self.confirmed_output
+                    .clone()
+                    .map_or(ShaderSource::Confirmed, ShaderSource::ConfirmedOn),
+            )
         } else {
             self.available().cloned().map(ShaderSource::Library)
         };
@@ -1387,13 +1983,18 @@ impl Settings {
         // All Displays forwards the sparse overrides to the renderer. A
         // single connector gets the same precedence through its startup args.
         let connector = match &output {
-            DisplayTarget::Named(name) => overrides.get(name).copied(),
-            DisplayTarget::All => None,
+            DisplayTarget::Named(name) if !self.per_monitor => overrides.get(name).copied(),
+            _ => None,
         };
         let effective = self.effective_render(defaults, connector);
         // Save the raw defaults separately from the resolved Apply snapshot.
         let (audio, recipe, controls) = if self.supports_wallpaper_audio {
-            match self.save_audio_for_apply() {
+            match if self.per_monitor {
+                self.preview_draft(self.selected().map(PathBuf::as_path))
+                    .map(|(mode, recipe, controls, _)| (mode, recipe, controls))
+            } else {
+                self.save_audio_for_apply()
+            } {
                 Ok(value) => value,
                 Err(error) => {
                     self.status(error);
@@ -1405,14 +2006,15 @@ impl Settings {
         };
         let wallpaper = Wallpaper { policy, defaults };
         let saved = self.render_preferences.wallpaper();
-        if (saved.is_some() || policy != Policy::default() || effective != defaults)
+        if !self.per_monitor
+            && (saved.is_some() || policy != Policy::default() || effective != defaults)
             && saved != Some(wallpaper)
             && let Err(error) = self.render_preferences.save_wallpaper(wallpaper)
         {
             self.status(error);
             return;
         }
-        self.send(Action::Apply(
+        self.send_wallpaper(Action::Apply(
             shader, output, effective, audio, recipe, controls, overrides, brightness,
         ));
     }
@@ -1483,7 +2085,7 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
         recipes = recipes.child(
             crate::displays::choice(k, label, s.recipe == recipe, move |s| {
                 if s.recipe != recipe {
-                    s.edit_preference(Preference::Audio);
+                    s.mark_audio_edit(AudioEdit::Effects);
                     s.recipe = recipe;
                     s.refresh_test_beat();
                 }
@@ -1528,7 +2130,10 @@ impl Settings {
             if self.window_open
                 && self.meter_panel_visible
                 && self.meter_window_visible
-                && !self.pending()
+                && (!self.pending()
+                    || self.pending_meter.is_some_and(|(id, renderer)| {
+                        id == self.generation && Some(renderer) == self.meter_renderer
+                    }))
             {
                 self.meter_renderer
             } else {
@@ -1567,7 +2172,8 @@ impl Settings {
         if self.audio == mode {
             return;
         }
-        self.edit_preference(Preference::Audio);
+        self.mark_audio_edit(AudioEdit::Mode);
+        let previous_recipe = self.recipe;
         if mode == AudioMode::Off {
             self.recipe = AudioRecipe::ShaderOnly;
         } else if self.audio == AudioMode::Off
@@ -1577,6 +2183,9 @@ impl Settings {
             self.recipe = AudioRecipe::PulseZoom;
         }
         self.audio = mode;
+        if self.recipe != previous_recipe {
+            self.audio_edits[AudioEdit::Effects as usize] = self.next_draft_generation();
+        }
         self.refresh_test_beat();
     }
 }
@@ -1692,21 +2301,28 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         )
     {
         actions = actions.child(
-            Button::new("Apply wallpaper")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Large)
-                .disabled(
-                    s.apply_pending()
-                        || s.quiet.blocks_playback()
-                        || (s.workspace == Workspace::Drop && s.drop_draft.profile().is_err())
-                        || (s.workspace == Workspace::Local
-                            && s.available().is_none()
-                            && s.confirmed_shader.is_none()),
+            Button::new(&if s.per_monitor {
+                format!(
+                    "Apply to {}",
+                    s.output.as_ref().map_or("monitor", DisplayTarget::label)
                 )
-                .on_press_tx(Settings::apply)
-                .build(k)
-                .key("Apply wallpaper")
-                .press_on_return(),
+            } else {
+                "Apply wallpaper".into()
+            })
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Large)
+            .disabled(
+                s.apply_pending()
+                    || s.quiet.blocks_playback()
+                    || (s.workspace == Workspace::Drop && s.drop_draft.profile().is_err())
+                    || (s.workspace == Workspace::Local
+                        && s.available().is_none()
+                        && s.confirmed_shader.is_none()),
+            )
+            .on_press_tx(Settings::apply)
+            .build(k)
+            .key("Apply wallpaper")
+            .press_on_return(),
         );
     }
     window.child(toolbar.child(tabs).child(actions))
@@ -2084,7 +2700,11 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
         )
         .key("pipes-all-displays"),
     );
-    for connector in &s.outputs {
+    for connector in s
+        .outputs
+        .iter()
+        .filter(|_| crate::displays::legacy_target_choices(s))
+    {
         let output = DisplayTarget::Named(connector.clone());
         targets = targets.child(choice(
             k,
@@ -2097,6 +2717,7 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
             move |s| select(s, output.clone()),
         ));
     }
+    targets = targets.child(crate::displays::per_monitor_choice(s, k));
     if let DisplayTarget::Named(name) = &s.pipes.output
         && !s.outputs.contains(name)
     {
@@ -2114,23 +2735,30 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
             s.pipes.output.label(),
             |s, _| s.folds.hardware = !s.folds.hardware,
             || {
-                col().gap(space::S2).child(targets).child(
-                    row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(space::S2)
-                        .child(caption("FPS cap (optional)"))
-                        .child(
-                            TextInput::new(&s.pipes.rate)
-                                .label("FPS cap")
-                                .placeholder("1 to 360")
-                                .width(Some(110.))
-                                .on_edit(|s: &mut Settings| &mut s.pipes.rate)
-                                .on_change(|s: &mut Settings, _| s.pipes.touched = true)
-                                .build(k)
-                                .key("pipes-fps-cap"),
-                        ),
-                )
+                col()
+                    .gap(space::S2)
+                    .children(
+                        (s.per_monitor || crate::displays::replacing_assignments(s))
+                            .then(|| crate::displays::wallpaper_targets(s, k)),
+                    )
+                    .children((!s.per_monitor).then_some(targets))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(space::S2)
+                            .child(caption("FPS cap (optional)"))
+                            .child(
+                                TextInput::new(&s.pipes.rate)
+                                    .label("FPS cap")
+                                    .placeholder("1 to 360")
+                                    .width(Some(110.))
+                                    .on_edit(|s: &mut Settings| &mut s.pipes.rate)
+                                    .on_change(|s: &mut Settings, _| s.pipes.touched = true)
+                                    .build(k)
+                                    .key("pipes-fps-cap"),
+                            ),
+                    )
             },
         ))
 }

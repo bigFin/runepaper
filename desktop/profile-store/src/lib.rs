@@ -1,6 +1,7 @@
 //! Last-confirmed launcher state. See the README for the Linux filesystem contract.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -291,7 +292,166 @@ struct ProfileV1 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedProfile {
     pub revision: i64,
-    pub profile: ConfirmedProfile,
+    pub profile: WallpaperProfile,
+    v3: bool,
+}
+
+impl SavedProfile {
+    /// Describe the record the writer will publish. Keep v3 once adopted,
+    /// including an explicit transition back to the shared policy.
+    pub fn for_save(revision: i64, profile: WallpaperProfile, prior: Option<&Self>) -> Self {
+        let v3 = matches!(profile, WallpaperProfile::Independent { .. })
+            || (matches!(profile, WallpaperProfile::Shared(_)) && prior.is_some_and(Self::is_v3));
+        Self {
+            revision,
+            profile,
+            v3,
+        }
+    }
+
+    pub fn is_v3(&self) -> bool {
+        self.v3
+    }
+}
+
+/// A launcher record, as distinct from the specification for one child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WallpaperProfile {
+    Shared(ConfirmedProfile),
+    Independent {
+        assignments: BTreeMap<String, Assignment>,
+        overrides: OutputOverrides,
+    },
+    /// A v1/v2 single-output record. Retain its exact legacy selection and
+    /// preferences for compatibility with existing playback witnesses.
+    LegacyNamed(ConfirmedProfile),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    #[serde(default)]
+    pub render: RenderPreferences,
+    pub engine: Engine,
+}
+
+impl Assignment {
+    pub fn launch(&self, output: &str) -> ConfirmedProfile {
+        ConfirmedProfile {
+            selected_output: DisplayTarget::Named(output.into()),
+            render: self.render,
+            overrides: OutputOverrides::new(),
+            engine: self.engine.clone(),
+        }
+    }
+}
+
+impl From<ConfirmedProfile> for WallpaperProfile {
+    fn from(profile: ConfirmedProfile) -> Self {
+        match profile.selected_output {
+            DisplayTarget::All => Self::Shared(profile),
+            DisplayTarget::Named(_) => Self::LegacyNamed(profile),
+        }
+    }
+}
+
+impl PartialEq<ConfirmedProfile> for WallpaperProfile {
+    fn eq(&self, other: &ConfirmedProfile) -> bool {
+        self.single() == Some(other)
+    }
+}
+
+pub fn valid_output(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.len() <= MAX_IDENTIFIER_BYTES
+        && !s.starts_with('-')
+        && !s.contains([',', '='])
+        && !s.chars().any(char::is_control)
+}
+
+impl Engine {
+    pub fn audio_mode(&self) -> AudioMode {
+        match self {
+            Self::PaperToy { audio, .. } => audio.mode,
+            Self::Drop { settings } => settings.audio,
+            Self::Pipes { .. } => AudioMode::Off,
+        }
+    }
+
+    pub fn disable_audio(&mut self) {
+        match self {
+            Self::PaperToy { audio, .. } => *audio = AudioSettings::default(),
+            Self::Drop { settings } => settings.audio = AudioMode::Off,
+            Self::Pipes { .. } => (),
+        }
+    }
+}
+
+impl WallpaperProfile {
+    pub fn glsl(&self) -> Option<LegacyGlsl<'_>> {
+        self.single()?.glsl()
+    }
+
+    pub fn legacy_glsl(&self) -> Option<LegacyGlsl<'_>> {
+        self.single()?.legacy_glsl()
+    }
+
+    pub fn single(&self) -> Option<&ConfirmedProfile> {
+        match self {
+            Self::Shared(p) | Self::LegacyNamed(p) => Some(p),
+            Self::Independent { .. } => None,
+        }
+    }
+
+    pub fn single_mut(&mut self) -> Option<&mut ConfirmedProfile> {
+        match self {
+            Self::Shared(p) | Self::LegacyNamed(p) => Some(p),
+            Self::Independent { .. } => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Shared(profile) if profile.selected_output == DisplayTarget::All => {
+                profile.validate()
+            }
+            Self::LegacyNamed(profile)
+                if matches!(profile.selected_output, DisplayTarget::Named(_)) =>
+            {
+                profile.validate()
+            }
+            Self::Shared(_) | Self::LegacyNamed(_) => {
+                Err("Wallpaper policy does not match its output.")
+            }
+            Self::Independent {
+                assignments,
+                overrides,
+            } => {
+                if assignments.is_empty() {
+                    return Err("Assign a wallpaper to at least one monitor.");
+                }
+                if assignments
+                    .values()
+                    .filter(|a| a.engine.audio_mode() != AudioMode::Off)
+                    .count()
+                    > 1
+                {
+                    return Err("Only one monitor can capture audio.");
+                }
+                // These are retained editor preferences, not launch inputs.
+                // Old documents allowed more spellings for override keys.
+                validate_overrides(overrides)?;
+                for (output, assignment) in assignments {
+                    if !valid_output(output) {
+                        return Err("Expected one literal output name.");
+                    }
+                    assignment.launch(output).validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 fn legacy_audio<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AudioMode, D::Error> {
@@ -587,6 +747,23 @@ struct DocumentV2<T> {
     last_confirmed: T,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+enum ProfileV3 {
+    Shared {
+        #[serde(default)]
+        render: RenderPreferences,
+        #[serde(default, skip_serializing_if = "OutputOverrides::is_empty")]
+        overrides: OutputOverrides,
+        engine: Engine,
+    },
+    Independent {
+        assignments: BTreeMap<String, Assignment>,
+        #[serde(default, skip_serializing_if = "OutputOverrides::is_empty")]
+        overrides: OutputOverrides,
+    },
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("profile directory is busy; retry later")]
@@ -672,12 +849,36 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
             if profile.legacy_glsl().is_none() {
                 return Err(corrupt("unsupported v1 audio settings"));
             }
-            (doc.revision, profile)
+            (doc.revision, profile.into())
         }
         2 => {
             let doc: DocumentV2<ConfirmedProfile> =
                 toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
-            (doc.revision, doc.last_confirmed)
+            (doc.revision, doc.last_confirmed.into())
+        }
+        3 => {
+            let doc: DocumentV2<ProfileV3> =
+                toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
+            let profile = match doc.last_confirmed {
+                ProfileV3::Shared {
+                    render,
+                    overrides,
+                    engine,
+                } => WallpaperProfile::Shared(ConfirmedProfile {
+                    selected_output: DisplayTarget::All,
+                    render,
+                    overrides,
+                    engine,
+                }),
+                ProfileV3::Independent {
+                    assignments,
+                    overrides,
+                } => WallpaperProfile::Independent {
+                    assignments,
+                    overrides,
+                },
+            };
+            (doc.revision, profile)
         }
         _ => return Err(StoreError::UnsupportedVersion(version)),
     };
@@ -685,7 +886,11 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
         return Err(corrupt("revision must be positive"));
     }
     profile.validate().map_err(corrupt)?;
-    Ok(Some(SavedProfile { revision, profile }))
+    Ok(Some(SavedProfile {
+        revision,
+        profile,
+        v3: version == 3,
+    }))
 }
 
 /// Replace `launcher.toml` only after checking its current contents under the writer lock.
@@ -701,6 +906,30 @@ pub fn save_confirmed(
     save_impl(dir, expected, profile, || Ok(()), File::sync_all)
 }
 
+pub fn save_wallpaper(
+    dir: &Path,
+    expected: Option<&SavedProfile>,
+    profile: &WallpaperProfile,
+) -> Result<i64, StoreError> {
+    save_record(dir, expected, profile, || Ok(()), File::sync_all)
+}
+
+/// Validate and measure the exact document before playback is changed.
+pub fn preflight(
+    expected: Option<&SavedProfile>,
+    profile: &WallpaperProfile,
+) -> Result<(), StoreError> {
+    let revision = next_revision(expected)?;
+    encode(revision, profile, expected).map(drop)
+}
+
+fn next_revision(expected: Option<&SavedProfile>) -> Result<i64, StoreError> {
+    expected
+        .map_or(0, |s| s.revision)
+        .checked_add(1)
+        .ok_or(StoreError::RevisionExhausted)
+}
+
 /// One-shot test gate at the actual write boundary, scoped to a fixture profile.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -713,13 +942,15 @@ pub mod test_hooks {
     type Hook = Box<dyn FnOnce() -> io::Result<()> + Send>;
     static BEFORE_REPLACE: LazyLock<Mutex<HashMap<PathBuf, Hook>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    static BEFORE_DIRECTORY_SYNC: LazyLock<Mutex<HashMap<PathBuf, Hook>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
 
     #[must_use]
-    pub struct Registration(PathBuf);
+    pub struct Registration(PathBuf, &'static Mutex<HashMap<PathBuf, Hook>>);
 
     impl Drop for Registration {
         fn drop(&mut self) {
-            BEFORE_REPLACE.lock().unwrap().remove(&self.0);
+            self.1.lock().unwrap().remove(&self.0);
         }
     }
 
@@ -727,17 +958,34 @@ pub mod test_hooks {
         dir: &Path,
         hook: impl FnOnce() -> io::Result<()> + Send + 'static,
     ) -> Registration {
+        register(&BEFORE_REPLACE, dir, Box::new(hook))
+    }
+
+    pub fn before_next_directory_sync(
+        dir: &Path,
+        hook: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> Registration {
+        register(&BEFORE_DIRECTORY_SYNC, dir, Box::new(hook))
+    }
+
+    fn register(
+        hooks: &'static Mutex<HashMap<PathBuf, Hook>>,
+        dir: &Path,
+        hook: Hook,
+    ) -> Registration {
         let dir = std::path::absolute(dir).unwrap();
-        let replaced = BEFORE_REPLACE
-            .lock()
-            .unwrap()
-            .insert(dir.clone(), Box::new(hook));
+        let replaced = hooks.lock().unwrap().insert(dir.clone(), hook);
         assert!(replaced.is_none());
-        Registration(dir)
+        Registration(dir, hooks)
     }
 
     pub(super) fn run_before_replace(dir: &Path) -> io::Result<()> {
         let hook = BEFORE_REPLACE.lock().unwrap().remove(dir);
+        hook.map_or(Ok(()), |run| run())
+    }
+
+    pub(super) fn run_before_directory_sync(dir: &Path) -> io::Result<()> {
+        let hook = BEFORE_DIRECTORY_SYNC.lock().unwrap().remove(dir);
         hook.map_or(Ok(()), |run| run())
     }
 }
@@ -746,6 +994,22 @@ fn save_impl(
     dir: &Path,
     expected: Option<&SavedProfile>,
     profile: &ConfirmedProfile,
+    before_replace: impl FnOnce() -> io::Result<()>,
+    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<i64, StoreError> {
+    save_record(
+        dir,
+        expected,
+        &profile.clone().into(),
+        before_replace,
+        sync_directory,
+    )
+}
+
+fn save_record(
+    dir: &Path,
+    expected: Option<&SavedProfile>,
+    profile: &WallpaperProfile,
     before_replace: impl FnOnce() -> io::Result<()>,
     sync_directory: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<i64, StoreError> {
@@ -759,32 +1023,8 @@ fn save_impl(
             actual: actual.as_ref().map(|s| s.revision),
         });
     }
-    let revision = actual
-        .map(|s| s.revision)
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(StoreError::RevisionExhausted)?;
-    profile
-        .validate()
-        .map_err(|e| StoreError::InvalidCandidate(e.into()))?;
-    let text = match profile.to_v1() {
-        Some(last_confirmed) => toml::to_string(&DocumentV1 {
-            version: 1,
-            revision,
-            last_confirmed,
-        }),
-        None => toml::to_string(&DocumentV2 {
-            version: 2,
-            revision,
-            last_confirmed: profile,
-        }),
-    }
-    .map_err(|e| StoreError::InvalidCandidate(e.to_string()))?;
-    if text.len() > MAX_DOCUMENT_BYTES {
-        return Err(StoreError::InvalidCandidate(
-            "document exceeds 8 MiB".into(),
-        ));
-    }
+    let revision = next_revision(expected)?;
+    let text = encode(revision, profile, expected)?;
     let mut staging = NamedTempFile::with_prefix_in(".launcher-", &dir)?;
     staging.write_all(text.as_bytes())?;
     staging.as_file().sync_all()?;
@@ -792,8 +1032,87 @@ fn save_impl(
     test_hooks::run_before_replace(&dir)?;
     before_replace()?;
     staging.persist(path).map_err(|e| e.error)?;
+    #[cfg(feature = "test-hooks")]
+    test_hooks::run_before_directory_sync(&dir).map_err(StoreError::DurabilityUncertain)?;
     sync_directory(&lock.0).map_err(StoreError::DurabilityUncertain)?;
     Ok(revision)
+}
+
+fn encode(
+    revision: i64,
+    profile: &WallpaperProfile,
+    expected: Option<&SavedProfile>,
+) -> Result<String, StoreError> {
+    if expected.is_some_and(SavedProfile::is_v3)
+        && matches!(profile, WallpaperProfile::LegacyNamed(_))
+    {
+        return Err(StoreError::InvalidCandidate("Choose an independent assignment or the shared policy; a v3 profile cannot be downgraded to a legacy target.".into()));
+    }
+    profile
+        .validate()
+        .map_err(|e| StoreError::InvalidCandidate(e.into()))?;
+    let text = match profile {
+        WallpaperProfile::Shared(p) if expected.is_some_and(SavedProfile::is_v3) => {
+            #[derive(Serialize)]
+            struct Shared<'a> {
+                mode: &'static str,
+                render: RenderPreferences,
+                engine: &'a Engine,
+                #[serde(skip_serializing_if = "OutputOverrides::is_empty")]
+                overrides: &'a OutputOverrides,
+            }
+            toml::to_string(&DocumentV2 {
+                version: 3,
+                revision,
+                last_confirmed: Shared {
+                    mode: "shared",
+                    render: p.render,
+                    engine: &p.engine,
+                    overrides: &p.overrides,
+                },
+            })
+        }
+        WallpaperProfile::Shared(p) | WallpaperProfile::LegacyNamed(p) => match p.to_v1() {
+            Some(last_confirmed) => toml::to_string(&DocumentV1 {
+                version: 1,
+                revision,
+                last_confirmed,
+            }),
+            None => toml::to_string(&DocumentV2 {
+                version: 2,
+                revision,
+                last_confirmed: p,
+            }),
+        },
+        WallpaperProfile::Independent {
+            assignments,
+            overrides,
+        } => {
+            #[derive(Serialize)]
+            struct Independent<'a> {
+                mode: &'static str,
+                assignments: &'a BTreeMap<String, Assignment>,
+                #[serde(skip_serializing_if = "OutputOverrides::is_empty")]
+                overrides: &'a OutputOverrides,
+            }
+            toml::to_string(&DocumentV2 {
+                version: 3,
+                revision,
+                last_confirmed: Independent {
+                    mode: "independent",
+                    assignments,
+                    overrides,
+                },
+            })
+        }
+    }
+    .map_err(|e| StoreError::InvalidCandidate(e.to_string()))?;
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(StoreError::InvalidCandidate(
+            "document exceeds 8 MiB".into(),
+        ));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

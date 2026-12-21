@@ -155,7 +155,16 @@ fn quit(s: &mut Settings) {
     s.validator.take();
     s.emblem.take();
     s.tray.take();
-    if s.pipes_renderer.is_some() || s.drop_renderer.is_some() || s.meter_renderer.is_some() {
+    if s.pipes_renderer.is_some()
+        || s.drop_renderer.is_some()
+        || s.meter_renderer.is_some()
+        || s.per_monitor
+        || matches!(
+            s.saved_wallpaper,
+            Some(papertoy_profile_store::WallpaperProfile::Independent { .. })
+        )
+        || s.save_stop.is_some()
+    {
         s.reset_preview();
         // Rune exits directly after this callback. Wait for both the wallpaper
         // and preview owners to reap their children, with one shared deadline.
@@ -249,6 +258,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         path.as_deref(),
     );
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    let wallpaper_topology = owned.topology.clone();
     owned.pipes_renderer = pipes_renderer.clone();
     owned.drop_renderer = drop_renderer.clone();
     let (transactions_alive, quit_workers) = std::sync::mpsc::channel();
@@ -370,15 +380,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     let lookup = app.handle();
     let watch = app.handle();
+    let ready_topology = wallpaper_topology.clone();
     let app = app.on_displays(move |_, displays| {
         let snapshot = displays::discover(displays);
+        wallpaper_topology.publish(snapshot.names().iter().cloned());
         watch.update(move |s, _| snapshot.install(s));
     });
     let app = app.on_ready(move |_| {
         let file_browser = lookup.clone();
+        let topology = ready_topology.clone();
         lookup.update(move |s, tx| {
             s.folders.set_file_browser_handle(file_browser);
             s.ready();
+            topology.publish(s.outputs.iter().cloned());
             s.set_meter_window_visible(tx.window_visible());
         });
     });

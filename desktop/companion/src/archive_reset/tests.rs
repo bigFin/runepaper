@@ -149,7 +149,7 @@ fn interrupted_reset_keeps_an_unchanged_conflict_or_empty_slot_with_exact_archiv
         let active = dir.join(key(recovery::NAME));
         fs::write(&disk, KNOWN).unwrap();
         let prior = papertoy_profile_store::load(dir).unwrap().unwrap();
-        let mut attempted = prior.profile.clone();
+        let mut attempted = prior.profile.single().unwrap().clone();
         let papertoy_profile_store::Engine::PaperToy {
             content: papertoy_profile_store::PaperToyContent::Glsl { shader_source, .. },
             ..

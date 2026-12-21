@@ -1,4 +1,192 @@
 use super::*;
+
+fn independent_fixture() -> WallpaperProfile {
+    WallpaperProfile::Independent {
+        assignments: BTreeMap::from([
+            (
+                "DP-1".into(),
+                Assignment {
+                    render: RenderPreferences {
+                        fps_cap: Some(31),
+                        ..Default::default()
+                    },
+                    engine: profile("exact\r\n").engine,
+                },
+            ),
+            (
+                "DP.2".into(),
+                Assignment {
+                    render: Default::default(),
+                    engine: Engine::Pipes {
+                        theme: PipesTheme::Jade,
+                        joints: PipesJoints::Mixed,
+                        seed: Some(u64::MAX),
+                    },
+                },
+            ),
+            (
+                "all".into(),
+                Assignment {
+                    render: Default::default(),
+                    engine: Engine::Drop {
+                        settings: DropSettings::default(),
+                    },
+                },
+            ),
+        ]),
+        overrides: BTreeMap::from([(
+            "DP-1".into(),
+            RenderPreferences {
+                fps_cap: Some(55),
+                ..Default::default()
+            },
+        )]),
+    }
+}
+
+#[test]
+fn v3_round_trip_retains_editor_overrides_and_literal_all() {
+    let root = tempdir().unwrap();
+    let p = independent_fixture();
+    assert_eq!(save_wallpaper(root.path(), None, &p).unwrap(), 1);
+    let file = root.path().join(PROFILE_FILENAME);
+    let bytes = fs::read_to_string(&file).unwrap();
+    let toml: toml::Value = toml::from_str(&bytes).unwrap();
+    assert_eq!(toml["version"].as_integer(), Some(3));
+    assert_eq!(toml["last_confirmed"]["mode"].as_str(), Some("independent"));
+    assert_eq!(
+        toml["last_confirmed"]["assignments"]["DP.2"]["engine"]["kind"].as_str(),
+        Some("pipes")
+    );
+    let observed = load(root.path()).unwrap().unwrap();
+    assert_eq!(observed.profile, p);
+    assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+    let WallpaperProfile::Independent {
+        assignments,
+        overrides,
+    } = observed.profile
+    else {
+        panic!()
+    };
+    let projected = assignments["DP-1"].launch("DP-1");
+    assert_eq!(projected.render.fps_cap, Some(31));
+    assert!(projected.overrides.is_empty());
+    assert_eq!(overrides["DP-1"].fps_cap, Some(55));
+    assert_eq!(
+        assignments["all"].launch("all").selected_output,
+        DisplayTarget::Named("all".into())
+    );
+}
+
+#[test]
+fn v3_rejects_empty_maps_invalid_literals_and_multiple_audio_owners() {
+    let root = tempdir().unwrap();
+    for connector in ["", " DP-1", "DP-1 ", "-DP-1", "DP=1", "DP,1", "DP\n1"] {
+        let mut p = independent_fixture();
+        let WallpaperProfile::Independent { assignments, .. } = &mut p else {
+            panic!()
+        };
+        let assignment = assignments.remove("DP-1").unwrap();
+        assignments.insert(connector.into(), assignment);
+        assert!(
+            matches!(
+                save_wallpaper(root.path(), None, &p),
+                Err(StoreError::InvalidCandidate(_))
+            ),
+            "{connector:?}"
+        );
+    }
+    let mut p = independent_fixture();
+    let WallpaperProfile::Independent { assignments, .. } = &mut p else {
+        panic!()
+    };
+    assignments.clear();
+    assert!(preflight(None, &p).is_err());
+    let mut p = independent_fixture();
+    let WallpaperProfile::Independent { assignments, .. } = &mut p else {
+        panic!()
+    };
+    let Engine::PaperToy { audio, .. } = &mut assignments.get_mut("DP-1").unwrap().engine else {
+        panic!()
+    };
+    audio.mode = AudioMode::SystemPlayback;
+    let Engine::Drop { settings } = &mut assignments.get_mut("all").unwrap().engine else {
+        panic!()
+    };
+    settings.audio = AudioMode::Microphone;
+    assert!(
+        matches!(preflight(None, &p), Err(StoreError::InvalidCandidate(message)) if message.contains("one monitor"))
+    );
+    assert!(!root.path().join(PROFILE_FILENAME).exists());
+}
+
+#[test]
+fn v3_preflight_size_and_full_record_cas() {
+    let root = tempdir().unwrap();
+    let p = independent_fixture();
+    save_wallpaper(root.path(), None, &p).unwrap();
+    let observed = load(root.path()).unwrap().unwrap();
+    let path = root.path().join(PROFILE_FILENAME);
+    let mut next = p.clone();
+    let WallpaperProfile::Independent { assignments, .. } = &mut next else {
+        panic!()
+    };
+    assignments.get_mut("DP-1").unwrap().render.fps_cap = Some(21);
+    let peer = encode(1, &next, Some(&observed)).unwrap();
+    fs::write(&path, &peer).unwrap();
+    assert!(matches!(
+        save_wallpaper(root.path(), Some(&observed), &p),
+        Err(StoreError::Conflict {
+            expected: Some(1),
+            actual: Some(1)
+        })
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), peer);
+    let mut next = p;
+    let WallpaperProfile::Independent { assignments, .. } = &mut next else {
+        panic!()
+    };
+    let mut large = profile("large");
+    *source(&mut large) = "x".repeat(MAX_SHADER_SOURCE_BYTES);
+    for n in 0..8 {
+        assignments.insert(
+            format!("HDMI-{n}"),
+            Assignment {
+                engine: large.engine.clone(),
+                render: Default::default(),
+            },
+        );
+    }
+    assert!(
+        matches!(preflight(Some(&observed), &next), Err(StoreError::InvalidCandidate(message)) if message.contains("8 MiB"))
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), peer);
+}
+
+#[test]
+fn v3_explicit_shared_policy_keeps_schema_and_sparse_overrides() {
+    let root = tempdir().unwrap();
+    save_wallpaper(root.path(), None, &independent_fixture()).unwrap();
+    let prior = load(root.path()).unwrap().unwrap();
+    let mut shared = profile("shared");
+    shared.selected_output = DisplayTarget::All;
+    shared.overrides.insert(
+        "DP-1".into(),
+        RenderPreferences {
+            fps_cap: Some(22),
+            ..Default::default()
+        },
+    );
+    save_confirmed(root.path(), Some(&prior), &shared).unwrap();
+    let raw = fs::read_to_string(root.path().join(PROFILE_FILENAME)).unwrap();
+    assert!(raw.starts_with("version = 3\n"));
+    assert!(raw.contains("mode = \"shared\""));
+    assert!(!raw.contains("selected_output"));
+    assert_eq!(
+        load(root.path()).unwrap().unwrap(),
+        SavedProfile::for_save(2, shared.into(), Some(&prior))
+    );
+}
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, ExitStatus};
 use tempfile::tempdir;
@@ -39,7 +227,7 @@ fps_cap = 24
     let new = tempdir().unwrap();
     fs::write(old.path().join(PROFILE_FILENAME), ORIGINAL).unwrap();
     let saved = load(old.path()).unwrap().unwrap();
-    assert_eq!(save_confirmed(new.path(), None, &saved.profile).unwrap(), 1);
+    assert_eq!(save_wallpaper(new.path(), None, &saved.profile).unwrap(), 1);
     assert_eq!(
         fs::read(new.path().join(PROFILE_FILENAME)).unwrap(),
         ORIGINAL.as_bytes()
@@ -64,7 +252,7 @@ fn explicit_all_policy_and_literal_names_roundtrip_without_migration_writes() {
         assert_eq!(saved.revision, 7);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(
-            save_confirmed(dir.path(), Some(&saved), &saved.profile).unwrap(),
+            save_wallpaper(dir.path(), Some(&saved), &saved.profile).unwrap(),
             8
         );
         let reread: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -99,8 +287,16 @@ fn display_preferences_survive_save_and_restore() {
     let restored = load(dir.path())
         .expect("read custom render preferences")
         .unwrap();
-    assert_eq!(restored.profile.render.render_scale_percent, None);
-    save_confirmed(dir.path(), Some(&restored), &restored.profile).unwrap();
+    assert_eq!(
+        restored
+            .profile
+            .single()
+            .unwrap()
+            .render
+            .render_scale_percent,
+        None
+    );
+    save_wallpaper(dir.path(), Some(&restored), &restored.profile).unwrap();
     let value: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let want: toml::Value = toml::from_str(fields).unwrap();
     assert_eq!(
@@ -124,12 +320,15 @@ fn v1_scale_round_trips_and_rejects_conflicting_or_invalid_sizes() {
     for percent in [25, 50, 75, 100] {
         fs::write(&path, format!("{doc}render_scale_percent = {percent}\n[last_confirmed.overrides.DP-1]\nrender_scale_percent = 63\n")).unwrap();
         let saved = load(root.path()).unwrap().unwrap();
-        assert_eq!(saved.profile.render.render_scale_percent, Some(percent));
         assert_eq!(
-            saved.profile.overrides["DP-1"].render_scale_percent,
+            saved.profile.single().unwrap().render.render_scale_percent,
+            Some(percent)
+        );
+        assert_eq!(
+            saved.profile.single().unwrap().overrides["DP-1"].render_scale_percent,
             Some(63)
         );
-        save_confirmed(root.path(), Some(&saved), &saved.profile).unwrap();
+        save_wallpaper(root.path(), Some(&saved), &saved.profile).unwrap();
         assert_eq!(load(root.path()).unwrap().unwrap().profile, saved.profile);
     }
     fs::write(
@@ -152,6 +351,8 @@ fn playback_roundtrips_but_is_never_inferred_from_an_old_profile() {
             .unwrap()
             .unwrap()
             .profile
+            .single()
+            .unwrap()
             .legacy_glsl()
             .unwrap()
             .audio,
@@ -160,7 +361,7 @@ fn playback_roundtrips_but_is_never_inferred_from_an_old_profile() {
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
     fs::write(&path, format!("{legacy}audio = 'system-playback'\n")).unwrap();
     let saved = load(dir).expect("restore playback").unwrap();
-    save_confirmed(dir, Some(&saved), &saved.profile).unwrap();
+    save_wallpaper(dir, Some(&saved), &saved.profile).unwrap();
     assert_eq!(load(dir).unwrap().unwrap().profile, saved.profile);
     let doc: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
@@ -170,7 +371,7 @@ fn playback_roundtrips_but_is_never_inferred_from_an_old_profile() {
     let unknown = format!("{legacy}audio = 'microphone'\n");
     fs::write(&path, &unknown).unwrap();
     assert!(matches!(
-        save_confirmed(dir, Some(&saved), &saved.profile),
+        save_wallpaper(dir, Some(&saved), &saved.profile),
         Err(StoreError::Corrupt(_))
     ));
     assert_eq!(fs::read_to_string(path).unwrap(), unknown);
@@ -207,7 +408,7 @@ fn playback_recipe_roundtrips_and_invalid_recipes_require_recovery() {
     let saved = load(root.path())
         .expect("supported playback recipe")
         .unwrap();
-    save_confirmed(root.path(), Some(&saved), &saved.profile).unwrap();
+    save_wallpaper(root.path(), Some(&saved), &saved.profile).unwrap();
     let encoded: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
         encoded["last_confirmed"]["recipe"].as_str(),
@@ -221,7 +422,7 @@ fn playback_recipe_roundtrips_and_invalid_recipes_require_recovery() {
         fs::write(&path, &bad).unwrap();
         assert!(matches!(load(root.path()), Err(StoreError::Corrupt(_))));
         assert!(matches!(
-            save_confirmed(root.path(), Some(&saved), &saved.profile),
+            save_wallpaper(root.path(), Some(&saved), &saved.profile),
             Err(StoreError::Corrupt(_))
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad);
@@ -236,7 +437,7 @@ fn sparse_exact_overrides_roundtrip_without_rewriting_on_load() {
     fs::write(&path, doc).unwrap();
     let saved = load(root.path()).expect("read sparse overrides").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), doc);
-    save_confirmed(root.path(), Some(&saved), &saved.profile).unwrap();
+    save_wallpaper(root.path(), Some(&saved), &saved.profile).unwrap();
     let after: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let before: toml::Value = toml::from_str(doc).unwrap();
     assert_eq!(before["last_confirmed"], after["last_confirmed"]);
@@ -287,7 +488,12 @@ fn resolved_audio_round_trip_and_invalid_combinations() {
     );
     let old = load(tmp.path()).unwrap().unwrap();
     assert_eq!(
-        old.profile.legacy_glsl().unwrap().audio_controls,
+        old.profile
+            .single()
+            .unwrap()
+            .legacy_glsl()
+            .unwrap()
+            .audio_controls,
         AudioControls::default()
     );
     audio(&mut p).controls.time_strength_percent = 0;
@@ -396,7 +602,16 @@ fn brightness_is_optional_validated_and_never_an_override() {
     let legacy = fs::read_to_string(&p).unwrap();
     assert!(!legacy.contains("brightness"));
     let saved = load(dir).unwrap().unwrap();
-    assert_eq!(saved.profile.legacy_glsl().unwrap().brightness, 100);
+    assert_eq!(
+        saved
+            .profile
+            .single()
+            .unwrap()
+            .legacy_glsl()
+            .unwrap()
+            .brightness,
+        100
+    );
     let Engine::PaperToy { brightness, .. } = &mut candidate.engine else {
         panic!()
     };
@@ -440,7 +655,8 @@ fn restore_recovers_exact_source_after_origin_is_deleted() {
     fs::write(&origin, "// changed since confirmation").unwrap();
     save_confirmed(dir, None, &candidate).unwrap();
     fs::remove_file(&origin).unwrap();
-    let restored = load(dir).unwrap().unwrap().profile;
+    let record = load(dir).unwrap().unwrap();
+    let restored = record.profile.single().unwrap();
     assert_eq!(
         restored.legacy_glsl().unwrap().shader_source.as_bytes(),
         source.as_bytes()
@@ -471,6 +687,8 @@ fn source_roundtrips_at_byte_limit_and_across_toml_string_styles() {
         assert_eq!(
             saved
                 .profile
+                .single()
+                .unwrap()
                 .legacy_glsl()
                 .unwrap()
                 .shader_source
@@ -542,9 +760,9 @@ fn same_revision_conflicts_on_source_bytes_or_settings() {
     assert_eq!(save_confirmed(dir, None, &profile("old")).unwrap(), 1);
     let prior = load(dir).unwrap().unwrap();
     let original = fs::read_to_string(&path).unwrap();
-    let mut changed_source = prior.profile.clone();
+    let mut changed_source = prior.profile.single().unwrap().clone();
     source(&mut changed_source).push('\n');
-    let mut changed_settings = prior.profile.clone();
+    let mut changed_settings = prior.profile.single().unwrap().clone();
     changed_settings.render.fps_cap = Some(24);
     for changed in [changed_source, changed_settings] {
         let winner = toml::to_string(&DocumentV1 {
@@ -568,7 +786,7 @@ fn same_revision_conflicts_on_source_bytes_or_settings() {
     // Comparing parsed records is not sensitive to TOML spelling or comments.
     fs::write(&path, format!("# same record\n{original}")).unwrap();
     assert_eq!(
-        save_confirmed(dir, Some(&prior), &prior.profile).unwrap(),
+        save_wallpaper(dir, Some(&prior), &prior.profile).unwrap(),
         2
     );
     fs::remove_file(&path).unwrap();
@@ -596,10 +814,7 @@ fn successful_write_replace_and_reopen() {
     assert_eq!(save_confirmed(dir, Some(&prior), &next).unwrap(), 2);
     assert_eq!(
         load(dir).unwrap(),
-        Some(SavedProfile {
-            revision: 2,
-            profile: next
-        })
+        Some(SavedProfile::for_save(2, next.into(), Some(&prior)))
     );
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
     let mut old = String::new();
@@ -652,15 +867,15 @@ fn corrupt_documents_are_preserved_byte_for_byte() {
 fn unsupported_version_wins_over_unknown_payload_and_is_preserved() {
     let root = tempdir().unwrap();
     let path = root.path().join(PROFILE_FILENAME);
-    let bytes = b"# do not rewrite\nversion = 3\n[entirely_new]\nalpha = true\n";
+    let bytes = b"# do not rewrite\nversion = 4\n[entirely_new]\nalpha = true\n";
     fs::write(&path, bytes).unwrap();
     assert!(matches!(
         load(root.path()),
-        Err(StoreError::UnsupportedVersion(3))
+        Err(StoreError::UnsupportedVersion(4))
     ));
     assert!(matches!(
         save_confirmed(root.path(), None, &profile("next")),
-        Err(StoreError::UnsupportedVersion(3))
+        Err(StoreError::UnsupportedVersion(4))
     ));
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
@@ -737,10 +952,11 @@ fn directory_sync_error_reports_replacement_not_rollback() {
     assert!(matches!(err, StoreError::DurabilityUncertain(_)));
     assert_eq!(
         load(dir).unwrap(),
-        Some(SavedProfile {
-            revision: 2,
-            profile: profile("new")
-        })
+        Some(SavedProfile::for_save(
+            2,
+            profile("new").into(),
+            Some(&prior)
+        ))
     );
     assert!(matches!(
         save_confirmed(dir, Some(&prior), &profile("retry")),
@@ -1143,7 +1359,7 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
     assert!(std::str::from_utf8(&raw).unwrap().contains("version = 2"));
     assert_eq!(
         load(&dir).unwrap(),
-        Some(SavedProfile { revision, profile })
+        Some(SavedProfile::for_save(revision, profile.into(), None))
     );
     assert_eq!(std::fs::read(&path).unwrap(), raw);
 }

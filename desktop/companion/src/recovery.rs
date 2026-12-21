@@ -1,6 +1,7 @@
 //! A durable witness for one save. Only the playback-gate owner may publish or retire it.
 use papertoy_profile_store::{
     AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget, RenderPreferences, SavedProfile,
+    WallpaperProfile,
 };
 use std::{
     fs::{self, File},
@@ -27,18 +28,26 @@ impl Intent {
         prior: Option<&SavedProfile>,
         candidate: &ConfirmedProfile,
     ) -> io::Result<Self> {
+        Self::for_wallpaper(prior, &candidate.clone().into())
+    }
+
+    pub(crate) fn for_wallpaper(
+        prior: Option<&SavedProfile>,
+        candidate: &WallpaperProfile,
+    ) -> io::Result<Self> {
         let revision = prior
             .map_or(0, |p| p.revision)
             .checked_add(1)
             .ok_or_else(|| io::Error::other("profile revision exhausted"))?;
+        let candidate = SavedProfile::for_save(revision, candidate.clone(), prior);
         Ok(Self {
-            prior: prior.map(|p| identity(p.revision, &p.profile)),
-            candidate: identity(revision, candidate),
+            prior: prior.map(wallpaper_identity),
+            candidate: wallpaper_identity(&candidate),
         })
     }
 
     pub(crate) fn check(self, visible: Option<&SavedProfile>) -> io::Result<()> {
-        let found = visible.map(|p| identity(p.revision, &p.profile));
+        let found = visible.map(wallpaper_identity);
         if found == self.prior || found == Some(self.candidate) {
             Ok(())
         } else {
@@ -132,6 +141,41 @@ pub(crate) fn read(dir: &File) -> io::Result<Option<Intent>> {
 
 fn directory_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn wallpaper_identity(record: &SavedProfile) -> blake3::Hash {
+    let revision = record.revision;
+    match &record.profile {
+        WallpaperProfile::Shared(p) if record.is_v3() => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"RunePaper playback intent v3\0");
+            h.update(&revision.to_le_bytes());
+            text(&mut h, "shared");
+            h.update(identity(revision, p).as_bytes());
+            h.finalize()
+        }
+        WallpaperProfile::Shared(p) | WallpaperProfile::LegacyNamed(p) => identity(revision, p),
+        WallpaperProfile::Independent {
+            assignments,
+            overrides,
+        } => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"RunePaper playback intent v3\0");
+            h.update(&revision.to_le_bytes());
+            text(&mut h, "independent");
+            h.update(&(overrides.len() as u64).to_le_bytes());
+            for (output, prefs) in overrides {
+                text(&mut h, output);
+                preferences(&mut h, *prefs);
+            }
+            h.update(&(assignments.len() as u64).to_le_bytes());
+            for (output, assignment) in assignments {
+                text(&mut h, output);
+                h.update(identity(revision, &assignment.launch(output)).as_bytes());
+            }
+            h.finalize()
+        }
+    }
 }
 
 fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
@@ -476,6 +520,57 @@ mod tests {
     }
 
     #[test]
+    fn v3_wallpaper_hash_golden_vectors() {
+        let [bundle, _, _, pipes] = modern();
+        let independent = SavedProfile::for_save(
+            9,
+            WallpaperProfile::Independent {
+                assignments: [
+                    (
+                        "DP-10".into(),
+                        store::Assignment {
+                            render: bundle.render,
+                            engine: bundle.engine,
+                        },
+                    ),
+                    (
+                        "HDMI-A-1".into(),
+                        store::Assignment {
+                            render: pipes.render,
+                            engine: pipes.engine,
+                        },
+                    ),
+                ]
+                .into(),
+                overrides: [(
+                    "HDMI-A-1".into(),
+                    RenderPreferences {
+                        fps_cap: Some(57),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            },
+            None,
+        );
+        let mut shared = glsl(AudioMode::Off);
+        shared.selected_output = DisplayTarget::All;
+        let shared =
+            SavedProfile::for_save(10, WallpaperProfile::Shared(shared), Some(&independent));
+        assert!(independent.is_v3() && shared.is_v3());
+        assert_eq!(
+            [
+                wallpaper_identity(&independent).to_string(),
+                wallpaper_identity(&shared).to_string()
+            ],
+            [
+                "d55399feea4390a24be74c8385d1779818340a578e46af5ce2271d71b6040a35",
+                "4cc82aa9348d911c13f52ee12d8d3e45911dbf4fff9173f93e16ee63a95eb26c",
+            ]
+        );
+    }
+
+    #[test]
     fn interrupted_saves_across_versions() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -496,7 +591,7 @@ mod tests {
             let mut visible = store::load(root).unwrap().unwrap();
             let intent = read(&dir).unwrap().unwrap();
             intent.check(Some(&visible)).unwrap();
-            visible.profile.render.fps_cap = Some(31);
+            visible.profile.single_mut().unwrap().render.fps_cap = Some(31);
             assert!(intent.check(Some(&visible)).is_err());
             intent.retire(&dir).unwrap();
             assert!(read(&dir).unwrap().is_none());

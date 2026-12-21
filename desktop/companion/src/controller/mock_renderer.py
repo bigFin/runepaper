@@ -44,16 +44,25 @@ def gate(phase):
     while (root / ('hold-' + phase)).exists():
         time.sleep(0.005)
 
-previous = root / 'pid'
+output = (sys.argv[sys.argv.index('--output') + 1] if '--output' in sys.argv else '_shared')
+multi = (root / 'multi-monitor').exists()
+previous = root / (f'pid-{output}' if multi else 'pid')
 if previous.exists():
     assert not Path('/proc', previous.read_text()).exists(), 'overlapping renderer children'
 previous.write_text(str(pid))
+if multi and any(arg in sys.argv for arg in ('--audio-reactive', '--audio-capture')):
+    capture = root / 'capture-owner-pid'
+    if capture.exists():
+        assert not Path('/proc', capture.read_text()).exists(), 'overlapping audio capture owners'
+    capture.write_text(str(pid))
 shader = Path(sys.argv[-1])
 assert os.getenv('PAPERTOY_MANAGED') == '1'
 assert os.getenv('PAPERTOY_MANAGED_PARAMS') == '1'
 assert shader.parent == root and shader.suffix == ('.ptbundle' if protocol == 2 else '.glsl')
 (root / 'argv').write_text('\n'.join(sys.argv[1:-1]))
 (root / 'source').write_bytes(shader.read_bytes())
+if multi and (root / f'fail-start-{output}').exists():
+    sys.exit(4)
 if (root / 'absent').exists():
     send(0x95, 0)
     sys.exit(3)
@@ -77,6 +86,9 @@ while header := sys.stdin.buffer.read(wire.size):
     assert (magic, version) == (b'PT', protocol)
     body = sys.stdin.buffer.read(size)
     assert len(body) == size
+    if multi:
+        with (root / f'operations-{output}').open('a') as f:
+            print(pid, op, request, file=f)
     if meter:
         with (root / 'meter-operations').open('a') as f:
             print(op, request, file=f)

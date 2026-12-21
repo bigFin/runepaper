@@ -4,7 +4,7 @@ use crate::{
     audio_preferences::{Global, Override},
     displays::choice,
     render_preferences::source_key,
-    settings::{Preference, Settings},
+    settings::{AudioEdit, Settings},
 };
 use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe, AudioVisualStyle};
 use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
@@ -15,6 +15,24 @@ use std::{collections::BTreeMap, path::Path};
 pub struct Editor {
     expanded: Option<String>,
     drafts: BTreeMap<String, Draft>,
+}
+
+impl Editor {
+    pub(super) fn clear_modes(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.choices.audio = None;
+        }
+    }
+
+    pub(super) fn clear_effects(&mut self) {
+        for draft in self.drafts.values_mut() {
+            *draft = Override {
+                audio: draft.choices.audio,
+                ..Default::default()
+            }
+            .into();
+        }
+    }
 }
 
 pub struct Draft {
@@ -160,7 +178,8 @@ impl Settings {
         self.selected_audio_key()
             .and_then(|key| match self.audio_editor.drafts.get(key) {
                 Some(draft) => draft.choices.audio,
-                None => self.audio_preferences.item(Path::new(key)).audio,
+                None if !self.per_monitor => self.audio_preferences.item(Path::new(key)).audio,
+                None => None,
             })
             .unwrap_or(self.audio)
     }
@@ -185,7 +204,11 @@ impl Settings {
         item: Option<Override>,
     ) -> (AudioMode, AudioRecipe, AudioControls) {
         let item = item
-            .or_else(|| path.map(|p| self.audio_preferences.item(p)))
+            .or_else(|| {
+                (!self.per_monitor)
+                    .then(|| path.map(|p| self.audio_preferences.item(p)))
+                    .flatten()
+            })
             .unwrap_or_default();
         let (mode, recipe, mut controls) = crate::audio_preferences::resolve(global, item);
         if path.is_some_and(crate::bundle::path) {
@@ -225,7 +248,6 @@ impl Settings {
 
 fn edit<'a>(s: &'a mut Settings, key: Option<&str>) -> &'a mut Draft {
     if let Some(key) = key {
-        s.invalidate_microphone_prompt();
         let draft = s
             .audio_editor
             .drafts
@@ -234,7 +256,6 @@ fn edit<'a>(s: &'a mut Settings, key: Option<&str>) -> &'a mut Draft {
         draft.notice.clear();
         draft
     } else {
-        s.edit_preference(Preference::Audio);
         &mut s.audio_draft
     }
 }
@@ -256,7 +277,15 @@ fn options<T: Copy + Eq + 'static, const N: usize>(
         let path = key.map(str::to_owned);
         buttons = buttons.child(
             choice(k, name, current == value, move |s| {
-                set(&mut edit(s, path.as_deref()).choices, value);
+                let choices = &mut edit(s, path.as_deref()).choices;
+                let before = choices.audio;
+                set(choices, value);
+                let field = if choices.audio != before {
+                    AudioEdit::Mode
+                } else {
+                    AudioEdit::Effects
+                };
+                s.mark_audio_edit(field);
                 s.refresh_test_beat();
             })
             .label(format!("{label}: {name}"))
@@ -296,6 +325,7 @@ fn strength(
                 })
                 .on_change(move |s: &mut Settings, _| {
                     edit(s, changed.as_deref());
+                    s.mark_audio_edit(AudioEdit::Effects);
                     s.refresh_test_beat();
                 })
                 .build(k)
@@ -402,10 +432,13 @@ fn toggle(s: &mut Settings, key: &str) {
     if editor.expanded.as_deref() == Some(key) {
         editor.expanded = None;
     } else {
-        editor
-            .drafts
-            .entry(key.into())
-            .or_insert_with(|| s.audio_preferences.item(Path::new(key)).into());
+        editor.drafts.entry(key.into()).or_insert_with(|| {
+            if s.per_monitor {
+                Override::default().into()
+            } else {
+                s.audio_preferences.item(Path::new(key)).into()
+            }
+        });
         editor.expanded = Some(key.into());
     }
 }
@@ -415,7 +448,8 @@ fn save(s: &mut Settings, key: &str, reset: bool) {
         return;
     }
     if reset {
-        s.invalidate_microphone_prompt();
+        s.mark_audio_edit(AudioEdit::Mode);
+        s.mark_audio_edit(AudioEdit::Effects);
     }
     let draft = s.audio_editor.drafts.get_mut(key).unwrap();
     let item = if reset {
@@ -608,7 +642,11 @@ mod tests {
                 assert_eq!(p, Path::new(path));
             }
             ShaderSource::Confirmed => assert!(confirmed),
-            ShaderSource::Imported(..) => panic!("unexpected import"),
+            ShaderSource::Imported(..)
+            | ShaderSource::ConfirmedOn(_)
+            | ShaderSource::SharedSnapshot(_) => {
+                panic!("unexpected source")
+            }
         }
         let args = crate::wire::launch_args(&ConfirmedProfile {
             selected_output,

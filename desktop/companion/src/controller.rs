@@ -1,4 +1,5 @@
 //! Serialized worker: confirmed snapshots never come back from the UI.
+mod independent;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -8,11 +9,12 @@ use crate::{
     screensaver::{self, ScreensaverState},
     wire::{self, MeterOp, MeterReply, OwnedRenderer, Renderer},
 };
+use independent::{Change, Slot};
 use papertoy_profile_store::{
     self as store, AudioControls, AudioMode, AudioRecipe, ConfirmedProfile, DisplayTarget,
-    OutputOverrides, RenderPreferences, SavedProfile, StoreError,
+    OutputOverrides, RenderPreferences, SavedProfile, StoreError, WallpaperProfile,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -38,6 +40,59 @@ pub enum ShaderSource {
     Library(PathBuf),
     Imported(PathBuf, blake3::Hash),
     Confirmed,
+    ConfirmedOn(String),
+    SharedSnapshot(SharedShader),
+}
+
+/// Identity of a previously confirmed shared shader, independent of its
+/// library file or the connector currently holding the saved bytes.
+#[derive(Clone)]
+pub struct SharedShader {
+    path: PathBuf,
+    content: wire::ContentId,
+}
+
+impl SharedShader {
+    pub(super) const MISSING: &str = "The previous shared shader is no longer saved. Select a shader in Library before applying.";
+
+    pub(super) fn from_single(wallpaper: &WallpaperProfile, path: &Path) -> Option<Self> {
+        let store::Engine::PaperToy { content, .. } = &wallpaper.single()?.engine else {
+            return None;
+        };
+        (Self::origin(content) == path).then(|| Self {
+            path: path.to_owned(),
+            content: wire::ContentId::of(content),
+        })
+    }
+
+    fn origin(content: &store::PaperToyContent) -> &Path {
+        Path::new(match content {
+            store::PaperToyContent::Glsl { shader_path, .. } => shader_path,
+            store::PaperToyContent::Bundle { origin, .. } => origin,
+        })
+    }
+
+    pub(super) fn resolve<'a>(
+        &self,
+        wallpaper: &'a WallpaperProfile,
+    ) -> Option<&'a store::PaperToyContent> {
+        fn content(engine: &store::Engine) -> Option<&store::PaperToyContent> {
+            match engine {
+                store::Engine::PaperToy { content, .. } => Some(content),
+                _ => None,
+            }
+        }
+        let matches = |candidate: &&store::PaperToyContent| {
+            self.path == Self::origin(candidate) && self.content == wire::ContentId::of(candidate)
+        };
+        match wallpaper {
+            WallpaperProfile::Independent { assignments, .. } => assignments
+                .values()
+                .filter_map(|a| content(&a.engine))
+                .find(matches),
+            _ => content(&wallpaper.single()?.engine).filter(matches),
+        }
+    }
 }
 
 pub enum Action {
@@ -64,6 +119,10 @@ pub enum Action {
     ),
     ApplyPipes(ConfirmedProfile),
     ApplyDrop(ConfirmedProfile),
+    PerMonitor(Box<Action>),
+    RemoveAssignment(String),
+    MoveAudio(String),
+    CopyShared,
     UseAsScreensaver(PathBuf),
     SetScreensaverEnabled(bool),
     StartScreensaverNow(Vec<String>),
@@ -227,6 +286,10 @@ pub struct Report {
     pub microphone_prompt: Option<(u64, AudioMode, String)>,
     pub running_audio: Option<AudioMode>,
     pub meter_renderer: Option<u64>,
+    pub wallpaper_profile: Option<WallpaperProfile>,
+    pub wallpaper_v3: bool,
+    pub running_outputs: BTreeSet<String>,
+    pub audio_output: Option<String>,
     pub id: u64,
     pub text: String,
     pub screensaver: bool,
@@ -288,6 +351,7 @@ impl SaveStop {
 #[derive(Clone)]
 struct Candidate {
     profile: ConfirmedProfile,
+    independent: Option<Change>,
     expected: Option<SavedProfile>,
     restore: bool,
     initialize_draft: bool,
@@ -323,12 +387,63 @@ struct SaveSettlement<T> {
     result: std::thread::Result<Result<T, StoreError>>,
     revoked: Option<String>,
 }
+
+enum ActiveSet {
+    Shared(Option<Slot>),
+    Independent(BTreeMap<String, Slot>),
+}
+
+impl ActiveSet {
+    fn shared(&self) -> Option<&OwnedRenderer> {
+        match self {
+            Self::Shared(Some(slot)) => Some(&slot.renderer),
+            _ => None,
+        }
+    }
+
+    fn shared_mut(&mut self) -> Option<&mut OwnedRenderer> {
+        match self {
+            Self::Shared(Some(slot)) => Some(&mut slot.renderer),
+            _ => None,
+        }
+    }
+
+    fn named(&self) -> impl Iterator<Item = (&String, &Slot)> {
+        match self {
+            Self::Independent(slots) => Some(slots),
+            _ => None,
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    fn named_mut(&mut self) -> Option<&mut BTreeMap<String, Slot>> {
+        match self {
+            Self::Independent(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        match self {
+            Self::Shared(slot) => slot.is_some(),
+            Self::Independent(slots) => !slots.is_empty(),
+        }
+    }
+}
+
 pub struct Controller {
     bin: PathBuf,
     runtime: PathBuf,
     dir: PathBuf,
     stop: Arc<AtomicBool>,
-    renderer: Option<OwnedRenderer>,
+    active: ActiveSet,
+    pub topology: independent::Topology,
+    disconnected: BTreeSet<String>,
+    pending_reconnect: BTreeSet<String>,
+    // A name refers to the exact assignment in `saved`, not just an output
+    // this controller once used. Adoption revokes any changed assignment.
+    authorized_connectors: BTreeSet<String>,
     meter: Demand,
     meter_enabled: Option<Ticket>,
     next_meter_sample: Instant,
@@ -453,7 +568,11 @@ impl Controller {
             runtime,
             dir,
             stop,
-            renderer: None,
+            active: ActiveSet::Shared(None),
+            topology: Default::default(),
+            disconnected: BTreeSet::new(),
+            pending_reconnect: BTreeSet::new(),
+            authorized_connectors: BTreeSet::new(),
             meter: Demand::default(),
             meter_enabled: None,
             next_meter_sample: Instant::now(),
@@ -495,11 +614,35 @@ impl Controller {
         if self.paused || self.quiet().blocks_playback() {
             return None;
         }
-        self.renderer.as_ref()?.papertoy()?.meter_identity()
+        self.current_audio_owner()?.papertoy()?.meter_identity()
+    }
+    fn current_audio_owner(&self) -> Option<&OwnedRenderer> {
+        self.active
+            .shared()
+            .into_iter()
+            .chain(self.active.named().map(|(_, slot)| &slot.renderer))
+            .find(|r| r.audio().is_some_and(|audio| audio != AudioMode::Off))
+    }
+    fn stop_renderers(&mut self) -> bool {
+        let running = self.active.is_running();
+        self.take_renderer();
+        let names = self
+            .active
+            .named()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in names {
+            self.remove_slot(&key);
+        }
+        running
     }
     fn take_renderer(&mut self) -> Option<OwnedRenderer> {
+        self.active.shared()?;
         let enabled = self.meter_enabled.take().is_some();
-        if let Some(renderer) = self.renderer.as_mut().and_then(OwnedRenderer::papertoy_mut)
+        if let Some(renderer) = self
+            .active
+            .shared_mut()
+            .and_then(OwnedRenderer::papertoy_mut)
             && let Some(id) = renderer.meter_identity()
         {
             self.meter.retire(id);
@@ -508,11 +651,66 @@ impl Controller {
             }
         }
         self.next_meter_sample = Instant::now();
-        self.renderer.take()
+        match &mut self.active {
+            ActiveSet::Shared(slot) => slot.take().map(|slot| slot.renderer),
+            ActiveSet::Independent(_) => None,
+        }
+    }
+    fn set_shared_renderer(
+        &mut self,
+        renderer: OwnedRenderer,
+        profile: ConfirmedProfile,
+        generation: u64,
+    ) {
+        debug_assert!(!self.active.is_running());
+        self.active = ActiveSet::Shared(Some(Slot {
+            renderer,
+            applied: profile,
+            generation,
+        }));
     }
     fn meter_ticket(&self) -> Option<Ticket> {
         self.meter_renderer()
             .and_then(|renderer| self.meter.ticket(renderer))
+    }
+    fn job_touches_meter(&self, job: &Job) -> bool {
+        let Some(DisplayTarget::Named(owner)) =
+            self.current_audio_owner().map(OwnedRenderer::output)
+        else {
+            return true;
+        };
+        if !matches!(self.active, ActiveSet::Independent(_)) {
+            return true;
+        }
+        matches!(
+            job.1,
+            Action::PerMonitor(_)
+                | Action::RemoveAssignment(_)
+                | Action::Apply(..)
+                | Action::ApplyDrop(_)
+                | Action::ApplyPipes(_)
+                | Action::MoveAudio(_)
+                | Action::ConfirmMicrophone(_)
+                | Action::Resume
+                | Action::ResumeFromQuiet
+                | Action::Retry
+        ) && !Self::keeps_monitor_meter(&job.1, owner)
+    }
+    pub(crate) fn keeps_monitor_meter(action: &Action, owner: &str) -> bool {
+        match action {
+            Action::PerMonitor(action) => match action.as_ref() {
+                Action::Apply(_, DisplayTarget::Named(target), _, audio, ..) => {
+                    target != owner && *audio == AudioMode::Off
+                }
+                Action::ApplyPipes(p) | Action::ApplyDrop(p) => {
+                    matches!(&p.selected_output, DisplayTarget::Named(target) if target != owner)
+                        && p.engine.audio_mode() == AudioMode::Off
+                }
+                _ => false,
+            },
+            Action::RemoveAssignment(target) => target != owner,
+            _ => false,
+        }
     }
     fn meter_wait(&self) -> Duration {
         let desired = self.meter_ticket();
@@ -554,11 +752,15 @@ impl Controller {
             }
             Ok(())
         };
-        let renderer = self
-            .renderer
-            .as_mut()
-            .and_then(OwnedRenderer::papertoy_mut)
-            .unwrap();
+        let renderer = match &mut self.active {
+            ActiveSet::Shared(slot) => slot.as_mut().map(|s| &mut s.renderer),
+            ActiveSet::Independent(slots) => slots
+                .values_mut()
+                .map(|s| &mut s.renderer)
+                .find(|r| r.papertoy().and_then(Renderer::meter_identity).is_some()),
+        }
+        .and_then(OwnedRenderer::papertoy_mut)
+        .unwrap();
         let reply = renderer.meter(op, &mut current);
         if reply
             .as_ref()
@@ -574,9 +776,9 @@ impl Controller {
             return Ok(None);
         }
         match reply {
-            Ok(MeterReply::OutputLost) => Err(self.output_lost()),
+            Ok(MeterReply::OutputLost) => Err(self.meter_loss("Output lost")),
             Ok(reply) => Ok(Some(reply)),
-            Err(e) => Err(self.lost(e)),
+            Err(e) => Err(self.meter_loss(&e.to_string())),
         }
     }
     fn disable_meter(&mut self, inbox: &mut Inbox) -> Result<(), String> {
@@ -685,6 +887,12 @@ impl Controller {
         self.retry = true;
         self.defer_restore = true;
         self.waiting = None;
+        self.microphone_prompt = None;
+        self.pending_reconnect.clear();
+        self.disconnected.clear();
+        if !self.active.is_running() && self.saved.is_some() {
+            self.paused = true;
+        }
         format!(
             "Recovery needed at {}: {why}. Inspect the file, then Retry without starting playback.",
             self.dir.join(store::PROFILE_FILENAME).display()
@@ -693,7 +901,7 @@ impl Controller {
     fn blocked_by_witness(&mut self, why: impl std::fmt::Display) -> String {
         // A rejected witness revokes our own playback. Ordinary I/O failure
         // without a witness does not revoke a renderer already authorized.
-        if self.take_renderer().is_some() && self.saved.is_some() {
+        if self.stop_renderers() && self.saved.is_some() {
             self.paused = true;
         }
         self.needs_inspection(why)
@@ -710,10 +918,10 @@ impl Controller {
                 if let Some(intent) = witness {
                     intent.check(saved.as_ref())?;
                 }
-                if let Some(record) = &saved
-                    && matches!(record.profile.engine, store::Engine::PaperToy { .. })
+                if let Some(profile) = saved.as_ref().and_then(|record| record.profile.single())
+                    && matches!(profile.engine, store::Engine::PaperToy { .. })
                 {
-                    wire::shader(&record.profile).map_err(io::Error::other)?;
+                    wire::shader(profile).map_err(io::Error::other)?;
                 }
                 Ok(saved)
             })
@@ -732,12 +940,7 @@ impl Controller {
                 None => None,
             };
         let saved = self.read_checked_profile(witness)?;
-        if self.saved != saved {
-            // Inspecting a peer's new record does not change what our child
-            // is playing or authorize it to be restarted as a fallback.
-            self.renderer_matches_saved = false;
-        }
-        self.saved = saved.clone();
+        self.adopt_saved(saved.clone());
         self.recovery = false;
         Ok(saved)
     }
@@ -769,12 +972,20 @@ impl Controller {
     fn load_draft(&mut self) -> Result<String, String> {
         let saved = self.load()?;
         self.retry = false;
-        if let Some(saved) = &saved {
-            self.restored_brightness = self.set_draft(&saved.profile)?;
+        if matches!(
+            saved.as_ref().map(|saved| &saved.profile),
+            Some(WallpaperProfile::Independent { .. })
+        ) && !self.active.is_running()
+        {
+            self.paused = true;
+        }
+        if let Some(profile) = saved.as_ref().and_then(|record| record.profile.single()) {
+            self.restored_brightness = self.set_draft(profile)?;
         }
         let saved_drop = saved
             .as_ref()
-            .and_then(|s| crate::drop::settings(&s.profile.engine).ok());
+            .and_then(|s| s.profile.single())
+            .and_then(|p| crate::drop::settings(&p.engine).ok());
         if saved_drop.is_some() && self.drop_renderer.is_none() {
             return Ok(if self.quiet().blocks_playback() {
                 format!("{} {}", self.quiet().status(), crate::drop::MISSING)
@@ -784,7 +995,7 @@ impl Controller {
         }
         if self.quiet().blocks_playback() {
             Ok(self.quiet().status().into())
-        } else if self.renderer.is_some() {
+        } else if self.active.is_running() {
             Ok("Saved wallpaper inspected. Running wallpaper is unchanged.".into())
         } else if self
             .restored
@@ -795,7 +1006,8 @@ impl Controller {
         } else if self.pipes_renderer.is_none()
             && saved
                 .as_ref()
-                .is_some_and(|s| matches!(s.profile.engine, store::Engine::Pipes { .. }))
+                .and_then(|s| s.profile.single())
+                .is_some_and(|p| matches!(p.engine, store::Engine::Pipes { .. }))
         {
             Ok(crate::pipes::MISSING.into())
         } else if let Some(settings) = saved_drop {
@@ -823,7 +1035,7 @@ impl Controller {
         self.microphone_prompt = None;
         // A different Off record can mean we missed a whole On/Off cycle.
         // Don't keep an old renderer or allow Retry to replay anything parked.
-        if self.take_renderer().is_some() && self.saved.is_some() {
+        if self.stop_renderers() && self.saved.is_some() {
             self.paused = true;
         }
         self.waiting = None;
@@ -911,7 +1123,7 @@ impl Controller {
         self.retry = false;
         let Some(saved) = saved else {
             self.paused = false;
-            self.take_renderer();
+            self.stop_renderers();
             if required {
                 return Err(
                     "No saved wallpaper. Choose a shader and Apply wallpaper first.".into(),
@@ -931,15 +1143,25 @@ impl Controller {
     ) -> Result<String, String> {
         // Preserve the saved connector/overrides in the editor even when a
         // disconnected output cannot start. Brightness is reported on READY.
+        if let WallpaperProfile::Independent { .. } = &saved.profile {
+            let request = self.independent_candidate(saved.profile.clone(), true, None)?;
+            return self.submit(gate, id, Submission::Request(request), emit);
+        }
+        let profile = saved
+            .profile
+            .single()
+            .expect("single renderer record")
+            .clone();
         if initialize_draft {
-            self.set_draft(&saved.profile)?;
+            self.set_draft(&profile)?;
         }
         self.submit(
             gate,
             id,
             Submission::Request(Candidate {
                 expected: Some(saved.clone()),
-                profile: saved.profile,
+                profile,
+                independent: None,
                 restore: true,
                 initialize_draft,
                 apply_id: None,
@@ -958,19 +1180,25 @@ impl Controller {
         // Keep the gate for both the comparison and the subsequent launch.
         let witness = self.read_witness(gate.directory())?;
         let actual = self.read_checked_profile(witness)?;
-        let Some(previous) = self
-            .saved
-            .clone()
-            .filter(|previous| self.renderer_matches_saved && Some(previous) == actual.as_ref())
-        else {
+        let Some(previous) = self.saved.clone().filter(|previous| {
+            Some(previous) == actual.as_ref()
+                && match &previous.profile {
+                    WallpaperProfile::Independent { .. } => !self.authorized_connectors.is_empty(),
+                    _ => self.renderer_matches_saved,
+                }
+        }) else {
             return Err(
                 self.needs_inspection("The saved wallpaper changed; no wallpaper was restarted")
             );
         };
         self.waiting = None;
         self.retry = false;
-        if crate::drop::settings(&previous.profile.engine).is_ok_and(|s| s.audio.uses_microphone())
-        {
+        if matches!(previous.profile, WallpaperProfile::Independent { .. }) {
+            return self.restore_authorized_independent(gate, id, previous.profile, emit);
+        }
+        if previous.profile.single().is_some_and(|p| {
+            crate::drop::settings(&p.engine).is_ok_and(|s| s.audio.uses_microphone())
+        }) {
             self.paused = true;
             self.retry = false;
             return Err("Previous MilkDrop wallpaper uses the microphone. Resume and confirm to start it again.".into());
@@ -996,7 +1224,19 @@ impl Controller {
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
         self.refresh_quiet();
+        self.poll_independent_loss();
         let prompt = self.microphone_prompt.take();
+        let (action, per_monitor) = match action {
+            Action::PerMonitor(action)
+                if matches!(
+                    *action,
+                    Action::Apply(..) | Action::ApplyDrop(_) | Action::ApplyPipes(_)
+                ) =>
+            {
+                (*action, true)
+            }
+            action => (action, false),
+        };
         let stale = quiet_epoch != self.quiet.epoch;
         if self.quiet().blocks_playback() || stale {
             match action {
@@ -1008,6 +1248,9 @@ impl Controller {
                 Action::Apply(..)
                 | Action::ApplyPipes(_)
                 | Action::ApplyDrop(_)
+                | Action::RemoveAssignment(_)
+                | Action::MoveAudio(_)
+                | Action::CopyShared
                 | Action::Resume
                 | Action::Retry
                 | Action::ConfirmMicrophone(_) => {
@@ -1055,7 +1298,15 @@ impl Controller {
                 self.submit(&gate, id, Submission::Confirmed(candidate), emit)
             }
             Action::Pause => {
-                if self.take_renderer().is_none() {
+                let stopped = self.stop_renderers();
+                let parked = self.waiting.take().is_some() || prompt.is_some();
+                if !stopped
+                    && !parked
+                    && !matches!(
+                        self.saved.as_ref().map(|s| &s.profile),
+                        Some(WallpaperProfile::Independent { .. })
+                    )
+                {
                     return Err("No running wallpaper to pause.".into());
                 }
                 self.paused = true;
@@ -1108,9 +1359,10 @@ impl Controller {
                         Ok(actual) if actual == c.expected => {
                             self.submit(&gate, id, Submission::Retry(c), emit)
                         }
-                        Ok(_) if witness.is_some() => Err(self.needs_inspection(
-                            "The saved wallpaper changed. Pending wallpaper was discarded",
-                        )),
+                        Ok(_) if witness.is_some() || c.independent.is_some() => Err(self
+                            .needs_inspection(
+                                "The saved wallpaper changed. Pending wallpaper was discarded",
+                            )),
                         Ok(_) => {
                             self.recovery = true;
                             self.retry = true;
@@ -1132,6 +1384,11 @@ impl Controller {
             }
             Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
             Action::SetScreensaverEnabled(enabled) => self.set_screensaver_enabled(enabled),
+            Action::CopyShared | Action::RemoveAssignment(_) | Action::MoveAudio(_) => {
+                let gate = self.playback_gate()?;
+                self.edit_assignments(&gate, id, action, emit)
+            }
+            Action::PerMonitor(_) => Err("Invalid per-monitor action.".into()),
             Action::ApplyPipes(profile) | Action::ApplyDrop(profile) => {
                 let gate = self.playback_gate()?;
                 if self.recovery {
@@ -1142,18 +1399,8 @@ impl Controller {
                 profile.validate()?;
                 self.defer_restore = false;
                 self.waiting = None;
-                self.submit(
-                    &gate,
-                    id,
-                    Submission::Request(Candidate {
-                        profile,
-                        expected: self.saved.clone(),
-                        restore: false,
-                        initialize_draft: false,
-                        apply_id: Some(id),
-                    }),
-                    emit,
-                )
+                let candidate = self.apply_candidate(profile, per_monitor, id)?;
+                self.submit(&gate, id, Submission::Request(candidate), emit)
             }
             Action::Apply(
                 shader,
@@ -1230,11 +1477,13 @@ impl Controller {
                             }
                         }
                     }
-                    ShaderSource::Confirmed => {
+                    ShaderSource::Confirmed
+                    | ShaderSource::ConfirmedOn(_)
+                    | ShaderSource::SharedSnapshot(_) => {
                         let witness = self.read_witness(gate.directory())?;
                         let saved = self.read_checked_profile(witness)?;
                         let Some(saved) = saved.filter(|p| Some(p) == self.saved.as_ref()) else {
-                            if witness.is_some() {
+                            if witness.is_some() || per_monitor {
                                 return Err(self.needs_inspection(
                                     "The saved wallpaper changed before applying settings",
                                 ));
@@ -1243,8 +1492,26 @@ impl Controller {
                             self.retry = true;
                             return Err("The saved wallpaper changed. Retry to reload it before applying settings.".into());
                         };
-                        let shader = wire::shader(&saved.profile)?;
-                        shader.content.clone()
+                        if let ShaderSource::SharedSnapshot(reference) = shader {
+                            reference
+                                .resolve(&saved.profile)
+                                .ok_or(SharedShader::MISSING)?
+                                .clone()
+                        } else {
+                            let confirmed_output = match shader {
+                                ShaderSource::ConfirmedOn(name) => DisplayTarget::Named(name),
+                                _ => output.clone(),
+                            };
+                            let spec = match (&saved.profile, &confirmed_output) {
+                                (
+                                    WallpaperProfile::Independent { assignments, .. },
+                                    DisplayTarget::Named(name),
+                                ) => assignments.get(name).map(|a| a.launch(name)),
+                                _ => saved.profile.single().cloned(),
+                            }
+                            .ok_or("No confirmed shader for this display.")?;
+                            wire::shader(&spec)?.content.clone()
+                        }
                     }
                 };
                 // Bundle channels come from the manifest, not the GLSL preference.
@@ -1269,18 +1536,8 @@ impl Controller {
                 // an Apply has passed validation.
                 self.defer_restore = false;
                 self.waiting = None;
-                self.submit(
-                    &gate,
-                    id,
-                    Submission::Request(Candidate {
-                        profile,
-                        expected: self.saved.clone(),
-                        restore: false,
-                        initialize_draft: false,
-                        apply_id: Some(id),
-                    }),
-                    emit,
-                )
+                let candidate = self.apply_candidate(profile, per_monitor, id)?;
+                self.submit(&gate, id, Submission::Request(candidate), emit)
             }
         }
     }
@@ -1310,8 +1567,8 @@ impl Controller {
     fn control(&mut self, op: u8, id: u64, bytes: &[u8]) -> Result<u8, String> {
         self.check_quiet_transaction()?;
         let status = self
-            .renderer
-            .as_mut()
+            .active
+            .shared_mut()
             .and_then(OwnedRenderer::papertoy_mut)
             .ok_or("PaperToy transaction has no PaperToy renderer")?
             .request(op, id, bytes, &mut self.quiet.guard(&self.dir));
@@ -1335,19 +1592,26 @@ impl Controller {
         submission: Submission,
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
+        if match &submission {
+            Submission::Request(c) | Submission::Retry(c) | Submission::Confirmed(c) => {
+                c.independent.is_some()
+            }
+        } {
+            return self.submit_independent(gate, id, submission, emit);
+        }
         // A gain change used to be shader-only: even an invalid shader left the
         // confirmed wallpaper running. Keep that guarantee across replacement
         // by relaunching the saved snapshot, never the failed draft or origin.
         let epoch = self.quiet.epoch;
-        let was_running = self.renderer.is_some();
-        let was_drop = matches!(self.renderer, Some(OwnedRenderer::Drop(_)));
+        let was_running = self.active.is_running();
+        let was_drop = matches!(self.active.shared(), Some(OwnedRenderer::Drop(_)));
         let mut may_restore = false;
         let mut drop_stop = None;
         let result = self.submit_once(gate, id, submission, emit, &mut may_restore, &mut drop_stop);
         // On paths that never reached save settlement, close the slot here.
         // Honor an accepted stop even if validation failed or startup lost its output.
         if let Some(quiet) = drop_stop.and_then(|stop| stop.take(true)) {
-            let was_running = self.take_renderer().is_some();
+            let was_running = self.stop_renderers();
             self.paused |= was_running || (may_restore && self.saved.is_some());
             self.waiting = None;
             self.retry = false;
@@ -1362,7 +1626,7 @@ impl Controller {
             Err(why)
                 if may_restore
                     && self.quiet.epoch == epoch
-                    && self.renderer.is_none()
+                    && !self.active.is_running()
                     && !self.recovery
                     && !self.stop.load(Ordering::Acquire) =>
             {
@@ -1372,7 +1636,7 @@ impl Controller {
             Ok(waiting)
                 if may_restore
                     && self.quiet.epoch == epoch
-                    && self.renderer.is_none()
+                    && !self.active.is_running()
                     && !self.stop.load(Ordering::Acquire)
                     && self.waiting.as_ref().is_some_and(|c| {
                         was_drop || matches!(c.profile.engine, store::Engine::Drop { .. })
@@ -1447,7 +1711,7 @@ impl Controller {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let closing = finished || worker.is_err() || remaining.is_zero();
             if self.stop.load(Ordering::Acquire) {
-                self.take_renderer();
+                self.stop_renderers();
                 break Err("Quitting; playback stopped.".into());
             }
             if stop.requested() {
@@ -1489,10 +1753,12 @@ impl Controller {
         // Advertise the stop slot before the writer can enter a blocking call.
         // This is a progress update, not a confirmation of the saved profile.
         let stop_capture = transaction_stop.cloned().or_else(|| {
-            self.renderer
-                .as_ref()
-                .filter(|r| installing_bundle || r.audio().is_some_and(AudioMode::uses_microphone))
-                .map(|_| SaveStop::default())
+            ((installing_bundle && self.active.is_running())
+                || self
+                    .current_audio_owner()
+                    .and_then(OwnedRenderer::audio)
+                    .is_some_and(AudioMode::uses_microphone))
+            .then(SaveStop::default)
         });
         if let Some(stop) = &stop_capture {
             let mut progress = self.report(
@@ -1500,8 +1766,7 @@ impl Controller {
                 if installing_bundle {
                     "Saving bundle snapshot…".into()
                 } else if self
-                    .renderer
-                    .as_ref()
+                    .current_audio_owner()
                     .and_then(OwnedRenderer::audio)
                     .is_some_and(AudioMode::uses_microphone)
                 {
@@ -1531,7 +1796,7 @@ impl Controller {
         let mut revoked = None;
         let mut observe = |closing: bool| -> Result<(), String> {
             if self.stop.load(Ordering::Acquire) {
-                self.take_renderer();
+                self.stop_renderers();
                 // A blocked fsync cannot be cancelled by a thread. On shutdown
                 // only, leave it to settle or die with the process. No more jobs
                 // run here; the writer still holds the playback gate.
@@ -1541,9 +1806,10 @@ impl Controller {
                 // Stop and reap before touching the filesystem, even if
                 // publishing Quiet itself will fail or block.
                 let microphone = self
-                    .renderer
-                    .take()
-                    .is_some_and(|r| r.audio().is_some_and(AudioMode::uses_microphone));
+                    .current_audio_owner()
+                    .and_then(OwnedRenderer::audio)
+                    .is_some_and(AudioMode::uses_microphone);
+                self.stop_renderers();
                 self.paused = true;
                 self.defer_restore = true;
                 let text = if microphone {
@@ -1563,9 +1829,14 @@ impl Controller {
                 }
             }
             let quiet = self.refresh_quiet();
+            let named_loss = if quiet.is_none() && revoked.is_none() {
+                self.poll_independent_loss()
+            } else {
+                None
+            };
             let loss = if quiet.is_none() && revoked.is_none() {
-                self.renderer
-                    .as_mut()
+                self.active
+                    .shared_mut()
                     .map(|r| r.poll_output_lost(&mut self.quiet.guard(&self.dir)))
             } else {
                 None
@@ -1574,6 +1845,12 @@ impl Controller {
                 revoked.get_or_insert_with(|| text.clone());
                 emit(self.report(id, text, true));
             } else if revoked.is_none() {
+                if let Some(text) = named_loss {
+                    let mut progress = self.status_report(id, text, false);
+                    progress.save_progress = true;
+                    progress.save_stop = stop_capture.clone();
+                    emit(progress);
+                }
                 revoked = match loss {
                     Some(Ok(true)) => Some(self.output_lost()),
                     Some(Err(e)) => Some(self.lost(e)),
@@ -1606,7 +1883,36 @@ impl Controller {
     }
 
     fn adopt_published(&mut self, saved: SavedProfile) {
-        self.saved = Some(saved);
+        self.adopt_saved(Some(saved));
+    }
+
+    fn adopt_saved(&mut self, saved: Option<SavedProfile>) {
+        if self.saved != saved {
+            if let (
+                Some(WallpaperProfile::Independent {
+                    assignments: old, ..
+                }),
+                Some(WallpaperProfile::Independent {
+                    assignments: new, ..
+                }),
+            ) = (
+                self.saved.as_ref().map(|s| &s.profile),
+                saved.as_ref().map(|s| &s.profile),
+            ) {
+                self.authorized_connectors.retain(|key| {
+                    old.get(key)
+                        .is_some_and(|assignment| new.get(key) == Some(assignment))
+                });
+            } else {
+                self.authorized_connectors.clear();
+            }
+            self.pending_reconnect
+                .retain(|key| self.authorized_connectors.contains(key));
+            self.disconnected
+                .retain(|key| self.authorized_connectors.contains(key));
+            self.renderer_matches_saved = false;
+        }
+        self.saved = saved;
     }
 
     fn reconcile_stopped_save(&mut self, c: &Candidate, settlement: SaveSettlement<i64>) -> String {
@@ -1629,16 +1935,25 @@ impl Controller {
         };
         let visible = match self.read_profile() {
             Ok(actual) if allow_prior && actual == c.expected => {
-                self.saved = actual;
+                self.adopt_saved(actual);
                 Some("Previous profile is unchanged.")
             }
             Ok(Some(actual))
-                if Some(actual.revision) == candidate_revision && actual.profile == c.profile =>
+                if Some(actual.revision) == candidate_revision
+                    && actual
+                        == SavedProfile::for_save(
+                            actual.revision,
+                            c.profile.clone().into(),
+                            c.expected.as_ref(),
+                        ) =>
             {
-                if matches!(actual.profile.engine, store::Engine::Drop { .. })
+                if let Some(profile) = actual
+                    .profile
+                    .single()
+                    .filter(|p| matches!(p.engine, store::Engine::Drop { .. }))
                     && self.drop_renderer.is_some()
                 {
-                    self.restored_drop = Some(actual.profile.clone());
+                    self.restored_drop = Some(profile.clone());
                 }
                 self.adopt_published(actual);
                 Some("Candidate is visible in the saved profile.")
@@ -1658,15 +1973,22 @@ impl Controller {
         format!("{status}{reason} {detail}")
     }
     fn apply_plan(&self, c: &Candidate, shader: &wire::Shader<'_>) -> ApplyPlan {
-        let Some(r) = self.renderer.as_ref().and_then(OwnedRenderer::papertoy) else {
+        Self::plan(self.active.shared(), &c.profile, shader, c.restore)
+    }
+    fn plan(
+        renderer: Option<&OwnedRenderer>,
+        profile: &ConfirmedProfile,
+        shader: &wire::Shader<'_>,
+        restore: bool,
+    ) -> ApplyPlan {
+        let Some(r) = renderer.and_then(OwnedRenderer::papertoy) else {
             return ApplyPlan::StartOrReplace;
         };
-        if c.restore
+        if restore
             || r.version != shader.version()
-            || r.output != c.profile.selected_output
-            || r.render != c.profile.render
-            || (c.profile.selected_output == DisplayTarget::All
-                && r.overrides != c.profile.overrides)
+            || r.output != profile.selected_output
+            || r.render != profile.render
+            || (profile.selected_output == DisplayTarget::All && r.overrides != profile.overrides)
             || r.audio != shader.audio
             || r.audio_controls.bind_audio_channel0 != shader.audio_controls.bind_audio_channel0
         {
@@ -1734,6 +2056,8 @@ impl Controller {
         let intent = if c.restore {
             None
         } else {
+            store::preflight(c.expected.as_ref(), &c.profile.clone().into())
+                .map_err(|e| e.to_string())?;
             Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
         };
         let trial = !matches!(plan, ApplyPlan::StartOrReplace | ApplyPlan::Unchanged);
@@ -1776,7 +2100,7 @@ impl Controller {
                         };
                         return Err(format!(
                             "Shader {kind} error in {title}. Fix the shader and apply again. {}",
-                            self.renderer.as_ref().and_then(OwnedRenderer::papertoy).unwrap().detail()
+                            self.active.shared().and_then(OwnedRenderer::papertoy).unwrap().detail()
                         ));
                     }
                     _ => return Err(self.lost("unexpected APPLY reply")),
@@ -1789,6 +2113,7 @@ impl Controller {
                         r.brightness != shader.brightness || r.version != shader.version()
                     })
                 });
+                *may_restore |= self.stop_renderers();
                 let started = Renderer::start(
                     &self.bin,
                     &self.runtime,
@@ -1814,7 +2139,7 @@ impl Controller {
                 ) {
                     return Err(self.lost("unexpected startup reply"));
                 }
-                self.renderer = Some(OwnedRenderer::PaperToy(r));
+                self.set_shared_renderer(OwnedRenderer::PaperToy(r), c.profile.clone(), id);
             }
             (title, Some(shader.brightness))
         } else {
@@ -1847,13 +2172,11 @@ impl Controller {
             };
             check_stop().map_err(|e| e.to_string())?;
             // Reap the old child first, including any active microphone stream.
-            let previous = self.take_renderer();
-            let stopped_microphone = previous
-                .as_ref()
+            let stopped_microphone = self
+                .current_audio_owner()
                 .and_then(OwnedRenderer::audio)
                 .is_some_and(AudioMode::uses_microphone);
-            *may_restore = previous.is_some();
-            drop(previous);
+            *may_restore = self.stop_renderers();
             if stopped_microphone {
                 let mut progress =
                     self.report(id, format!("Microphone stopped. Starting {title}…"), false);
@@ -1888,7 +2211,7 @@ impl Controller {
             check_stop().map_err(|e| e.to_string())?;
             self.check_quiet_transaction()?;
             match started.map_err(|e| self.lost(format!("Cannot start {title}: {e}")))? {
-                Some(r) => self.renderer = Some(r),
+                Some(r) => self.set_shared_renderer(r, c.profile.clone(), id),
                 None => {
                     let msg = Self::waiting_message(&c.profile.selected_output);
                     self.waiting = Some(c);
@@ -1943,24 +2266,29 @@ impl Controller {
                     "Confirmed {title} on {} (revision {revision}).{gain}",
                     c.profile.selected_output.label()
                 );
-                self.adopt_published(SavedProfile {
+                self.adopt_published(SavedProfile::for_save(
                     revision,
-                    profile: c.profile,
-                });
+                    c.profile.clone().into(),
+                    c.expected.as_ref(),
+                ));
                 if trial {
                     if let Err(why) = self.decide(2, id, wire::FINALIZED) {
                         return Err(format!("Saved; playback unconfirmed. {why}"));
                     }
-                    let confirmed = wire::shader(&self.saved.as_ref().unwrap().profile)?;
+                    let confirmed = wire::shader(&c.profile)?;
                     let renderer = self
-                        .renderer
-                        .as_mut()
+                        .active
+                        .shared_mut()
                         .and_then(OwnedRenderer::papertoy_mut)
                         .unwrap();
                     renderer.brightness = confirmed.brightness;
                     renderer.recipe = confirmed.recipe;
                     renderer.audio_controls = confirmed.audio_controls;
                     renderer.content_id = confirmed.content_id();
+                }
+                if let ActiveSet::Shared(Some(slot)) = &mut self.active {
+                    slot.applied = c.profile;
+                    slot.generation = id;
                 }
                 // Only a normal, definitive completion retires an existing
                 // recovery witness; inspection and restore never do.
@@ -1995,10 +2323,10 @@ impl Controller {
                         | StoreError::Corrupt(_)
                         | StoreError::UnsupportedVersion(_)
                 );
-                self.retry = self.recovery || (self.renderer.is_none() && self.saved.is_some());
+                self.retry = self.recovery || (!self.active.is_running() && self.saved.is_some());
                 Err(format!(
                     "Could not save: {e}. {}{next}",
-                    if self.renderer.is_some() {
+                    if self.active.is_running() {
                         "Previous wallpaper restored."
                     } else {
                         "Renderer stopped. No replacement is running."
@@ -2010,7 +2338,7 @@ impl Controller {
     fn report(&mut self, id: u64, text: String, quiet_event: bool) -> Report {
         Report {
             restored_bundle: self.restored.as_ref().and_then(|_| {
-                match &self.saved.as_ref()?.profile.engine {
+                match &self.saved.as_ref()?.profile.single()?.engine {
                     store::Engine::PaperToy {
                         content: store::PaperToyContent::Bundle { snapshot, .. },
                         ..
@@ -2044,26 +2372,51 @@ impl Controller {
             save_progress: false,
             save_stop: None,
             microphone_prompt,
-            running_audio: self.renderer.as_ref().and_then(OwnedRenderer::audio),
+            running_audio: self
+                .current_audio_owner()
+                .or(self.active.shared())
+                .and_then(OwnedRenderer::audio),
             meter_renderer: self.meter_renderer(),
+            wallpaper_profile: self.saved.as_ref().map(|saved| saved.profile.clone()),
+            wallpaper_v3: self.saved.as_ref().is_some_and(SavedProfile::is_v3),
+            running_outputs: self
+                .active
+                .named()
+                .map(|(name, _)| name.clone())
+                .chain(
+                    self.active
+                        .shared()
+                        .into_iter()
+                        .filter_map(|r| match r.output() {
+                            DisplayTarget::Named(output) => Some(output.clone()),
+                            DisplayTarget::All => None,
+                        }),
+                )
+                .collect(),
+            audio_output: self.current_audio_owner().and_then(|r| match r.output() {
+                DisplayTarget::Named(output) => Some(output.clone()),
+                DisplayTarget::All => None,
+            }),
             id,
             text,
             has_saved_wallpaper: self.saved.is_some(),
             saved_drop: self
                 .saved
                 .as_ref()
-                .is_some_and(|saved| matches!(saved.profile.engine, store::Engine::Drop { .. })),
+                .and_then(|saved| saved.profile.single())
+                .is_some_and(|profile| matches!(profile.engine, store::Engine::Drop { .. })),
             saved_pipes: self
                 .saved
                 .as_ref()
-                .is_some_and(|saved| matches!(saved.profile.engine, store::Engine::Pipes { .. })),
+                .and_then(|saved| saved.profile.single())
+                .is_some_and(|profile| matches!(profile.engine, store::Engine::Pipes { .. })),
             waiting_apply: self
                 .waiting
                 .as_ref()
                 .or_else(|| self.microphone_prompt.as_ref().map(|(_, c)| c))
                 .and_then(|c| c.apply_id),
             retry: self.retry,
-            playback: if self.renderer.is_some() {
+            playback: if self.active.is_running() {
                 Playback::Running
             } else if self.paused {
                 Playback::Paused
@@ -2098,10 +2451,9 @@ impl Controller {
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
-            if job
-                .as_ref()
-                .is_ok_and(|job| !job.stops_playback(self.quiet.epoch))
-            {
+            if job.as_ref().is_ok_and(|job| {
+                self.job_touches_meter(job) && !job.stops_playback(self.quiet.epoch)
+            }) {
                 // Never leave an enabled stream across a trial or a blocking
                 // save, even if visibility changes while the job is running.
                 let disabled = self.disable_meter(&mut inbox);
@@ -2160,8 +2512,8 @@ impl Controller {
                     // Quiet persistence can fail, but an interrupted renderer
                     // cannot be revived or reported as running in that case.
                     if self
-                        .renderer
-                        .as_ref()
+                        .active
+                        .shared()
                         .and_then(OwnedRenderer::papertoy)
                         .is_some_and(Renderer::meter_aborted)
                     {
@@ -2183,9 +2535,16 @@ impl Controller {
                             emit(self.report(id, text, true));
                             continue;
                         }
+                        if let Some(text) = self.watch_independent() {
+                            if let Some(quiet) = self.refresh_quiet() {
+                                emit(self.report(id, quiet, true));
+                                continue;
+                            }
+                            emit(self.report(id, text, false));
+                        }
                         let loss = self
-                            .renderer
-                            .as_mut()
+                            .active
+                            .shared_mut()
                             .map(|r| r.poll_output_lost(&mut self.quiet.guard(&self.dir)));
                         if let Some(text) = self.reconcile_quiet() {
                             emit(self.report(id, text, true));
@@ -2220,7 +2579,7 @@ impl Controller {
             };
             emit(self.report(id, text, false));
         }
-        self.take_renderer();
+        self.stop_renderers();
         self.manual_screensaver.shutdown();
     }
 }

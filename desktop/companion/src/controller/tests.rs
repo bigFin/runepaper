@@ -6,10 +6,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 fn paper(c: &Controller) -> &Renderer {
-    c.renderer
-        .as_ref()
-        .and_then(OwnedRenderer::papertoy)
-        .unwrap()
+    c.active.shared().and_then(OwnedRenderer::papertoy).unwrap()
 }
 
 fn with_source(profile: &ConfirmedProfile, source: &str) -> ConfirmedProfile {
@@ -51,6 +48,1331 @@ fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
         Default::default(),
         brightness,
     )
+}
+
+fn monitor_apply(
+    root: &Path,
+    output: &str,
+    source: &str,
+    audio: AudioMode,
+    brightness: u8,
+    fps: Option<u32>,
+) -> Action {
+    let path = root.join(format!("{output}.glsl"));
+    fs::write(&path, source).unwrap();
+    Action::PerMonitor(Box::new(Action::Apply(
+        ShaderSource::Library(path),
+        DisplayTarget::Named(output.into()),
+        RenderPreferences {
+            fps_cap: fps,
+            ..Default::default()
+        },
+        audio,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        Default::default(),
+        brightness,
+    )))
+}
+
+fn multi_fixture(root: &Path) -> Controller {
+    fs::write(root.join("multi-monitor"), "").unwrap();
+    fs::write(root.join("params"), "").unwrap();
+    fs::write(root.join("meter"), "").unwrap();
+    let c = quiet_fixture(root);
+    c.topology
+        .publish(["DP-1".into(), "DP-2".into(), "DP-3".into()]);
+    c
+}
+
+fn monitor_pid(root: &Path, output: &str) -> PathBuf {
+    Path::new("/proc").join(fs::read_to_string(root.join(format!("pid-{output}"))).unwrap())
+}
+
+#[test]
+fn monitor_apply_is_surgical_for_trials_replacement_rejection_and_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    for (id, target, source) in [(1, "DP-1", "one"), (2, "DP-2", "two")] {
+        c.work(Job(
+            id,
+            monitor_apply(root, target, source, AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+    }
+    let original = monitor_pid(root, "DP-1");
+    let peer = monitor_pid(root, "DP-2");
+    let peer_log = root.join("operations-DP-2");
+    let before = fs::read(&peer_log).ok();
+    for (id, source, brightness) in [(3, "three", 100), (4, "three", 75), (5, "four", 63)] {
+        c.work(Job(
+            id,
+            monitor_apply(root, "DP-1", source, AudioMode::Off, brightness, None),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(monitor_pid(root, "DP-1"), original);
+        assert_eq!(monitor_pid(root, "DP-2"), peer);
+        assert_eq!(fs::read(&peer_log).ok(), before);
+    }
+    let log = fs::read_to_string(root.join("operations-DP-1")).unwrap();
+    let ops = log
+        .lines()
+        .map(|line| line.split_whitespace().nth(1).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ops, ["1", "2", "4", "2", "5", "2"]);
+    let saved_before_rejection = c.saved.clone();
+    assert!(
+        c.work(Job(
+            6,
+            monitor_apply(root, "DP-1", "reject", AudioMode::Off, 63, None),
+            0
+        ))
+        .is_err()
+    );
+    assert_eq!(c.saved, saved_before_rejection);
+    assert_eq!(monitor_pid(root, "DP-1"), original);
+    c.work(Job(
+        7,
+        monitor_apply(root, "DP-1", "four", AudioMode::Off, 63, Some(31)),
+        0,
+    ))
+    .unwrap();
+    let replacement = monitor_pid(root, "DP-1");
+    assert_ne!(replacement, original);
+    assert!(!original.exists());
+
+    // Change only the revision while the writer holds its lock (after a
+    // trial READY but before CAS), using the same race harness as legacy tests.
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let saved = c.saved.clone().unwrap();
+    let peer_bytes = fs::read_to_string(&disk).unwrap().replace(
+        &format!("revision = {}", saved.revision),
+        &format!("revision = {}", saved.revision + 1),
+    );
+    let mut raced = false;
+    let error = c
+        .work_reporting(
+            Job(
+                8,
+                monitor_apply(root, "DP-1", "five", AudioMode::Off, 63, Some(31)),
+                0,
+            ),
+            &mut |report| {
+                if report.text == "Saving wallpaper…" {
+                    fs::write(&disk, &peer_bytes).unwrap();
+                    raced = true;
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(raced && error.contains("changed"), "{error}");
+    assert_eq!(fs::read_to_string(&disk).unwrap(), peer_bytes);
+    assert_eq!(monitor_pid(root, "DP-1"), replacement);
+    assert!(
+        fs::read_to_string(root.join("operations-DP-1"))
+            .unwrap()
+            .ends_with(" 3 8\n")
+    );
+    assert_eq!(monitor_pid(root, "DP-2"), peer);
+    assert_eq!(fs::read(&peer_log).ok(), before);
+
+    // Retry must inspect the conflicting record, never start or retune it.
+    let (jobs, inbox) = mpsc::sync_channel(1);
+    let mut ui = crate::settings::Settings {
+        worker: Some(jobs),
+        generation: 8,
+        ..Default::default()
+    };
+    ui.report(c.report(8, error, false));
+    assert!(ui.retry && c.recovery && c.defer_restore && c.waiting.is_none());
+    assert!(
+        c.work(Job(9, Action::Resume, 0))
+            .unwrap_err()
+            .contains("Inspect")
+    );
+    ui.send(Action::Retry);
+    assert!(monitor_ui_step(&mut c, &mut ui, &inbox).contains("inspected"));
+    assert!(!ui.retry && !c.recovery && c.defer_restore);
+    assert_eq!(monitor_pid(root, "DP-1"), replacement);
+    assert_eq!(fs::read(&peer_log).ok(), before);
+    ui.send(Action::Pause);
+    monitor_ui_step(&mut c, &mut ui, &inbox);
+    assert!(!replacement.exists() && !peer.exists());
+    ui.send(Action::Resume);
+    assert!(monitor_ui_step(&mut c, &mut ui, &inbox).contains("2 running"));
+    assert_eq!(fs::read_to_string(&disk).unwrap(), peer_bytes);
+}
+
+fn monitor_ui_step(
+    c: &mut Controller,
+    ui: &mut crate::settings::Settings,
+    inbox: &mpsc::Receiver<Job>,
+) -> String {
+    let job = inbox
+        .try_recv()
+        .expect("Settings queued the requested action");
+    let id = job.0;
+    let text = c
+        .work_reporting(job, &mut |r| ui.report(r))
+        .unwrap_or_else(|e| e);
+    ui.report(c.report(id, text.clone(), false));
+    text
+}
+
+#[test]
+fn monitor_shared_milkdrop_cancellation_reaps_independent_capture_before_quiet_io() {
+    use crate::settings::Settings;
+    for (quiet, fail_quiet) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("mock-recorder"), "").unwrap();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        c.work(Job(
+            1,
+            monitor_apply(root, "DP-1", "visual", AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+        assert!(
+            c.work(Job(
+                2,
+                monitor_apply(root, "DP-2", "mic", AudioMode::Microphone, 100, None),
+                0
+            ))
+            .is_err()
+        );
+        c.work(Job(3, Action::ConfirmMicrophone(2), 0)).unwrap();
+        let recorder =
+            Path::new("/proc").join(fs::read_to_string(root.join("recorder-pid")).unwrap());
+        let pids = [
+            monitor_pid(root, "DP-1"),
+            monitor_pid(root, "DP-2"),
+            recorder,
+        ];
+        let disk = c.dir.join(store::PROFILE_FILENAME);
+        let saved = fs::read(&disk).unwrap();
+        if quiet {
+            let pids = pids.clone();
+            c.before_quiet_publication = Some(Box::new(move |dir| {
+                assert!(
+                    pids.iter().all(|p| !p.exists()),
+                    "capture survived until Quiet persistence"
+                );
+                if fail_quiet {
+                    fs::create_dir(dir.join(".quiet-mode.lock")).unwrap();
+                }
+            }));
+        }
+        let deck = root.join("blocked.milk");
+        fs::write(&deck, "").unwrap();
+        let (entered, held) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        c.before_preset_metadata = Some(Box::new(move |_| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let (jobs, inbox) = mpsc::sync_channel(1);
+        let (emit, reports) = mpsc::channel();
+        let mut ui = Settings {
+            worker: Some(jobs),
+            generation: 3,
+            ..Default::default()
+        };
+        ui.report(c.report(3, String::new(), false));
+        let worker = std::thread::spawn(move || {
+            c.run(inbox, |r| {
+                let _ = emit.send(r);
+            })
+        });
+        ui.send(Action::ApplyDrop(drop_with_deck_b(&deck)));
+        held.recv_timeout(Duration::from_secs(3)).unwrap();
+        ui.report(reports.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert_eq!(ui.live_microphone(), Some(AudioMode::Microphone));
+        assert!(pids.iter().all(|p| p.exists()));
+        ui.send(if quiet {
+            Action::SetQuiet(true)
+        } else {
+            Action::Pause
+        });
+        let r = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(r.playback, Playback::Paused);
+        assert_eq!(
+            r.quiet,
+            if quiet && !fail_quiet {
+                Quiet::On
+            } else {
+                Quiet::Off
+            }
+        );
+        assert!(
+            !fail_quiet || r.text.contains("Could not save Quiet"),
+            "{}",
+            r.text
+        );
+        ui.report(r);
+        assert!(ui.live_microphone().is_none() && pids.iter().all(|p| !p.exists()));
+        assert!(!root.join("drop-pid").exists());
+        assert_eq!(fs::read(&disk).unwrap(), saved);
+        release.send(()).unwrap();
+        drop(ui);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn monitor_failed_transition_does_not_restart_an_inspected_shared_peer_record() {
+    for peer_changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+            .unwrap();
+        let shared = monitor_pid(root, "_shared");
+        let prior = c.saved.clone().unwrap();
+        if peer_changed {
+            let peer = with_source(prior.profile.single().unwrap(), "unplayed peer Y");
+            store::save_confirmed(&c.dir, Some(&prior), &peer).unwrap();
+            c.work(Job(2, Action::LoadDraft, 0)).unwrap();
+            assert!(shared.exists() && !c.renderer_matches_saved);
+        }
+        fs::write(root.join("fail-start-DP-1"), "").unwrap();
+        let error = c
+            .work(Job(
+                3,
+                monitor_apply(root, "DP-1", "failed transition", AudioMode::Off, 100, None),
+                0,
+            ))
+            .unwrap_err();
+        assert!(!shared.exists());
+        if peer_changed {
+            assert!(error.contains("no wallpaper was restarted"), "{error}");
+            assert!(!c.active.is_running() && c.paused && c.retry);
+            assert_eq!(monitor_pid(root, "_shared"), shared);
+            assert_eq!(fs::read(root.join("source")).unwrap(), b"failed transition");
+        } else {
+            assert!(c.active.is_running());
+            assert_eq!(fs::read(root.join("source")).unwrap(), b"music");
+        }
+    }
+}
+
+#[test]
+fn monitor_writer_panic_and_uncertain_sync_require_retry_inspection_before_resume() {
+    for uncertain in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.work(Job(
+            1,
+            monitor_apply(root, "DP-1", "old", AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+        let old = monitor_pid(root, "DP-1");
+        let _hook = if uncertain {
+            store::test_hooks::before_next_directory_sync(&c.dir, || {
+                Err(io::Error::other("injected sync error"))
+            })
+        } else {
+            store::test_hooks::before_next_replace(&c.dir, || panic!("injected writer panic"))
+        };
+        let error = c
+            .work(Job(
+                2,
+                monitor_apply(root, "DP-1", "new", AudioMode::Off, 100, None),
+                0,
+            ))
+            .unwrap_err();
+        let disk = fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap();
+        let gate = c.playback_gate().unwrap();
+        assert!(recovery::read(gate.directory()).unwrap().is_some());
+        drop(gate);
+        assert!(error.contains("Recovery needed") && c.recovery && c.defer_restore && c.retry);
+        assert!(!old.exists() && !c.active.is_running() && c.paused);
+        assert!(
+            c.work(Job(3, Action::Resume, 0))
+                .unwrap_err()
+                .contains("Inspect")
+        );
+        c.work(Job(4, Action::Retry, 0)).unwrap();
+        assert!(!c.recovery && !c.retry && c.defer_restore && !c.active.is_running());
+        c.work(Job(5, Action::Resume, 0)).unwrap();
+        assert_eq!(
+            fs::read(root.join("source")).unwrap(),
+            if uncertain { b"new" } else { b"old" }
+        );
+        assert_eq!(fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap(), disk);
+    }
+}
+
+#[test]
+fn monitor_resume_replaces_a_changed_live_slot_without_leaving_a_trial() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-1", "old", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    let old = monitor_pid(root, "DP-1");
+    let previous = c.saved.clone().unwrap();
+    let mut peer = previous.profile.clone();
+    let WallpaperProfile::Independent { assignments, .. } = &mut peer else {
+        panic!()
+    };
+    let assignment = assignments.get_mut("DP-1").unwrap();
+    assignment.engine = with_source(&assignment.launch("DP-1"), "new confirmed").engine;
+    store::save_wallpaper(&c.dir, Some(&previous), &peer).unwrap();
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let bytes = fs::read(&disk).unwrap();
+    c.work(Job(2, Action::Resume, 0)).unwrap();
+    assert!(!old.exists() && !root.join("operations-DP-1").exists());
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"new confirmed");
+    c.work(Job(
+        3,
+        monitor_apply(root, "DP-1", "subsequent", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    assert!(
+        fs::read_to_string(root.join("operations-DP-1"))
+            .unwrap()
+            .ends_with(" 2 3\n")
+    );
+}
+
+#[test]
+fn monitor_blocked_save_reaps_edited_output_or_untouched_audio_owner() {
+    for lost in ["DP-1", "DP-2"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.work(Job(
+            1,
+            monitor_apply(root, "DP-1", "old", AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+        c.work(Job(
+            2,
+            monitor_apply(
+                root,
+                "DP-2",
+                "capture",
+                AudioMode::SystemPlayback,
+                100,
+                None,
+            ),
+            0,
+        ))
+        .unwrap();
+        let lost_pid = monitor_pid(root, lost);
+        let peer = if lost == "DP-1" { "DP-2" } else { "DP-1" };
+        let peer_pid = monitor_pid(root, peer);
+        let (entered, at_write) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let _hook = store::test_hooks::before_next_replace(&c.dir, move || {
+            entered.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        let prior = c.saved.clone().unwrap().revision;
+        let disk = c.dir.join(store::PROFILE_FILENAME);
+        let bytes = fs::read(&disk).unwrap();
+        let action = monitor_apply(root, "DP-1", "edited", AudioMode::Off, 100, None);
+        std::thread::scope(|scope| {
+            let (emit, reports) = mpsc::channel();
+            let controller = &mut c;
+            let worker = scope.spawn(move || {
+                controller.work_reporting(Job(3, action, 0), &mut |r| emit.send(r).unwrap())
+            });
+            at_write.recv_timeout(Duration::from_secs(3)).unwrap();
+            let pid = lost_pid
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+            let report = loop {
+                let r = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+                if r.text.contains("Wallpaper stopped on") {
+                    break r;
+                }
+            };
+            assert!(!lost_pid.exists() && peer_pid.exists());
+            assert_eq!(report.running_outputs, BTreeSet::from([peer.to_owned()]));
+            assert_eq!(
+                report.audio_output.as_deref(),
+                (lost == "DP-1").then_some("DP-2")
+            );
+            assert_eq!(report.meter_renderer.is_some(), lost == "DP-1");
+            assert!(report.save_progress && report.save_stop.is_some());
+            assert_eq!(
+                fs::read(&disk).unwrap(),
+                bytes,
+                "writer has not committed yet"
+            );
+            assert!(!root.join("operations-DP-2").exists());
+            release.send(()).unwrap();
+            assert!(worker.join().unwrap().unwrap().contains("1 running"));
+        });
+        assert_eq!(c.saved.as_ref().unwrap().revision, prior + 1);
+        assert_eq!(c.confirmed_apply, Some(3));
+        assert!(!lost_pid.exists() && peer_pid.exists());
+        assert!(
+            c.watch_independent().is_none(),
+            "a renderer failure alone is not a reconnect"
+        );
+        assert!(!root.join("operations-DP-2").exists());
+    }
+}
+
+#[test]
+fn monitor_reconnect_survives_busy_gate_and_open_microphone_prompt() {
+    for prompt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        let all = || ["DP-1".into(), "DP-2".into(), "DP-3".into()];
+        for (id, key) in [(1, "DP-1"), (2, "DP-2"), (3, "DP-3")] {
+            c.work(Job(
+                id,
+                monitor_apply(root, key, key, AudioMode::Off, 100, None),
+                0,
+            ))
+            .unwrap();
+        }
+        let first = monitor_pid(root, "DP-1");
+        let peer = monitor_pid(root, "DP-2");
+        let unrelated = monitor_pid(root, "DP-3");
+        c.remove_slot("DP-3"); // A failure, not a connector disconnect.
+        if prompt {
+            assert!(
+                c.work(Job(
+                    4,
+                    monitor_apply(root, "DP-2", "mic", AudioMode::Microphone, 100, None),
+                    0
+                ))
+                .is_err()
+            );
+            assert!(c.microphone_prompt.is_some());
+        }
+        let busy = (!prompt).then(|| c.playback_gate().unwrap());
+        // Both topology updates can arrive before the worker samples them.
+        c.topology.publish(["DP-2".into(), "DP-3".into()]);
+        c.topology.publish(all());
+        assert!(c.watch_independent().unwrap().contains("stopped on DP-1"));
+        assert!(!first.exists() && peer.exists() && !unrelated.exists());
+        assert!(c.pending_reconnect.contains("DP-1"));
+        assert!(c.watch_independent().is_none());
+        drop(busy);
+        if prompt {
+            c.work(Job(5, Action::CancelMicrophone, 0)).unwrap();
+        }
+        assert!(
+            c.watch_independent()
+                .unwrap()
+                .contains("Restored wallpaper on DP-1")
+        );
+        assert_ne!(monitor_pid(root, "DP-1"), first);
+        assert_eq!(monitor_pid(root, "DP-2"), peer);
+        assert_eq!(monitor_pid(root, "DP-3"), unrelated);
+        assert_eq!(c.saved.as_ref().unwrap().revision, 3);
+    }
+}
+
+#[test]
+fn monitor_unrelated_apply_keeps_visible_peer_meter_enabled_in_the_event_loop() {
+    use crate::settings::Settings;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-1", "old", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    c.work(Job(
+        2,
+        monitor_apply(
+            root,
+            "DP-2",
+            "capture",
+            AudioMode::SystemPlayback,
+            100,
+            None,
+        ),
+        0,
+    ))
+    .unwrap();
+    let renderer = c.meter_renderer().unwrap();
+    let peer = monitor_pid(root, "DP-2");
+    let demand = c.meter_demand();
+    let (jobs, inbox) = mpsc::sync_channel(1);
+    let (emit, reports) = mpsc::channel();
+    let mut ui = Settings {
+        worker: Some(jobs),
+        generation: 2,
+        live_meter: demand.clone(),
+        window_open: true,
+        meter_window_visible: true,
+        meter_panel_visible: true,
+        live_meter_opt_in: true,
+        ..Default::default()
+    };
+    ui.report(c.report(2, String::new(), false));
+    let worker = std::thread::spawn(move || {
+        c.run(inbox, |r| {
+            let _ = emit.send(r);
+        })
+    });
+    let codes = || {
+        fs::read_to_string(root.join("meter-operations"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.as_bytes()[0])
+            .collect::<Vec<_>>()
+    };
+    let wait = |check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !check() {
+            assert!(Instant::now() < deadline, "meter operations: {:?}", codes());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|| codes().starts_with(b"67"));
+    let ticket = demand.ticket(renderer);
+    ui.send(monitor_apply(
+        root,
+        "DP-1",
+        "edited",
+        AudioMode::Off,
+        76,
+        None,
+    ));
+    assert!(ticket.is_some() && demand.ticket(renderer) == ticket);
+    loop {
+        let r = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+        let settled = r.confirmed_apply == Some(3);
+        ui.report(r);
+        assert_eq!(demand.ticket(renderer), ticket);
+        if settled {
+            break;
+        }
+    }
+    let last = codes().len();
+    wait(&|| codes().len() > last);
+    let ops = codes();
+    assert_eq!(ops.iter().filter(|&&op| op == b'6').count(), 1);
+    assert!(!ops.contains(&b'8'));
+    assert_eq!(monitor_pid(root, "DP-2"), peer);
+    ui.set_meter_window_visible(false);
+    wait(&|| codes().last() == Some(&b'8'));
+    assert!(demand.ticket(renderer).is_none());
+    drop(ui);
+    worker.join().unwrap();
+}
+
+#[test]
+fn monitor_copied_shader_rebinds_only_the_submitted_draft_to_its_destination() {
+    use crate::settings::{BrightnessDraft, Settings};
+    for newer_source in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.work(Job(
+            1,
+            monitor_apply(root, "DP-1", "original A", AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+        let (jobs, inbox) = mpsc::sync_channel(1);
+        let mut ui = Settings {
+            worker: Some(jobs),
+            generation: 1,
+            outputs: vec!["DP-1".into(), "DP-2".into()],
+            ..Default::default()
+        };
+        ui.report(c.report(1, String::new(), false));
+        ui.edit_monitor("DP-2".into());
+        ui.copy_monitor("DP-1".into());
+        assert_eq!(ui.confirmed_output.as_deref(), Some("DP-1"));
+        ui.apply_draft(None);
+        if newer_source {
+            ui.choose_shader(root.join("a newer draft.glsl"));
+        }
+        monitor_ui_step(&mut c, &mut ui, &inbox);
+        assert_eq!(
+            ui.confirmed_output.as_deref(),
+            (!newer_source).then_some("DP-2")
+        );
+        let b = c.saved.as_ref().unwrap().profile.clone();
+        if newer_source {
+            assert_eq!(
+                ui.draft.as_deref(),
+                Some(root.join("a newer draft.glsl").as_path())
+            );
+            assert!(ui.confirmed_shader.is_none());
+            continue;
+        }
+        ui.send(monitor_apply(
+            root,
+            "DP-1",
+            "replacement A",
+            AudioMode::Off,
+            100,
+            None,
+        ));
+        monitor_ui_step(&mut c, &mut ui, &inbox);
+        ui.send(Action::RemoveAssignment("DP-1".into()));
+        monitor_ui_step(&mut c, &mut ui, &inbox);
+        ui.brightness = BrightnessDraft(rune::TextEdit::new("62"));
+        ui.apply_draft(None);
+        monitor_ui_step(&mut c, &mut ui, &inbox);
+        let WallpaperProfile::Independent {
+            assignments: original,
+            ..
+        } = b
+        else {
+            panic!()
+        };
+        let WallpaperProfile::Independent { assignments, .. } = &c.saved.as_ref().unwrap().profile
+        else {
+            panic!()
+        };
+        let store::Engine::PaperToy {
+            content,
+            brightness,
+            ..
+        } = &assignments["DP-2"].engine
+        else {
+            panic!()
+        };
+        let store::Engine::PaperToy {
+            content: copied, ..
+        } = &original["DP-2"].engine
+        else {
+            panic!()
+        };
+        assert_eq!(content, copied);
+        assert_eq!(*brightness, 62);
+        assert!(!assignments.contains_key("DP-1"));
+    }
+}
+
+#[test]
+fn monitor_shared_brightness_uses_only_an_exact_saved_shader_after_leaving_independent() {
+    use crate::settings::{BrightnessDraft, Settings};
+    for (deleted, matches) in [(false, true), (true, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.topology.publish(["DP-1".into(), "DP-2".into()]);
+        c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+            .unwrap();
+        let source = root.join("music.glsl");
+        let (jobs, inbox) = mpsc::sync_channel(1);
+        let mut ui = Settings {
+            worker: Some(jobs),
+            generation: 1,
+            outputs: vec!["DP-1".into(), "DP-2".into()],
+            ..Default::default()
+        };
+        ui.send(Action::LoadDraft);
+        monitor_ui_step(&mut c, &mut ui, &inbox);
+        assert_eq!(ui.confirmed_shader.as_ref(), Some(&source));
+        ui.edit_monitor("DP-1".into());
+        if matches {
+            if deleted {
+                fs::remove_file(&source).unwrap();
+            }
+            ui.send(Action::CopyShared);
+            assert!(monitor_ui_step(&mut c, &mut ui, &inbox).contains("2 running"));
+            ui.copy_monitor("DP-2".into());
+        } else {
+            // The same path is not enough: the only assignment contains
+            // different bytes, which must not be used for the old draft.
+            fs::write(&source, "different source at the same path").unwrap();
+            ui.refresh(Arc::new(crate::catalog::Listing {
+                files: vec![source.clone()],
+                ..Default::default()
+            }));
+            ui.choose_shader(source.clone());
+        }
+        ui.brightness = BrightnessDraft(rune::TextEdit::new("75"));
+        ui.apply_draft(None);
+        assert!(monitor_ui_step(&mut c, &mut ui, &inbox).starts_with("Confirmed monitor"));
+        assert!(matches!(
+            c.saved.as_ref().unwrap().profile,
+            WallpaperProfile::Independent { .. }
+        ));
+        if !matches {
+            fs::remove_file(&source).unwrap();
+            ui.refresh(Arc::new(crate::catalog::Listing::default()));
+        }
+        assert_eq!(source.exists(), !deleted);
+        ui.edit_shared();
+        assert_eq!(ui.output, Some(DisplayTarget::All));
+        ui.brightness = BrightnessDraft(rune::TextEdit::new("61"));
+        ui.apply_draft(None);
+        if matches {
+            assert!(
+                monitor_ui_step(&mut c, &mut ui, &inbox)
+                    .contains("Confirmed music on All Displays")
+            );
+            let saved = c.saved.as_ref().unwrap();
+            assert!(saved.is_v3());
+            let shader = wire::shader(saved.profile.single().unwrap()).unwrap();
+            assert_eq!(shader.brightness, 61);
+            assert_eq!(shader.payload(&c.dir).unwrap().as_ref(), b"music");
+        } else {
+            assert!(ui.confirmed_shader.is_none());
+            assert!(
+                ui.status.contains("Select a shader in Library"),
+                "{}",
+                ui.status
+            );
+            assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(matches!(
+                c.saved.as_ref().unwrap().profile,
+                WallpaperProfile::Independent { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn monitor_audio_transfer_reconciles_active_and_cached_papertoy_and_milkdrop_drafts() {
+    use crate::settings::{AudioEdit, BrightnessDraft, Settings};
+    for mode in [AudioMode::SystemPlayback, AudioMode::Microphone] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let first = monitor_apply(root, "DP-1", "visual", mode, 100, None);
+        if mode.uses_microphone() {
+            assert!(c.work(Job(1, first, 0)).is_err());
+            c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        } else {
+            c.work(Job(1, first, 0)).unwrap();
+        }
+        let native = ConfirmedProfile {
+            selected_output: DisplayTarget::Named("DP-2".into()),
+            ..crate::drop::fixture()
+        };
+        c.work(Job(
+            3,
+            Action::PerMonitor(Box::new(Action::ApplyDrop(native))),
+            0,
+        ))
+        .unwrap();
+        let (jobs, inbox) = mpsc::sync_channel(1);
+        let mut ui = Settings {
+            worker: Some(jobs),
+            generation: 3,
+            outputs: vec!["DP-1".into(), "DP-2".into()],
+            drop_renderer: c.drop_renderer.clone(),
+            supports_wallpaper_audio: true,
+            ..Default::default()
+        };
+        ui.report(c.report(3, String::new(), false));
+        ui.edit_monitor("DP-2".into());
+        for (edited, owner) in [("DP-1", "DP-2"), ("DP-2", "DP-1")] {
+            ui.edit_monitor(owner.into());
+            ui.send(Action::MoveAudio(owner.into()));
+            let newer_effect = mode == AudioMode::SystemPlayback && owner == "DP-1";
+            if newer_effect {
+                ui.mark_audio_edit(AudioEdit::Effects);
+                ui.recipe = AudioRecipe::HeatShift;
+            }
+            monitor_ui_step(&mut c, &mut ui, &inbox);
+            if mode.uses_microphone() {
+                assert_eq!(ui.audio_output.as_deref(), Some(edited));
+                let (token, _, _) = ui.microphone_prompt.clone().unwrap();
+                ui.send(Action::ConfirmMicrophone(token));
+                monitor_ui_step(&mut c, &mut ui, &inbox);
+            }
+            assert_eq!(ui.audio_output.as_deref(), Some(owner));
+            if newer_effect {
+                assert_eq!(ui.audio, mode);
+                assert_eq!(
+                    ui.recipe,
+                    AudioRecipe::HeatShift,
+                    "the acknowledgement overwrote a newer effect edit"
+                );
+            }
+            for key in [edited, owner] {
+                ui.edit_monitor(key.into());
+                let expected = if key == owner { mode } else { AudioMode::Off };
+                if key == "DP-1" {
+                    assert_eq!(ui.audio, expected);
+                    let brightness = if key == owner { "61" } else { "74" };
+                    ui.brightness = BrightnessDraft(rune::TextEdit::new(brightness));
+                    ui.apply_draft(None);
+                } else {
+                    let mut draft = ui.drop_draft.profile().unwrap();
+                    assert_eq!(draft.engine.audio_mode(), expected);
+                    // Native engines recreate their child on a visual edit.
+                    draft.render.fps_cap = Some(if key == owner { 35 } else { 25 });
+                    ui.send(Action::PerMonitor(Box::new(Action::ApplyDrop(draft))));
+                }
+                monitor_ui_step(&mut c, &mut ui, &inbox);
+                if let Some((token, _, _)) = ui.microphone_prompt.clone() {
+                    assert!(mode.uses_microphone() && key == "DP-2" && key == owner);
+                    ui.send(Action::ConfirmMicrophone(token));
+                    monitor_ui_step(&mut c, &mut ui, &inbox);
+                }
+                assert_eq!(ui.audio_output.as_deref(), Some(owner));
+                assert_eq!(
+                    ui.monitor_profile(key).unwrap().engine.audio_mode(),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn monitor_v3_shared_settings_offer_per_monitor_instead_of_a_legacy_connector_apply() {
+    use crate::settings::{Settings, view};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-1", "first", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    let (jobs, inbox) = mpsc::sync_channel(1);
+    let mut ui = Settings {
+        worker: Some(jobs),
+        generation: 1,
+        outputs: vec!["DP-1".into(), "DP-2".into()],
+        ..Default::default()
+    };
+    ui.report(c.report(1, String::new(), false));
+    assert!(ui.per_monitor);
+    ui.edit_shared();
+    ui.send(audio_apply(root, AudioMode::Off, 100));
+    monitor_ui_step(&mut c, &mut ui, &inbox);
+    assert!(ui.wallpaper_v3 && !ui.per_monitor);
+    assert!(matches!(
+        ui.saved_wallpaper,
+        Some(WallpaperProfile::Shared(_))
+    ));
+    let mut rt = rune::Runtime::new(ui, view, (1200., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(
+        rt.find("display-choice:DP-2").is_none(),
+        "legacy connector button should not be rendered"
+    );
+    let (x, y) = rt
+        .find("display-choice:Per Monitor")
+        .expect("the supported policy is rendered");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.);
+    assert!(rt.state.per_monitor);
+    rt.state.edit_monitor("DP-2".into());
+    rt.state.send(monitor_apply(
+        root,
+        "DP-2",
+        "only that connector",
+        AudioMode::Off,
+        100,
+        None,
+    ));
+    monitor_ui_step(&mut c, &mut rt.state, &inbox);
+    let saved = store::load(&c.dir).unwrap().unwrap();
+    assert!(saved.is_v3());
+    let WallpaperProfile::Independent { assignments, .. } = saved.profile else {
+        panic!()
+    };
+    assert_eq!(
+        assignments.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["DP-2"]
+    );
+}
+
+#[test]
+fn monitor_audio_transfer_reaps_before_start_and_retargets_meter() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-1", "one", AudioMode::SystemPlayback, 100, None),
+        0,
+    ))
+    .unwrap();
+    c.work(Job(
+        2,
+        monitor_apply(root, "DP-2", "two", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    let capture_pid = monitor_pid(root, "DP-1");
+    let old_meter = c.meter_renderer().unwrap();
+    assert_eq!(c.current_audio_owner().unwrap().output().label(), "DP-1");
+    c.work(Job(3, Action::MoveAudio("DP-2".into()), 0)).unwrap();
+    assert!(!capture_pid.exists());
+    assert_eq!(c.current_audio_owner().unwrap().output().label(), "DP-2");
+    assert_ne!(c.meter_renderer(), Some(old_meter));
+    assert_eq!(
+        c.report(3, String::new(), false).audio_output.as_deref(),
+        Some("DP-2")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("capture-owner-pid")).unwrap(),
+        monitor_pid(root, "DP-2")
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+}
+
+#[test]
+fn monitor_audio_fences_live_owner_even_after_loading_a_peers_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    for (id, output, audio) in [
+        (1, "DP-1", AudioMode::SystemPlayback),
+        (2, "DP-2", AudioMode::Off),
+    ] {
+        c.work(Job(
+            id,
+            monitor_apply(root, output, output, audio, 100, None),
+            0,
+        ))
+        .unwrap();
+    }
+    let old_capture = monitor_pid(root, "DP-1");
+    let prior = c.saved.clone().unwrap();
+    let mut peer = prior.profile.clone();
+    let WallpaperProfile::Independent { assignments, .. } = &mut peer else {
+        panic!()
+    };
+    assignments.get_mut("DP-1").unwrap().engine.disable_audio();
+    let store::Engine::PaperToy { audio, .. } = &mut assignments.get_mut("DP-2").unwrap().engine
+    else {
+        panic!()
+    };
+    audio.mode = AudioMode::SystemPlayback;
+    store::save_wallpaper(&c.dir, Some(&prior), &peer).unwrap();
+    c.work(Job(3, Action::LoadDraft, 0)).unwrap();
+    let error = c
+        .work(Job(
+            4,
+            monitor_apply(root, "DP-2", "DP-2", AudioMode::SystemPlayback, 100, None),
+            0,
+        ))
+        .unwrap_err();
+    assert!(error.contains("still owns audio"), "{error}");
+    assert!(old_capture.exists());
+    assert_eq!(c.current_audio_owner().unwrap().output().label(), "DP-1");
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, peer);
+}
+
+#[test]
+fn monitor_apply_does_not_authorize_reconnect_or_fallback_for_a_peer_modified_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    for (id, key) in [(1, "DP-1"), (2, "DP-2"), (3, "DP-3")] {
+        c.work(Job(
+            id,
+            monitor_apply(root, key, key, AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+    }
+    let b = monitor_pid(root, "DP-2");
+    let unaffected = monitor_pid(root, "DP-3");
+    let prior = c.saved.clone().unwrap();
+    let mut peer = prior.profile.clone();
+    let WallpaperProfile::Independent { assignments, .. } = &mut peer else {
+        panic!()
+    };
+    let assignment = assignments.get_mut("DP-2").unwrap();
+    assignment.engine = with_source(&assignment.launch("DP-2"), "unplayed peer B").engine;
+    store::save_wallpaper(&c.dir, Some(&prior), &peer).unwrap();
+    c.work(Job(4, Action::LoadDraft, 0)).unwrap();
+    c.work(Job(
+        5,
+        monitor_apply(root, "DP-1", "edited A", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    assert_eq!(monitor_pid(root, "DP-2"), b);
+    let saved = c.saved.clone().unwrap();
+
+    c.topology.publish(["DP-1".into()]);
+    assert!(
+        c.watch_independent()
+            .unwrap()
+            .contains("stopped on DP-2, DP-3")
+    );
+    assert!(!b.exists() && !unaffected.exists());
+    c.topology
+        .publish(["DP-1".into(), "DP-2".into(), "DP-3".into()]);
+    assert_eq!(
+        c.watch_independent().as_deref(),
+        Some("Restored wallpaper on DP-3.")
+    );
+    assert_eq!(monitor_pid(root, "DP-2"), b);
+    assert_ne!(monitor_pid(root, "DP-3"), unaffected);
+
+    // A failed attempt to change policies must not bypass the same fence.
+    fs::write(root.join("fail-start-_shared"), "").unwrap();
+    assert!(
+        c.work(Job(6, audio_apply(root, AudioMode::Off, 50), 0))
+            .is_err()
+    );
+    assert_eq!(monitor_pid(root, "DP-2"), b);
+    assert_eq!(
+        c.active
+            .named()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        ["DP-1", "DP-3"]
+    );
+    assert_eq!(store::load(&c.dir).unwrap(), Some(saved));
+
+    c.work(Job(7, Action::Resume, 0)).unwrap();
+    assert_ne!(monitor_pid(root, "DP-2"), b);
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"unplayed peer B");
+}
+
+#[test]
+fn monitor_fresh_resume_restores_late_non_microphone_connector_without_saving() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile_dir = root.join("config");
+    private_dir(&profile_dir).unwrap();
+    let assignments = [
+        ("DP-1", "saved A", AudioMode::Off),
+        ("DP-2", "saved B", AudioMode::Off),
+        ("DP-3", "saved microphone", AudioMode::Microphone),
+    ]
+    .into_iter()
+    .map(|(key, source, mode)| {
+        (
+            key.into(),
+            store::Assignment {
+                engine: store::Engine::PaperToy {
+                    content: store::PaperToyContent::Glsl {
+                        shader_path: root.join(format!("{key}.glsl")).to_str().unwrap().into(),
+                        shader_source: source.into(),
+                    },
+                    brightness: 100,
+                    audio: store::AudioSettings {
+                        mode,
+                        ..Default::default()
+                    },
+                },
+                render: Default::default(),
+            },
+        )
+    })
+    .collect();
+    let wallpaper = WallpaperProfile::Independent {
+        assignments,
+        overrides: Default::default(),
+    };
+    store::save_wallpaper(&profile_dir, None, &wallpaper).unwrap();
+    let disk = profile_dir.join(store::PROFILE_FILENAME);
+    let bytes = fs::read(&disk).unwrap();
+    let inode = fs::metadata(&disk).unwrap().ino();
+
+    let mut c = multi_fixture(root);
+    c.topology.publish(["DP-1".into()]);
+    assert!(
+        c.work(Job(1, Action::Resume, 0))
+            .unwrap()
+            .contains("1 running")
+    );
+    let a = monitor_pid(root, "DP-1");
+    assert!(a.exists() && !root.join("pid-DP-2").exists());
+
+    // The outputs can appear before the worker has polled the disconnected state.
+    c.topology
+        .publish(["DP-1".into(), "DP-2".into(), "DP-3".into()]);
+    assert_eq!(
+        c.watch_independent().as_deref(),
+        Some("Restored wallpaper on DP-2.")
+    );
+    assert!(monitor_pid(root, "DP-2").exists());
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"saved B");
+    assert_eq!(monitor_pid(root, "DP-1"), a);
+    assert!(!root.join("pid-DP-3").exists());
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    assert_eq!(fs::metadata(&disk).unwrap().ino(), inode);
+}
+
+#[test]
+fn monitor_pause_resume_quiet_reconnect_and_quit_preserve_confirmed_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    for (id, target) in [(1, "DP-1"), (2, "DP-2")] {
+        c.work(Job(
+            id,
+            monitor_apply(root, target, target, AudioMode::Off, 100, None),
+            0,
+        ))
+        .unwrap();
+    }
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    let bytes = fs::read(&disk).unwrap();
+    let a = monitor_pid(root, "DP-1");
+    let b = monitor_pid(root, "DP-2");
+    c.topology.publish(["DP-2".into()]);
+    c.watch_independent();
+    assert!(!a.exists() && b.exists());
+    c.topology.publish(["DP-1".into(), "DP-2".into()]);
+    c.watch_independent();
+    assert_ne!(monitor_pid(root, "DP-1"), a);
+    assert_eq!(monitor_pid(root, "DP-2"), b);
+    let a = monitor_pid(root, "DP-1");
+    c.work(Job(3, Action::Pause, 0)).unwrap();
+    assert!(!a.exists() && !b.exists());
+    c.work(Job(4, Action::Resume, 0)).unwrap();
+    let a = monitor_pid(root, "DP-1");
+    let b = monitor_pid(root, "DP-2");
+    c.work(Job(5, Action::SetQuiet(true), 0)).unwrap();
+    assert!(!a.exists() && !b.exists());
+    c.work(Job(6, Action::ResumeFromQuiet, c.quiet.epoch))
+        .unwrap();
+    let a = monitor_pid(root, "DP-1");
+    let b = monitor_pid(root, "DP-2");
+    assert!(a.exists() && b.exists());
+    let (jobs, inbox) = mpsc::channel();
+    drop(jobs);
+    c.run(inbox, |_| ());
+    assert!(!a.exists() && !b.exists());
+    assert_eq!(fs::read(disk).unwrap(), bytes);
+}
+
+#[test]
+fn monitor_mix_keeps_running_glsl_when_optional_native_engines_are_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-1", "one", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    let glsl = monitor_pid(root, "DP-1");
+    let mut pipes = crate::pipes::fixture();
+    pipes.selected_output = DisplayTarget::Named("DP-2".into());
+    let mut drop = crate::drop::fixture();
+    drop.selected_output = DisplayTarget::Named("DP-3".into());
+    for (id, action, error) in [
+        (2, Action::ApplyPipes(pipes.clone()), crate::pipes::MISSING),
+        (3, Action::ApplyDrop(drop.clone()), crate::drop::MISSING),
+    ] {
+        assert!(
+            c.work(Job(id, Action::PerMonitor(Box::new(action)), 0))
+                .unwrap_err()
+                .contains(error)
+        );
+        assert!(glsl.exists());
+    }
+    c.pipes_renderer = Some(crate::pipes::mock_binary(root));
+    c.drop_renderer = Some(crate::drop::mock_binary(root));
+    c.work(Job(
+        4,
+        Action::PerMonitor(Box::new(Action::ApplyPipes(pipes))),
+        0,
+    ))
+    .unwrap();
+    c.work(Job(
+        5,
+        Action::PerMonitor(Box::new(Action::ApplyDrop(drop))),
+        0,
+    ))
+    .unwrap();
+    let native = pipes_pid(root);
+    let milkdrop = drop_pid(root);
+    assert!(glsl.exists() && native.exists() && milkdrop.exists());
+    assert_eq!(c.report(5, String::new(), false).running_outputs.len(), 3);
+    c.work(Job(6, Action::Pause, 0)).unwrap();
+    assert!(!glsl.exists() && !native.exists() && !milkdrop.exists());
+}
+
+#[test]
+fn monitor_save_stop_reaps_prepared_and_untouched_slots_and_never_resumes_mic() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-1", "one", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    assert!(
+        c.work(Job(
+            2,
+            monitor_apply(root, "DP-2", "two", AudioMode::Microphone, 100, None),
+            0
+        ))
+        .is_err()
+    );
+    c.work(Job(3, Action::ConfirmMicrophone(2), 0)).unwrap();
+    let mic = monitor_pid(root, "DP-2");
+    let mut interrupted = false;
+    let error = c
+        .work_reporting(
+            Job(
+                4,
+                monitor_apply(root, "DP-1", "new", AudioMode::Off, 100, Some(31)),
+                0,
+            ),
+            &mut |r| {
+                if r.text.ends_with("Saving wallpaper…")
+                    || r.text == "Microphone capture requested. Saving wallpaper…"
+                {
+                    interrupted = r.save_stop.unwrap().request(false);
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(interrupted && error.contains("Save interrupted"), "{error}");
+    assert!(!c.active.is_running() && !mic.exists() && !monitor_pid(root, "DP-1").exists());
+    let saved = fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap();
+    c.topology.publish(["DP-1".into()]);
+    c.watch_independent();
+    c.topology.publish(["DP-1".into(), "DP-2".into()]);
+    c.watch_independent();
+    assert!(!c.active.is_running());
+    assert!(
+        c.work(Job(5, Action::Resume, 0))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    assert!(c.microphone_prompt.is_some() && !c.active.is_running());
+    assert_eq!(
+        fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap(),
+        saved
+    );
 }
 
 #[test]
@@ -494,7 +1816,7 @@ fn late_stop_after_writer_settles_uses_the_normal_inbox() {
     let text = c.work(pause).unwrap();
     s.report(c.report(3, text, false));
     assert!(s.playback == Playback::Paused && s.live_microphone().is_none());
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
 }
 
 #[test]
@@ -688,7 +2010,7 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
                 .unwrap_err()
                 .contains("confirm microphone")
         );
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         fs::remove_file(root.join("Audio.ptbundle")).unwrap();
         c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
         assert_eq!(paper(&c).version, 2);
@@ -701,7 +2023,7 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
                     .unwrap_err()
                     .contains("confirm microphone")
             );
-            assert!(c.renderer.is_none());
+            assert!(c.active.shared().is_none());
             c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
                 .unwrap();
             assert_eq!(paper(&c).audio, mode);
@@ -733,7 +2055,7 @@ fn bundle_microphone_permission_is_not_reused_on_restore_retry_or_protocol_fallb
             fs::remove_file(root.join("pid")).unwrap();
             let err = c.work(Job(id, action, 0)).unwrap_err();
             assert!(err.contains("confirm microphone"), "{err}");
-            assert!(c.renderer.is_none() && !root.join("pid").exists());
+            assert!(c.active.shared().is_none() && !root.join("pid").exists());
             assert_eq!(c.microphone_prompt.as_ref().unwrap().0, id);
             c.work(Job(id + 1, Action::ConfirmMicrophone(id), 0))
                 .unwrap();
@@ -793,22 +2115,22 @@ fn microphone_is_one_start_only_even_across_resume_quiet_exit_and_login() {
         c.work(Job(4, Action::Pause, 0)).unwrap();
         assert!(c.work(Job(5, Action::ConfirmMicrophone(2), 0)).is_err());
         assert!(c.work(Job(6, Action::Resume, 0)).is_err());
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         c.work(Job(7, Action::ConfirmMicrophone(6), 0)).unwrap();
         let pid = fs::read_to_string(root.join("pid")).unwrap();
         c.work(Job(8, Action::SetQuiet(true), 0)).unwrap();
-        assert!(c.renderer.is_none() && !Path::new("/proc").join(pid).exists());
+        assert!(c.active.shared().is_none() && !Path::new("/proc").join(pid).exists());
         c.work(Job(9, Action::SetQuiet(false), c.quiet.epoch))
             .unwrap();
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         let epoch = c.quiet.epoch;
         assert!(c.work(Job(10, Action::Resume, epoch)).is_err());
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         c.work(Job(11, Action::ConfirmMicrophone(10), epoch))
             .unwrap();
         c.lost("exit");
         assert!(c.work(Job(12, Action::Retry, epoch)).is_err());
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         drop(c);
         fs::remove_file(root.join("pid")).unwrap();
         for action in [Action::LoadDraft, Action::Restore, Action::LoginRestore] {
@@ -1016,7 +2338,7 @@ fn negotiated_save_conflict_rolls_back_params_and_content_without_replacement() 
             .unwrap();
         let pid = fs::read(root.join("pid")).unwrap();
         let prior = c.saved.clone().unwrap();
-        let mut winner = prior.profile.clone();
+        let mut winner = prior.profile.single().unwrap().clone();
         winner.render.fps_cap = Some(30);
         store::save_confirmed(&c.dir, Some(&prior), &winner).unwrap();
         let mut action = audio_apply(root, AudioMode::SystemPlayback, 49);
@@ -1038,7 +2360,9 @@ fn negotiated_save_conflict_rolls_back_params_and_content_without_replacement() 
         let r = paper(&c);
         assert_eq!(
             r.content_id,
-            wire::shader(&prior.profile).unwrap().content_id()
+            wire::shader(prior.profile.single().unwrap())
+                .unwrap()
+                .content_id()
         );
         assert_eq!(
             (r.brightness, r.recipe, r.audio_controls),
@@ -1183,7 +2507,7 @@ fn parked_microphone_and_failed_gain_fallback_each_require_a_new_confirmation() 
     assert!(c.work(Job(3, Action::Retry, 0)).is_err());
     assert!(!root.join("pid").exists());
     c.work(Job(4, Action::ConfirmMicrophone(3), 0)).unwrap();
-    assert!(c.renderer.is_some());
+    assert!(c.active.shared().is_some());
     // Fail only the replacement. An ungated fallback would spawn the mock again.
     fs::write(
         &c.bin,
@@ -1198,7 +2522,7 @@ fn parked_microphone_and_failed_gain_fallback_each_require_a_new_confirmation() 
         .work(Job(5, audio_apply(root, AudioMode::Off, 50), 0))
         .unwrap_err();
     assert!(error.contains("confirm microphone"), "{error}");
-    assert!(c.renderer.is_none() && !root.join("pid").exists());
+    assert!(c.active.shared().is_none() && !root.join("pid").exists());
     assert!(c.work(Job(6, Action::ConfirmMicrophone(3), 0)).is_err());
 }
 
@@ -1237,7 +2561,7 @@ fn glsl_channel0_override_cannot_change_bundle_playback_or_confirmation() {
             .unwrap();
         assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
         let saved = store::load(&c.dir).unwrap().unwrap();
-        let store::Engine::PaperToy { audio, .. } = saved.profile.engine else {
+        let store::Engine::PaperToy { audio, .. } = saved.profile.single().unwrap().engine else {
             panic!("expected confirmed PaperToy bundle");
         };
         assert_eq!(audio.mode, AudioMode::SystemPlayback);
@@ -1360,14 +2684,14 @@ fn bundle_apply_switch_trial_offline_retry_and_corruption() {
             .unwrap_err()
             .contains("bundle snapshot")
     );
-    assert!(c.renderer.is_none() && c.retry);
+    assert!(c.active.shared().is_none() && c.retry);
     c.work(Job(15, library(), 0)).unwrap();
-    assert!(c.renderer.is_some());
+    assert!(c.active.shared().is_some());
     // An external profile change after startup must roll the PT2 trial
     // back, not overwrite the other writer or restart the renderer.
     let before = pid();
     let prior = c.saved.clone().unwrap();
-    let mut winner = prior.profile.clone();
+    let mut winner = prior.profile.single().unwrap().clone();
     winner.render.fps_cap = Some(30);
     store::save_confirmed(&c.dir, Some(&prior), &winner).unwrap();
     fs::write(&file, &alternate).unwrap();
@@ -1423,12 +2747,12 @@ fn imported_bytes_are_checked_once_then_restore_and_retry_are_offline() {
     fs::write(root.join("absent"), "").unwrap();
     fs::remove_file(root.join("source")).unwrap();
     c.work(Job(4, Action::Restore, 0)).unwrap();
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
     assert_eq!(fs::read_to_string(root.join("source")).unwrap(), source);
     fs::remove_file(root.join("absent")).unwrap();
     fs::remove_file(root.join("source")).unwrap();
     c.work(Job(5, Action::Retry, 0)).unwrap();
-    assert!(c.renderer.is_some());
+    assert!(c.active.shared().is_some());
     assert_eq!(fs::read_to_string(root.join("source")).unwrap(), source);
 }
 
@@ -1485,9 +2809,10 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
             saved.profile.legacy_glsl().unwrap().audio_controls,
             controls
         );
-        let witness = crate::recovery::Intent::new(Some(&saved), &saved.profile).unwrap();
+        let witness = crate::recovery::Intent::for_wallpaper(Some(&saved), &saved.profile).unwrap();
         let mut other = saved.clone();
-        let store::Engine::PaperToy { audio, .. } = &mut other.profile.engine else {
+        let store::Engine::PaperToy { audio, .. } = &mut other.profile.single_mut().unwrap().engine
+        else {
             panic!()
         };
         audio.controls.recipe_strength_percent += 1;
@@ -1515,12 +2840,12 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
     let mut c = quiet_fixture(root);
     fs::write(root.join("absent"), "").unwrap();
     c.work(Job(4, Action::Restore, 0)).unwrap();
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
     assert_eq!(argv(), expected);
     fs::remove_file(root.join("absent")).unwrap();
     fs::remove_file(root.join("argv")).unwrap();
     c.work(Job(5, Action::Retry, 0)).unwrap();
-    assert!(c.renderer.is_some());
+    assert!(c.active.shared().is_some());
     assert_eq!(argv(), expected);
 }
 
@@ -1643,7 +2968,7 @@ fn resume_from_quiet_cannot_publish_over_a_new_cycle() {
     assert!(crate::quiet::enabled(&c.dir).unwrap());
     assert_ne!(c.quiet.identity, original);
     assert_eq!(c.quiet(), Quiet::On);
-    assert!(c.paused && c.renderer.is_none() && !root.join("pid").exists());
+    assert!(c.paused && c.active.shared().is_none() && !root.join("pid").exists());
     assert_eq!(
         fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap(),
         saved
@@ -1681,7 +3006,7 @@ fn resume_from_quiet_never_starts_microphone_without_a_fresh_confirmation() {
         c.work(Job(7, Action::ConfirmMicrophone(2), r.quiet_epoch))
             .is_err()
     );
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
     assert!(c.work(Job(8, Action::Resume, r.quiet_epoch)).is_err());
     c.work(Job(9, Action::ConfirmMicrophone(8), r.quiet_epoch))
         .unwrap();
@@ -1766,7 +3091,7 @@ fn quiet_persistence_errors_reconcile_visible_on_and_off() {
         c.set_quiet_with(true, |_, _| Err(io::Error::other("write failed")))
             .is_err()
     );
-    assert!(c.quiet() == Quiet::Off && c.renderer.is_some());
+    assert!(c.quiet() == Quiet::Off && c.active.shared().is_some());
     for (enable, state) in [(true, Quiet::On), (false, Quiet::Off)] {
         let why = c
             .set_quiet_with(enable, |dir, enable| {
@@ -1777,7 +3102,7 @@ fn quiet_persistence_errors_reconcile_visible_on_and_off() {
         assert!(why.starts_with("Could not save Quiet mode:"));
         assert!(why.contains(state.status()));
         assert_eq!(c.quiet(), state);
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         assert_eq!(crate::quiet::enabled(&c.dir).unwrap(), enable);
     }
 }
@@ -1958,7 +3283,7 @@ fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() 
     let mut b = Controller::new(b_bin, b_root.clone(), dir.clone(), Default::default());
     b.work(Job(1, Action::LoadDraft, 0)).unwrap();
     assert_eq!(b.saved.as_ref().unwrap().revision, 7);
-    assert!(b.renderer.is_none() && !b_root.join("pid").exists());
+    assert!(b.active.shared().is_none() && !b_root.join("pid").exists());
 
     let a_shader = a_root.join("a.glsl");
     let b_shader = b_root.join("b.glsl");
@@ -2024,7 +3349,7 @@ fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() 
         let epoch = b.quiet.epoch;
         assert!(epoch > b_on_epoch && a_off.quiet_epoch > a_on.quiet_epoch);
         assert_eq!(b.saved.as_ref().unwrap().revision, 7);
-        assert!(!b.paused && !b.recovery && b.renderer.is_none());
+        assert!(!b.paused && !b.recovery && b.active.shared().is_none());
         assert_eq!(fs::read_to_string(&disk).unwrap(), prior);
 
         let result = b.work(Job(
@@ -2157,9 +3482,9 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
     let old = store::load(&dir).unwrap().unwrap();
     let shader = root.join("next.glsl");
     fs::write(&shader, "next source").unwrap();
-    let candidate = store::SavedProfile {
-        revision: old.revision + 1,
-        profile: ConfirmedProfile {
+    let candidate = store::SavedProfile::for_save(
+        old.revision + 1,
+        ConfirmedProfile {
             engine: store::Engine::PaperToy {
                 content: store::PaperToyContent::Glsl {
                     shader_path: shader.to_str().unwrap().into(),
@@ -2170,14 +3495,16 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 } else {
                     old.profile.legacy_glsl().unwrap().brightness
                 },
-                audio: match old.profile.engine {
+                audio: match old.profile.single().unwrap().engine {
                     store::Engine::PaperToy { audio, .. } => audio,
                     _ => panic!(),
                 },
             },
-            ..old.profile.clone()
-        },
-    };
+            ..old.profile.single().unwrap().clone()
+        }
+        .into(),
+        Some(&old),
+    );
     let timeout = Duration::from_secs(5);
 
     std::thread::scope(|scope| {
@@ -2228,12 +3555,12 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
             2,
             Action::Apply(
                 ShaderSource::Library(shader.clone()),
-                old.profile.selected_output.clone(),
-                old.profile.render,
+                old.profile.single().unwrap().selected_output.clone(),
+                old.profile.single().unwrap().render,
                 old.profile.legacy_glsl().unwrap().audio,
                 old.profile.legacy_glsl().unwrap().recipe,
                 old.profile.legacy_glsl().unwrap().audio_controls,
-                old.profile.overrides.clone(),
+                old.profile.single().unwrap().overrides.clone(),
                 candidate.profile.legacy_glsl().unwrap().brightness,
             ),
             restored.quiet_epoch,
@@ -2338,12 +3665,12 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 4,
                 Action::Apply(
                     ShaderSource::Library(shader.clone()),
-                    old.profile.selected_output.clone(),
-                    old.profile.render,
+                    old.profile.single().unwrap().selected_output.clone(),
+                    old.profile.single().unwrap().render,
                     old.profile.legacy_glsl().unwrap().audio,
                     old.profile.legacy_glsl().unwrap().recipe,
                     old.profile.legacy_glsl().unwrap().audio_controls,
-                    old.profile.overrides.clone(),
+                    old.profile.single().unwrap().overrides.clone(),
                     candidate.profile.legacy_glsl().unwrap().brightness,
                 ),
                 restored.quiet_epoch,
@@ -2463,7 +3790,7 @@ fn missing_finalize_reply_leaves_one_save_and_requires_explicit_retry() {
         .unwrap_err();
     assert!(err.starts_with("Saved; playback unconfirmed."));
     assert!(root.join("finalized").exists() && !root.join("rolled-back").exists());
-    assert!(c.retry && c.confirmed_apply.is_none() && c.renderer.is_none());
+    assert!(c.retry && c.confirmed_apply.is_none() && c.active.shared().is_none());
     assert!(!Path::new("/proc").join(pid).exists());
     let saved = store::load(&c.dir).unwrap().unwrap();
     assert_eq!(saved.revision, 8);
@@ -2496,7 +3823,10 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
     fs::write(&disk, &original).unwrap();
     c.work(Job(1, Action::Restore, 0)).unwrap();
     let expected = c.saved.clone();
-    let profile = with_source(&expected.as_ref().unwrap().profile, "candidate");
+    let profile = with_source(
+        expected.as_ref().unwrap().profile.single().unwrap(),
+        "candidate",
+    );
     let gate = PlaybackGate::acquire(&c.dir).unwrap();
     let intent = Intent::new(expected.as_ref(), &profile).unwrap();
     intent.publish(gate.directory()).unwrap();
@@ -2515,6 +3845,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
     let notice = c.reconcile_stopped_save(
         &Candidate {
             profile,
+            independent: None,
             expected: expected.clone(),
             restore: false,
             initialize_draft: false,
@@ -2528,14 +3859,14 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         },
     );
     assert!(notice.contains("could not be reconciled"));
-    assert!(c.recovery && c.renderer.is_none());
+    assert!(c.recovery && c.active.shared().is_none());
     assert_eq!(c.saved, expected);
     let pid = fs::read(root.join("pid")).unwrap();
     assert!(c.work(Job(4, Action::Resume, epoch)).is_err());
     let reinspection = c.work(Job(5, Action::Retry, epoch)).unwrap_err();
     assert!(reinspection.contains("neither the previous record nor the attempted save"));
     assert!(c.work(Job(6, Action::Resume, epoch)).is_err());
-    assert!(c.renderer.is_none() && c.recovery);
+    assert!(c.active.shared().is_none() && c.recovery);
 
     // A cached, explicitly selected Library shader cannot replace the
     // unresolved witness or start an audio-enabled trial on this profile.
@@ -2568,7 +3899,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
     {
         assert!(fresh.work(Job(id as u64 + 1, action, 0)).is_err());
     }
-    assert!(peer.renderer.is_none() && fresh.renderer.is_none());
+    assert!(peer.active.shared().is_none() && fresh.active.shared().is_none());
     assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
     assert_eq!(fs::read_to_string(&disk).unwrap(), third);
     assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
@@ -2632,7 +3963,7 @@ fn failed_resume_retry_only_reinspects_the_repaired_audio_profile() {
     let known = seed("'test-output'") + "audio = 'system-playback'\n";
     fs::write(&disk, &known).unwrap();
     let prior = store::load(&c.dir).unwrap().unwrap();
-    let candidate = with_source(&prior.profile, "candidate");
+    let candidate = with_source(prior.profile.single().unwrap(), "candidate");
     let gate = PlaybackGate::acquire(&c.dir).unwrap();
     Intent::new(Some(&prior), &candidate)
         .unwrap()
@@ -2698,7 +4029,7 @@ fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
                 .starts_with("--audio-reactive\n")
         );
         let prior = store::load(&c.dir).unwrap().unwrap();
-        let candidate = with_source(&prior.profile, "candidate");
+        let candidate = with_source(prior.profile.single().unwrap(), "candidate");
         let gate = PlaybackGate::acquire(&c.dir).unwrap();
         Intent::new(Some(&prior), &candidate)
             .unwrap()
@@ -2735,7 +4066,7 @@ fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
             !Path::new("/proc").join(&pid).exists(),
             "witness conflict left own audio renderer alive ({source})"
         );
-        assert!(c.renderer.is_none() && c.waiting.is_none());
+        assert!(c.active.shared().is_none() && c.waiting.is_none());
         assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
         assert_eq!(fs::read_to_string(&disk).unwrap(), third);
         assert_eq!(fs::read(&witness).unwrap(), intent_bytes);
@@ -2772,7 +4103,7 @@ fn witness_conflict_discards_a_parked_apply_before_reinspection() {
     fs::remove_file(root.join("absent")).unwrap();
 
     let prior = c.saved.as_ref().unwrap();
-    let candidate = with_source(&prior.profile, "other attempt");
+    let candidate = with_source(prior.profile.single().unwrap(), "other attempt");
     let gate = PlaybackGate::acquire(&c.dir).unwrap();
     Intent::new(Some(prior), &candidate)
         .unwrap()
@@ -2794,7 +4125,7 @@ fn witness_conflict_discards_a_parked_apply_before_reinspection() {
     assert!(c.waiting.is_none());
     fs::write(&disk, &known).unwrap();
     c.work(Job(4, Action::Retry, 0)).unwrap();
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
     assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
     assert_eq!(fs::read_to_string(disk).unwrap(), known);
     assert_eq!(fs::read(witness).unwrap(), intent_bytes);
@@ -2891,7 +4222,8 @@ fn killed_writer_leaves_exact_lineage_before_and_after_profile_replace() {
         let dir = root.join("config");
         let expected = store::load(&dir).unwrap().unwrap();
         let c = Candidate {
-            profile: with_source(&expected.profile, "crash candidate\r\n"),
+            profile: with_source(expected.profile.single().unwrap(), "crash candidate\r\n"),
+            independent: None,
             expected: Some(expected),
             restore: false,
             initialize_draft: false,
@@ -3006,7 +4338,8 @@ fn save_attempt_never_reaches_the_store_if_the_witness_cannot_be_published() {
     fs::write(&profile_file, &bytes).unwrap();
     let prior = store::load(dir).unwrap().unwrap();
     let c = Candidate {
-        profile: with_source(&prior.profile, "candidate"),
+        profile: with_source(prior.profile.single().unwrap(), "candidate"),
+        independent: None,
         expected: Some(prior),
         restore: false,
         initialize_draft: false,
@@ -3053,7 +4386,7 @@ fn screensaver_is_explicit_and_does_not_change_wallpaper_state() {
     assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
     assert_eq!(snapshot.metadata().unwrap().mode() & 0o777, 0o600);
     assert!(!disk.exists() && !root.join("argv").exists());
-    assert!(c.defer_restore && c.saved.is_none() && c.renderer.is_none());
+    assert!(c.defer_restore && c.saved.is_none() && c.active.shared().is_none());
 
     let saved = seed("'new-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
     fs::write(&disk, &saved).unwrap();
@@ -3283,7 +4616,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
         "Idle. Choose a shader and apply it."
     );
     assert!(!dir.exists());
-    assert!(c.saved.is_none() && c.renderer.is_none());
+    assert!(c.saved.is_none() && c.active.shared().is_none());
 
     private_dir(&dir).unwrap();
     let corrupt = b"version = [\n";
@@ -3293,7 +4626,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
             .unwrap_err()
             .contains("Recovery needed")
     );
-    assert!(c.retry && c.renderer.is_none());
+    assert!(c.retry && c.active.shared().is_none());
     assert_eq!(fs::read(&disk).unwrap(), corrupt);
 
     let repaired = seed("'new-output'") + "brightness = 27\n";
@@ -3303,7 +4636,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
             .unwrap()
             .contains("Use Apply wallpaper")
     );
-    assert!(!c.retry && c.renderer.is_none() && !root.join("argv").exists());
+    assert!(!c.retry && c.active.shared().is_none() && !root.join("argv").exists());
     assert_eq!(c.saved.as_ref().map(|s| s.revision), Some(7));
     assert_eq!(c.restored_brightness, Some(27));
     assert_eq!(
@@ -3328,7 +4661,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
         fs::read_to_string(root.join("argv")).unwrap(),
         "--no-audio\n--output\nnew-output\n--brightness\n27"
     );
-    assert!(c.renderer.is_some());
+    assert!(c.active.shared().is_some());
 }
 
 #[test]
@@ -3514,7 +4847,7 @@ fn parked_apply_retry_checks_the_whole_prior_record_before_launch() {
             .unwrap_err()
             .contains("Pending wallpaper was discarded")
     );
-    assert!(c.waiting.is_none() && c.renderer.is_none() && c.retry);
+    assert!(c.waiting.is_none() && c.active.shared().is_none() && c.retry);
     assert_eq!(c.saved, prior);
     assert_eq!(
         fs::read(root.join("pid")).unwrap(),
@@ -3575,10 +4908,10 @@ fn same_revision_save_conflict_does_not_adopt_the_winner() {
         let err = c.work(Job(2, apply(), 0)).unwrap_err();
         assert!(err.contains("profile record changed"));
         if brightness == store::FULL_BRIGHTNESS {
-            assert!(err.contains("Previous wallpaper restored") && c.renderer.is_some());
+            assert!(err.contains("Previous wallpaper restored") && c.active.shared().is_some());
             assert_eq!(fs::read(root.join("pid")).unwrap(), pid);
         } else {
-            assert!(err.contains("Renderer stopped") && c.renderer.is_none());
+            assert!(err.contains("Renderer stopped") && c.active.shared().is_none());
             assert_eq!(
                 fs::read_to_string(root.join("source")).unwrap(),
                 "candidate"
@@ -3608,7 +4941,14 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
     // This is a real connector name, not the spelling of the policy.
     let legacy = seed("'All Displays'");
     fs::write(&disk, &legacy).unwrap();
-    let name = store::load(&dir).unwrap().unwrap().profile.selected_output;
+    let name = store::load(&dir)
+        .unwrap()
+        .unwrap()
+        .profile
+        .single()
+        .unwrap()
+        .selected_output
+        .clone();
     let controller = Controller::new(bin, root.to_owned(), dir.clone(), Default::default());
     let (jobs, incoming) = mpsc::channel();
     let (reports, responses) = mpsc::channel();
@@ -3633,7 +4973,10 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
         .expect("All Displays is a supported policy")
         .unwrap()
         .profile
-        .selected_output;
+        .single()
+        .unwrap()
+        .selected_output
+        .clone();
     let path = root.join("next.glsl");
     let render = RenderPreferences {
         render_scale_percent: None,
@@ -3758,7 +5101,16 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
         read("argv"),
         "--all-displays\n--render-scale\n0.75\n--frame-rate\n24\n--audio-reactive"
     );
-    assert_eq!(store::load(&dir).unwrap().unwrap().profile.render, relative);
+    assert_eq!(
+        store::load(&dir)
+            .unwrap()
+            .unwrap()
+            .profile
+            .single()
+            .unwrap()
+            .render,
+        relative
+    );
     assert_eq!(read("source"), "all-three");
     // Returning to a literal name preserves the old launch order.
     apply(9, "named", name, render, AudioMode::SystemPlayback);
@@ -3812,7 +5164,7 @@ fn unsupported_saved_profile_blocks_inspection_and_restore_without_rewriting() {
         let mut c = quiet_fixture(root.path());
         let error = c.work(Job(1, action, 0)).unwrap_err();
         assert!(error.contains("future-engine"), "{error}");
-        assert!(c.renderer.is_none());
+        assert!(c.active.shared().is_none());
         assert!(c.recovery);
         assert_eq!(fs::read(&path).unwrap(), original);
     }
@@ -3862,7 +5214,7 @@ fn pipes_handoff_reaps_microphone_and_never_reuses_capture_consent() {
     assert!(capture_cleared_before_native_start);
     let native = pipes_pid(root);
     assert!(native.exists() && !mic_pid.exists());
-    assert!(matches!(c.renderer, Some(OwnedRenderer::Pipes(_))));
+    assert!(matches!(c.active.shared(), Some(OwnedRenderer::Pipes(_))));
     assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
     ui.report(c.report(3, String::new(), false));
     assert_eq!(ui.live_microphone(), None);
@@ -3957,7 +5309,7 @@ fn pipes_pause_resume_apply_from_paused_and_quiet_preserve_policy() {
             .contains("Quiet mode")
     );
     c.work(Job(9, Action::SetQuiet(false), epoch)).unwrap();
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
     c.work(Job(10, Action::Resume, c.quiet.epoch)).unwrap();
     let pid = pipes_pid(root);
     drop(c);
@@ -3987,7 +5339,7 @@ fn missing_pipes_load_and_resume_leave_saved_bytes_untouched() {
     );
     assert_eq!(fs::read(&file).unwrap(), raw);
     assert_eq!(c.saved.as_ref().unwrap().profile, pipes);
-    assert!(c.renderer.is_none());
+    assert!(c.active.shared().is_none());
 }
 
 #[test]
@@ -4058,14 +5410,14 @@ fn failed_pipes_handoff_never_launches_a_peers_newer_audio_wallpaper() {
             "{error}"
         );
         assert!(a_root.join("native").exists() && !pipes_pid(&a_root).exists());
-        assert!(!Path::new("/proc").join(original).exists() && a.renderer.is_none());
+        assert!(!Path::new("/proc").join(original).exists() && a.active.shared().is_none());
         assert!(peer_pid.exists());
         assert_eq!(a.saved, before);
         assert_eq!(store::load(&a.dir).unwrap(), Some(peer));
         assert!(a.recovery && a.defer_restore);
         a.work(Job(3, Action::Retry, 0)).unwrap();
         assert!(
-            a.renderer.is_none(),
+            a.active.shared().is_none(),
             "Retry after a conflict must only inspect the profile"
         );
     }
@@ -4181,11 +5533,11 @@ fn failed_drop_handoff_restores_only_the_owned_revision() {
         assert_eq!(store::load(&c.dir).unwrap(), visible);
         if peer_changed {
             assert!(
-                err.contains("no wallpaper was restarted") && c.renderer.is_none(),
+                err.contains("no wallpaper was restarted") && c.active.shared().is_none(),
                 "{err}"
             );
             c.work(Job(3, Action::Retry, 0)).unwrap();
-            assert!(c.renderer.is_none());
+            assert!(c.active.shared().is_none());
         } else {
             assert!(err.contains("Restored music"), "{err}");
             assert_eq!(paper(&c).audio, AudioMode::Off);
@@ -4252,7 +5604,7 @@ fn drop_microphone_consent_is_nonblanking_and_consumed_on_start_and_failed_fallb
         .unwrap_err();
     assert!(err.contains("Resume and confirm"), "{err}");
     assert!(!live.exists() && !drop_pid(root).exists() && c.paused);
-    assert!(c.renderer.is_none() && c.microphone_prompt.is_none());
+    assert!(c.active.shared().is_none() && c.microphone_prompt.is_none());
     assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, profile);
 }
 
@@ -4272,7 +5624,7 @@ fn waiting_drop_handoff_keeps_previous_wallpaper_and_can_retry() {
         text.contains("Waiting for display") && text.contains("Restored music"),
         "{text}"
     );
-    assert!(c.retry && c.waiting.is_some() && c.renderer.as_ref().unwrap().papertoy().is_some());
+    assert!(c.retry && c.waiting.is_some() && c.active.shared().unwrap().papertoy().is_some());
     assert!(!drop_pid(root).exists());
     assert_eq!(store::load(&c.dir).unwrap(), saved);
     fs::remove_file(root.join("drop-wait")).unwrap();
@@ -4490,7 +5842,7 @@ fn milkdrop_stop_after_preflight_prevents_microphone_spawn() {
         })
         .unwrap_err();
     assert!(text.contains("cancelled") && preflight.is_none(), "{text}");
-    assert!(c.paused && c.renderer.is_none());
+    assert!(c.paused && c.active.shared().is_none());
     assert!(!old.exists() && !root.join("drop-pid").exists());
     assert_eq!(store::load(&c.dir).unwrap(), saved);
 }
