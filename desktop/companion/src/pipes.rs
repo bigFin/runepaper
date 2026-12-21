@@ -54,14 +54,14 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
     Ok(args)
 }
 
-pub const MISSING: &str = "3D Pipes needs the external paper-pipes executable. Install it or configure --pipes-renderer, then reopen RunePaper.";
+pub const MISSING: &str = "3D Pipes needs the external paperpipes executable. Install it or configure --pipes-renderer, then reopen RunePaper.";
 
 pub fn discover(
     cli: Option<PathBuf>,
     env: Option<PathBuf>,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    crate::native::discover("paper-pipes", cli, env, path)
+    crate::native::discover("paperpipes", cli, env, path)
 }
 
 use crate::native::NativeRenderer;
@@ -274,7 +274,7 @@ mod tests {
         let root = dir.path();
         let cli = root.join("cli");
         let env = root.join("env");
-        let on_path = root.join("paper-pipes");
+        let on_path = root.join("paperpipes");
         for file in [&cli, &env, &on_path] {
             fs::write(file, "").unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();

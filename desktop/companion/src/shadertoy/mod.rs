@@ -3,7 +3,13 @@ mod client;
 mod compat;
 mod key_store;
 
-use crate::{Settings, catalog::Command, live_preview::Document, validator::Request};
+use crate::{
+    Settings,
+    catalog::Command,
+    live_preview::Document,
+    settings::{Page, Workspace},
+    validator::Request,
+};
 use rune::{AppHandle, El, LiveRegion, ScrollSpec, TextEdit, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextInput};
 use std::sync::{
@@ -57,6 +63,15 @@ impl Browser {
         self.cancel();
         self.deselect();
         self.key_input = TextEdit::default();
+    }
+    pub(super) fn pause_validation(&mut self) {
+        if let Some(token) = self.validation.take() {
+            token.store(true, Ordering::Release);
+            // Preserve the selected result. Returning to Wallpaper can validate
+            // it again, but a reply from the old request can no longer match.
+            self.validation = Some(Arc::new(AtomicBool::new(false)));
+            self.submitted_validation = false;
+        }
     }
     fn search(&mut self, from: Option<usize>) -> Result<(), &'static str> {
         let key = self.key.clone().ok_or("Enter an API key first.")?;
@@ -247,6 +262,9 @@ fn select(s: &mut Settings, card: Arc<compat::Card>) {
     s.request_preview();
 }
 fn save(s: &mut Settings, apply: bool) {
+    if s.page != Page::Wallpaper || s.workspace != Workspace::Shadertoy {
+        return;
+    }
     if apply && let Some(reason) = s.import_apply_blocked() {
         s.shadertoy.notice = reason.into();
         return;
@@ -471,13 +489,53 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
 mod tests {
     use super::*;
     use crate::controller::{Action, Job, Playback, Quiet, ShaderSource};
-    use crate::settings::Workspace;
     use serde_json::json;
     use std::{fs, sync::mpsc::sync_channel};
 
     fn fixture() -> Arc<compat::Card> {
         Arc::new(compat::parse(json!({"info":{"id":"abc123","name":"Storm","username":"Jane"},
             "renderpass":[{"type":"image","inputs":[],"code":"// original\nvoid mainImage(out vec4 c, in vec2 p) {c=vec4(1.);}"}]}),"abc123").unwrap())
+    }
+
+    #[test]
+    fn hidden_pages_reject_old_shadertoy_validation_and_resume_with_a_fresh_token() {
+        for page in [Page::AppSettings, Page::Experimental] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (validator, requests) = sync_channel(1);
+            let (worker, jobs) = sync_channel(1);
+            let mut s = Settings {
+                profile_dir: tmp.path().join("profile"),
+                library: tmp.path().join("library"),
+                generation: 1,
+                window_open: true,
+                validator: Some(validator),
+                worker: Some(worker),
+                output: Some(papertoy_profile_store::DisplayTarget::All),
+                ..Default::default()
+            };
+            s.switch_workspace(Workspace::Shadertoy);
+            let card = fixture();
+            select(&mut s, card.clone());
+            let Request::Import(_, old) = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            s.switch_page(page);
+            assert!(old.load(Ordering::Acquire));
+            assert!(requests.try_recv().is_err());
+            s.shadertoy.validated(old.clone(), Ok(()));
+            save(&mut s, true);
+            assert!(!s.library.exists() && jobs.try_recv().is_err());
+            s.switch_page(Page::Wallpaper);
+            let Request::Import(_, fresh) = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(!Arc::ptr_eq(&old, &fresh));
+            assert!(Arc::ptr_eq(s.shadertoy.selected.as_ref().unwrap(), &card));
+            s.shadertoy.validated(old, Ok(()));
+            assert!(s.shadertoy.validated.is_none());
+            s.shadertoy.validated(fresh, Ok(()));
+            assert!(s.shadertoy.validated.is_some());
+        }
     }
 
     #[test]

@@ -201,6 +201,27 @@ def test(d, stack):
             receipt(d, '5 Hz cadence', gaps_seconds=gaps)
 
             before = len(counts())
+            push(d, 'visit-app-settings', 'App Settings')
+            stopped('App Settings tab', before)
+            assert_same_stream('in App Settings')
+            samples = sum(m[3] == 7 for m in counts())
+            push(d, 'visit-experimental', 'Experimental')
+            wait_samples(samples)
+            before = len(counts())
+            push(d, 'experimental-opt-out', 'Live desktop meter')
+            stopped('Experimental toggle off', before)
+            before = len(counts())
+            # Navigate from the right-hand settings page; meter demand must
+            # stay off until the inline copy of the same toggle is enabled.
+            push(d, 'return-to-wallpaper', 'Wallpaper')
+            time.sleep(.65)
+            require(len(counts()) == before, 'Wallpaper did not retain Experimental opt-out')
+            samples = sum(m[3] == 7 for m in counts())
+            push(d, 'inline-opt-in-again', 'Live desktop meter')
+            wait_samples(samples)
+            assert_same_stream('after switching meter tabs')
+
+            before = len(counts())
             push(d, 'opt-out', 'Live desktop meter')
             stopped('toggle off', before)
             assert_same_stream('after toggle off')

@@ -11,6 +11,7 @@ use std::{
 };
 
 pub(crate) const FILENAME: &str = "quiet-mode";
+const LOCK_FILE: &str = ".quiet-mode.lock";
 const ON: &[u8] = b"on\n";
 const OFF: &[u8] = b"off\n";
 
@@ -105,7 +106,26 @@ pub(crate) fn enabled(dir: &Path) -> io::Result<bool> {
     Ok(snapshot(dir)?.enabled)
 }
 
+pub(crate) type PinnedSnapshot = (Snapshot, Option<File>);
+
+pub(crate) fn set_enabled_if_current(
+    path: &Path,
+    enabled: bool,
+    expected: Snapshot,
+) -> io::Result<PinnedSnapshot> {
+    set_enabled_inner(path, enabled, Some(expected))
+}
+
+#[cfg(test)]
 pub(crate) fn set_enabled(path: &Path, enabled: bool) -> io::Result<()> {
+    set_enabled_inner(path, enabled, None).map(|_| ())
+}
+
+fn set_enabled_inner(
+    path: &Path,
+    enabled: bool,
+    expected: Option<Snapshot>,
+) -> io::Result<PinnedSnapshot> {
     let dir = if let Some(dir) = open_profile(path)? {
         dir
     } else if enabled {
@@ -113,21 +133,56 @@ pub(crate) fn set_enabled(path: &Path, enabled: bool) -> io::Result<()> {
         crate::controller::private_dir(&path)?;
         open_profile(&path)?.ok_or_else(|| io::Error::other("profile directory disappeared"))?
     } else {
-        return Ok(());
+        let absent = Snapshot::default();
+        check_expected(expected, absent)?;
+        return Ok((absent, None));
     };
-    let (before, _pin) = snapshot_in(Some(&dir))?;
+    // Quiet must still stop playback while a wallpaper save holds the profile
+    // directory lock. Use a separate, persistent inode, never the marker we replace.
+    let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(parent.join(LOCK_FILE))?;
+    let stat = lock.metadata()?;
+    if !stat.is_file()
+        || stat.uid() != unsafe { libc::geteuid() }
+        || stat.mode() & 0o077 != 0
+        || stat.nlink() != 1
+    {
+        return Err(io::Error::other("Quiet mode lock is not a private file"));
+    }
+    lock.lock()?;
+    let (before, pin) = snapshot_in(Some(&dir))?;
+    check_expected(expected, before)?;
     if before.enabled == enabled {
-        return Ok(());
+        return Ok((before, pin));
     }
     // Use the validated directory inode for both staging and publication.
     // The OFF file must remain published, so an old observer can't mistake a
     // full on→off cycle for no change, even if it started before this profile.
-    let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let mut staged = tempfile::NamedTempFile::with_prefix_in(".quiet-mode-", &parent)?;
     staged.write_all(if enabled { ON } else { OFF })?;
     staged.as_file().sync_all()?;
-    staged.persist(parent.join(FILENAME))?;
-    dir.sync_all()
+    let published = staged.persist(parent.join(FILENAME))?;
+    dir.sync_all()?;
+    let stat = published.metadata()?;
+    Ok((
+        Snapshot {
+            enabled,
+            identity: Some((stat.dev(), stat.ino())),
+        },
+        Some(published),
+    ))
+}
+
+fn check_expected(expected: Option<Snapshot>, current: Snapshot) -> io::Result<()> {
+    if expected.is_some_and(|snapshot| snapshot != current) {
+        return Err(io::Error::other("Quiet mode changed; try again"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -167,7 +222,11 @@ mod tests {
         set_enabled(&profile, false).unwrap();
         assert_eq!(snapshot(&profile).unwrap(), off);
         assert_eq!(fs::read(settings).unwrap(), b"unrelated");
-        assert_eq!(profile.read_dir().unwrap().count(), 2);
+        assert_eq!(profile.read_dir().unwrap().count(), 3);
+        assert_eq!(
+            profile.join(LOCK_FILE).metadata().unwrap().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -229,6 +288,11 @@ mod tests {
         assert!(snapshot(&profile).is_err());
         assert!(set_enabled(&profile, false).is_err());
         fs::remove_file(&marker).unwrap();
+        assert!(!enabled(&profile).unwrap() && !missing.exists());
+        let lock = profile.join(LOCK_FILE);
+        fs::remove_file(&lock).unwrap();
+        symlink(&missing, &lock).unwrap();
+        assert!(set_enabled(&profile, true).is_err());
         assert!(!enabled(&profile).unwrap() && !missing.exists());
     }
 }

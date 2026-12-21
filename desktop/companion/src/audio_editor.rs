@@ -263,7 +263,9 @@ fn options<T: Copy + Eq + 'static, const N: usize>(
             .key(format!("audio-{label}:{name}")),
         );
     }
-    col()
+    row()
+        .flex_wrap()
+        .items_center()
         .gap(space::S1)
         .child(text(label).font(k.ty.ui).color(k.c.text_base))
         .child(buttons)
@@ -280,6 +282,7 @@ fn strength(
     let changed = path.clone();
     row()
         .flex_wrap()
+        .items_center()
         .gap(space::S2)
         .child(text(label).font(k.ty.ui).color(k.c.text_base))
         .child(
@@ -300,46 +303,51 @@ fn strength(
         )
 }
 
-fn responses(k: &Kit, key: Option<&str>, draft: &Draft, effect: bool, channel0: bool) -> El {
-    let mut panel = col().gap(space::S2);
-    if effect || key.is_some() {
-        panel = panel.child(strength(
-            k,
-            key,
-            "Playback effect strength (0–100%)",
-            &draft.glow,
-            |d| &mut d.glow,
-        ));
-    }
+fn modulation(k: &Kit, key: Option<&str>, draft: &Draft) -> El {
     let switches = [("Off", false), ("On", true)];
-    panel = panel.child(options(
-        k,
-        key,
-        "Time response",
-        draft.choices.time_reactive,
-        switches,
-        |c, v| c.time_reactive = v,
-    ));
-    if key.is_some() || draft.choices.time_reactive == Some(true) {
-        panel = panel.child(strength(
+    let time = row()
+        .items_center()
+        .flex_wrap()
+        .gap(space::S2)
+        .child(options(
             k,
             key,
-            "Time strength (0–1000%)",
-            &draft.time,
-            |d| &mut d.time,
-        ));
-    }
-    panel = panel.child(options(
-        k,
-        key,
-        "Visual response",
-        draft.choices.visual_reactive,
-        switches,
-        |c, v| c.visual_reactive = v,
-    ));
-    if key.is_some() || draft.choices.visual_reactive == Some(true) {
-        panel = panel
-            .child(options(
+            "Time response",
+            draft.choices.time_reactive,
+            switches,
+            |c, v| c.time_reactive = v,
+        ))
+        .children(
+            (key.is_some() || draft.choices.time_reactive == Some(true)).then(|| {
+                strength(k, key, "Time strength (0–1000%)", &draft.time, |d| {
+                    &mut d.time
+                })
+            }),
+        );
+    let visual_active = key.is_some() || draft.choices.visual_reactive == Some(true);
+    let visual = row()
+        .items_center()
+        .flex_wrap()
+        .gap(space::S2)
+        .child(options(
+            k,
+            key,
+            "Visual response",
+            draft.choices.visual_reactive,
+            switches,
+            |c, v| c.visual_reactive = v,
+        ))
+        .children(visual_active.then(|| {
+            strength(k, key, "Visual strength (0–1000%)", &draft.visual, |d| {
+                &mut d.visual
+            })
+        }));
+    col()
+        .gap(space::S2)
+        .child(time)
+        .child(visual)
+        .children(visual_active.then(|| {
+            options(
                 k,
                 key,
                 "Visual style",
@@ -352,36 +360,41 @@ fn responses(k: &Kit, key: Option<&str>, draft: &Draft, effect: bool, channel0: 
                     ("Heat", AudioVisualStyle::Heat),
                 ],
                 |c, v| c.visual_style = v,
-            ))
-            .child(strength(
-                k,
-                key,
-                "Visual strength (0–1000%)",
-                &draft.visual,
-                |d| &mut d.visual,
-            ));
-    }
-    if channel0 {
-        panel = panel.child(options(
-            k,
-            key,
-            "Bind audio to channel 0 (GLSL only)",
-            draft.choices.bind_audio_channel0,
-            switches,
-            |c, v| c.bind_audio_channel0 = v,
-        ));
-    }
-    panel
+            )
+        }))
 }
 
-pub fn global_view(s: &Settings, k: &Kit) -> El {
-    responses(
+fn effect_strength(k: &Kit, key: Option<&str>, draft: &Draft) -> El {
+    strength(
         k,
-        None,
-        &s.audio_draft,
-        s.recipe != AudioRecipe::ShaderOnly,
-        true,
+        key,
+        "Playback effect strength (0–100%)",
+        &draft.glow,
+        |d| &mut d.glow,
     )
+}
+
+fn channel(k: &Kit, key: Option<&str>, draft: &Draft) -> El {
+    options(
+        k,
+        key,
+        "Bind audio to channel 0 (GLSL only)",
+        draft.choices.bind_audio_channel0,
+        [("Off", false), ("On", true)],
+        |c, v| c.bind_audio_channel0 = v,
+    )
+}
+
+pub fn global_effect(s: &Settings, k: &Kit) -> Option<El> {
+    (s.recipe != AudioRecipe::ShaderOnly).then(|| effect_strength(k, None, &s.audio_draft))
+}
+
+pub fn global_modulation(s: &Settings, k: &Kit) -> El {
+    modulation(k, None, &s.audio_draft)
+}
+
+pub fn global_channel(s: &Settings, k: &Kit) -> El {
+    channel(k, None, &s.audio_draft)
 }
 
 fn toggle(s: &mut Settings, key: &str) {
@@ -472,13 +485,9 @@ pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
             crate::audio_preferences::RECIPES,
             |c, v| c.recipe = v,
         ))
-        .child(responses(
-            k,
-            Some(key),
-            draft,
-            false,
-            !crate::bundle::path(Path::new(key)),
-        ));
+        .child(effect_strength(k, Some(key), draft))
+        .child(modulation(k, Some(key), draft))
+        .children((!crate::bundle::path(Path::new(key))).then(|| channel(k, Some(key), draft)));
     let mut actions = row().flex_wrap().gap(space::S2);
     for (name, reset) in [("Save audio overrides", false), ("Reset to defaults", true)] {
         let path = key.to_owned();

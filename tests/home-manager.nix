@@ -50,7 +50,7 @@
       package = wrapper;
     };
   };
-  mockPipes = pkgs.writeShellScriptBin "paper-pipes" "exit 0";
+  mockPipes = pkgs.writeShellScriptBin "paperpipes" "exit 0";
   withPipes = eval {
     programs.papertoy = {
       enable = true;

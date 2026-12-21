@@ -32,7 +32,7 @@ const SAVE_POLL: Duration = Duration::from_millis(25);
 const PRESET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
-type BeforePresetMetadata = Box<dyn FnOnce(&Path) + Send>;
+type BeforeProfileOperation = Box<dyn FnOnce(&Path) + Send>;
 
 pub enum ShaderSource {
     Library(PathBuf),
@@ -50,6 +50,7 @@ pub enum Action {
     CancelMicrophone,
     Pause,
     Resume,
+    ResumeFromQuiet,
     SetQuiet(bool),
     Apply(
         ShaderSource,
@@ -237,6 +238,7 @@ pub struct Report {
     // Saved engine, independent of playback and one-shot draft restoration.
     pub saved_drop: bool,
     pub saved_pipes: bool,
+    pub has_saved_wallpaper: bool,
     pub restored_bundle: Option<store::BundleRef>,
     pub restored_brightness: Option<u8>,
     pub confirmed_apply: Option<u64>,
@@ -340,7 +342,9 @@ pub struct Controller {
     restored_drop: Option<ConfirmedProfile>,
     preset_preflight: Option<std::thread::JoinHandle<io::Result<()>>>,
     #[cfg(test)]
-    before_preset_metadata: Option<BeforePresetMetadata>,
+    before_preset_metadata: Option<BeforeProfileOperation>,
+    #[cfg(test)]
+    before_quiet_publication: Option<BeforeProfileOperation>,
     restored_brightness: Option<u8>,
     confirmed_apply: Option<u64>,
     waiting: Option<Candidate>,
@@ -464,6 +468,8 @@ impl Controller {
             preset_preflight: None,
             #[cfg(test)]
             before_preset_metadata: None,
+            #[cfg(test)]
+            before_quiet_publication: None,
             restored_brightness: None,
             confirmed_apply: None,
             waiting: None,
@@ -857,18 +863,34 @@ impl Controller {
         self.manual_screensaver.start(&self.bin, &self.dir, outputs)
     }
     fn set_quiet(&mut self, enabled: bool) -> Result<String, String> {
-        self.set_quiet_with(enabled, crate::quiet::set_enabled)
+        if self.quiet() == Quiet::Unavailable {
+            return Err(self.quiet().status().into());
+        }
+        let expected = crate::quiet::Snapshot {
+            enabled: self.quiet() == Quiet::On,
+            identity: self.quiet.identity,
+        };
+        #[cfg(test)]
+        if let Some(before) = self.before_quiet_publication.take() {
+            before(&self.dir);
+        }
+        self.set_quiet_with(enabled, |dir, enabled| {
+            crate::quiet::set_enabled_if_current(dir, enabled, expected)
+        })
     }
     fn set_quiet_with(
         &mut self,
         enabled: bool,
-        persist: impl FnOnce(&Path, bool) -> io::Result<()>,
+        persist: impl FnOnce(&Path, bool) -> io::Result<crate::quiet::PinnedSnapshot>,
     ) -> Result<String, String> {
         let result = persist(&self.dir, enabled);
         // A directory sync can fail after publication, in either direction.
         let change = self.refresh_quiet();
-        result.map_err(|e| format!("Could not save Quiet mode: {e}. {}", self.quiet().status()))?;
-        if self.quiet() != if enabled { Quiet::On } else { Quiet::Off } {
+        let (published, _pin) = result
+            .map_err(|e| format!("Could not save Quiet mode: {e}. {}", self.quiet().status()))?;
+        if self.quiet() != if enabled { Quiet::On } else { Quiet::Off }
+            || self.quiet.identity != published.identity
+        {
             return Err(format!(
                 "Could not confirm Quiet mode. {}",
                 self.quiet().status()
@@ -1001,7 +1023,7 @@ impl Controller {
                 _ => (),
             }
         }
-        if stale && matches!(action, Action::SetQuiet(_)) {
+        if stale && matches!(action, Action::SetQuiet(_) | Action::ResumeFromQuiet) {
             return Err(format!(
                 "Quiet mode changed. {} Try again.",
                 self.quiet().status()
@@ -1045,13 +1067,29 @@ impl Controller {
             Action::StartScreensaverNow(_) => {
                 unreachable!("handled without touching wallpaper state")
             }
-            Action::Resume => {
+            Action::Resume | Action::ResumeFromQuiet => {
+                let exit_quiet = matches!(action, Action::ResumeFromQuiet);
+                if exit_quiet && (self.quiet() != Quiet::On || !self.paused || self.saved.is_none())
+                {
+                    return Err(format!(
+                        "{} No paused wallpaper to resume from Quiet mode.",
+                        self.quiet().status()
+                    ));
+                }
                 let gate = self.playback_gate()?;
                 if self.recovery && self.defer_restore {
                     return Err(
                         "Inspect the saved profile, then Retry to reload it before resuming."
                             .into(),
                     );
+                }
+                if exit_quiet {
+                    // Do not act on an intent from an earlier Quiet cycle.
+                    self.refresh_quiet();
+                    if self.quiet.epoch != quiet_epoch {
+                        return Err("Quiet mode changed. Choose whether to resume again.".into());
+                    }
+                    self.set_quiet(false)?;
                 }
                 self.defer_restore = false;
                 self.restore(&gate, id, true, false, emit)
@@ -2010,6 +2048,7 @@ impl Controller {
             meter_renderer: self.meter_renderer(),
             id,
             text,
+            has_saved_wallpaper: self.saved.is_some(),
             saved_drop: self
                 .saved
                 .as_ref()

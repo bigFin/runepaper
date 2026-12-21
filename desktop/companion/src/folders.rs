@@ -479,8 +479,13 @@ fn action(label: &str) -> Button {
 pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
     let body = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
     let locked = s.folders.load_error.is_some();
+    let back = if s.page == crate::settings::Page::AppSettings {
+        "Back to App Settings"
+    } else {
+        "Back to library"
+    };
     let mut page = col().w_full().px(gutter).py(space::S3).gap(space::S3)
-        .child(action("Back to library").on_press_tx(|s: &mut Settings, tx| { s.folders.open = false; s.sync_editor(false); s.sync_live_preview(); tx.focus("Manage folders", true); }).build(k).key("folders-back").press_on_return())
+        .child(action(back).on_press_tx(|s: &mut Settings, tx| { s.folders.open = false; s.sync_editor(false); s.sync_live_preview(); tx.focus("Manage folders", true); }).build(k).key("folders-back").press_on_return())
         .child(text("Manage folders").role("heading").font(type_::TITLE).color(k.c.text_base))
         .child(body("The library shows .glsl and .ptbundle files directly inside these folders. Removing a folder only stops watching it; no files are deleted."));
     for (i, root) in s.folders.roots(Some(&s.library)).into_iter().enumerate() {

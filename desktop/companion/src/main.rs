@@ -447,6 +447,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .ok_or_else(|| "Validation needs the packaged sandbox.".to_owned())
                             .and_then(|helper| validator::validate_import(helper, &source, &token));
                         updates.update(move |s, _| {
+                            if s.page != settings::Page::Wallpaper {
+                                return;
+                            }
                             match s.workspace {
                                 settings::Workspace::Community => {
                                     community::validated(s, token, result)
@@ -640,7 +643,7 @@ mod argument_tests {
     #[test]
     fn explicitly_empty_pipes_environment_does_not_search_path() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("paper-pipes");
+        let bin = dir.path().join("paperpipes");
         fs::rename(pipes::mock_binary(dir.path()), &bin).unwrap();
         let path = Some(dir.path().as_os_str());
         assert_eq!(discover_pipes(None, None, path), Some(bin.clone()));
@@ -697,11 +700,11 @@ mod argument_tests {
         assert!(parse(&["--pipes-renderer"]).is_err());
         for flag in ["--pipes-renderer", "--pipes-engine"] {
             assert_eq!(
-                parse(&[flag, "/path with spaces/paper-pipes"])
+                parse(&[flag, "/path with spaces/paperpipes"])
                     .unwrap()
                     .unwrap()
                     .pipes_renderer,
-                Some("/path with spaces/paper-pipes".into())
+                Some("/path with spaces/paperpipes".into())
             );
         }
         assert_eq!(

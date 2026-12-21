@@ -1,6 +1,6 @@
 //! A new document is not a wallpaper draft. Only Save touches the library.
 use crate::live_preview::Document;
-use crate::settings::{Settings, Workspace};
+use crate::settings::{Page, Settings, Workspace};
 use crate::shader_files::{self, Snapshot};
 use rune::tok::{space, type_};
 use rune::{El, LiveRegion, TextEdit, Tx, col, row, text};
@@ -152,7 +152,7 @@ pub fn open_copy(
         return;
     }
     s.copy_request = None;
-    let focus = std::mem::take(&mut s.copy_focus);
+    let focus = std::mem::take(&mut s.copy_focus) && s.page == Page::Wallpaper;
     if s.available() != Some(path.as_ref())
         || s.editor.open
         || s.folders.open
@@ -235,6 +235,12 @@ fn create_file(root: &Path, stem: &str, source: &[u8], ext: &str) -> io::Result<
     Ok(())
 }
 
+fn show_local(s: &mut Settings) {
+    s.switch_page(Page::Wallpaper);
+    s.switch_workspace(Workspace::Local);
+    s.folders.open = false;
+}
+
 fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
     let copied = s.editor.copy_source.is_some();
     if copied && s.available() == s.editor.copy_path.as_deref() {
@@ -245,14 +251,14 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.sync_live_preview();
     match target {
         Leave::Close => {
+            show_local(s);
             s.sync_editor(false);
             tx.focus("Code Editor", true);
         }
         Leave::Quit => tx.quit(),
         Leave::Select(path) => {
             let key = path.to_string_lossy().into_owned();
-            s.switch_workspace(Workspace::Local);
-            s.folders.open = false;
+            show_local(s);
             s.choose_shader(path);
             tx.scroll_into_view(key.clone());
             tx.focus(key, true);
@@ -262,10 +268,12 @@ fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
 fn request_leave(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.editor.invalidate();
     if s.editor.dirty() {
-        s.switch_workspace(Workspace::Local);
-        // Reveal the editor behind the banner without discarding either draft.
-        s.folders.open = false;
-        s.editor.open = true;
+        // Quit can be requested from any page. Leave it visible until the
+        // user chooses Keep editing; local editor actions reveal the editor.
+        if !matches!(target, Leave::Quit) {
+            show_local(s);
+            s.editor.open = true;
+        }
         s.editor.leave = Some(target);
         s.sync_live_preview();
         tx.focus("keep-editing", true);
@@ -522,8 +530,7 @@ pub(super) fn banner(s: &Settings, k: &Kit) -> Option<El> {
                     }))
                     .child(action(k, "Keep editing", "keep-editing", false, |s, tx| {
                         s.editor.leave = None;
-                        s.switch_workspace(Workspace::Local);
-                        s.folders.open = false;
+                        show_local(s);
                         s.editor.open = true;
                         s.sync_live_preview();
                         tx.focus("shader-source", true);
@@ -659,6 +666,40 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);
+    }
+
+    #[test]
+    fn keep_editing_from_quit_returns_to_the_focused_editor_on_wallpaper() {
+        for page in ["App Settings", "Experimental"] {
+            let mut s = Settings {
+                window_open: true,
+                ..Default::default()
+            };
+            s.editor.begin_new();
+            s.editor.source = TextEdit::new("unsaved edits");
+            let mut rt = rune::Runtime::new(
+                s,
+                crate::settings::view,
+                (900., 800.),
+                rune::Env::new(true, 1.),
+            );
+            rt.frame(0.);
+            click(&mut rt, &format!("page:{page}"));
+            assert_ne!(rt.state.page, Page::Wallpaper);
+            assert!(rt.find("shader-source").is_none());
+            click(&mut rt, "Quit Papertoy Desktop");
+            assert_ne!(rt.state.page, Page::Wallpaper);
+            assert!(matches!(rt.state.editor.leave, Some(Leave::Quit)));
+            click(&mut rt, "keep-editing");
+            assert_eq!(rt.state.page, Page::Wallpaper);
+            assert_eq!(rt.state.workspace, Workspace::Local);
+            assert!(rt.state.editor.leave.is_none());
+            assert!(rt.find("shader-source").is_some());
+            assert_eq!(rt.state.editor.source.text, "unsaved edits");
+            rt.paste("still editing");
+            rt.frame(0.);
+            assert!(rt.state.editor.source.text.contains("still editing"));
+        }
     }
 
     #[test]

@@ -45,18 +45,20 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   **Microphone**, or **System + Microphone** with ephemeral microphone
   authorization, global defaults, strength controls, and per-item overrides.
   While **System playback** wallpaper is running, opt in to **Live desktop
-  meter** under **Shader & Audio** to see bass, mid, treble, and kick levels.
+  meter** in **Experimental** or under **Wallpaper → Shader & Audio** to see
+  bass, mid, treble, and kick levels.
   The meter is off by default, uses the renderer's existing capture, and
-  stops polling when you hide Settings or collapse the fold.
+  stops polling when the bars are hidden.
 - **Independent Wallpaper, Screensaver, and Lock Screen still:** Set a separate
   shader and render budget for idle screensavers, toggle screensaver admission
-  on or off from Settings or the tray without touching wallpaper playback, and
-  export a static PNG for lock screens like Hyprlock.
+  on or off from **App Settings** or the tray without touching wallpaper
+  playback, and export a static PNG for lock screens like Hyprlock.
 - **Tray-first desktop behavior:** Starts quietly in the system tray at sign-in
   without auto-starting wallpaper or audio capture. Features a spinning
   transparent dot-dodecahedron tray icon and toolbar emblem while playing,
-  **Quiet mode** to halt all managed playback and audio capture, and full
-  reduced-motion respect.
+  **Quiet mode** to halt all managed playback, audio capture, and automatic
+  previews. Find it in **App Settings**. Turning it off leaves playback paused
+  unless you explicitly choose to resume.
 
 ## Home Manager
 
@@ -74,14 +76,14 @@ By default, the module installs `papertoy-desktop`, `papertoy-screensaver`, and
 
 ## Optional 3D Pipes wallpapers
 
-Install [paper-pipes](https://github.com/bigFin/paper-pipes) on `PATH`, set
+Install [paperpipes](https://github.com/bigFin/paperpipes) on `PATH`, set
 `RUNEPAPER_PIPES_ENGINE` to its executable, or pass `--pipes-renderer PATH`
 when starting the RunePaper controller. The command-line path takes priority,
 then the environment variable, then `PATH`. An explicitly empty environment
 variable disables `PATH` discovery. In Home Manager, you can set
-`programs.papertoy.pipesPackage` to your chosen `paper-pipes` package instead.
+`programs.papertoy.pipesPackage` to your chosen `paperpipes` package instead.
 
-Select **3D Pipes** under the Library source switcher to see a silent still and
+Select **3D Pipes** in the **Wallpaper** engine row to see a silent still and
 choose a theme, joints, seed, displays, and FPS cap. If the executable is
 absent, RunePaper hides the option and keeps any saved Pipes wallpaper.
 
@@ -94,12 +96,14 @@ environment, and an explicitly empty `RUNEPAPER_DROP_ENGINE` disables `PATH`
 lookup. Home Manager can configure `programs.papertoy.dropPackage` instead,
 independently of `pipesPackage`. Neither engine is required.
 
-Choose **MilkDrop** to use the bundled starters, open a local `.milk` preset
-or folder, or blend a second preset and adjust the effects. The preview uses a
-synthetic beat in a silent still image. **Apply wallpaper** starts playback;
+Choose **MilkDrop** in the **Wallpaper** engine row to use the bundled starters,
+open a local `.milk` preset or folder, or blend a second preset and adjust the
+effects. The preview uses a synthetic beat in a silent still image.
+**Apply wallpaper** starts playback;
 audio is off by default and microphone capture requires confirmation for each
-start. RunePaper hides the tab if paperdrop is unavailable and leaves any saved
-MilkDrop profile unchanged.
+start. RunePaper hides the MilkDrop source if paperdrop is unavailable and leaves any saved
+MilkDrop profile unchanged. **Experimental → External Engines** shows which
+executables RunePaper found and how to configure missing engines.
 
 ## Documentation
 

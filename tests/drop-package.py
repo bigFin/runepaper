@@ -214,7 +214,10 @@ def exercise(d, stack):
             require(gone(glsl), 'GLSL child survived MilkDrop handoff')
 
             if d.args.pipes:
-                push(d, 'switch-pipes', '3D Pipes')
+                # Also exercise the installed-engine shortcut from the new
+                # Experimental workspace, not just the Wallpaper source row.
+                push(d, 'open-engine-diagnostics', 'Experimental')
+                push(d, 'switch-pipes', 'Open 3D Pipes')
                 push(d, 'apply-pipes', 'Apply wallpaper')
                 S['status'](d, 'pipes-saved', 'Confirmed 3D Pipes')
                 native, exe, args = until('owned Pipes wallpaper', lambda: child_of(owner.pid, d.args.pipes, '--status-fd'))

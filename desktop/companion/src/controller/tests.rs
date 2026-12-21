@@ -528,7 +528,9 @@ fn check_stalled_save(installing_bundle: bool) {
             worker: Some(jobs),
             ..Default::default()
         };
-        s.folds.startup = quiet;
+        if quiet && !tray {
+            s.page = crate::settings::Page::AppSettings;
+        }
         let timeout = Duration::from_secs(5);
         let receive = || responses.recv_timeout(timeout).expect("controller report");
         s.send(audio_apply(root, AudioMode::Microphone, 100));
@@ -1588,9 +1590,105 @@ fn quiet_saves_before_teardown_and_exit_requires_explicit_resume() {
     assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
     assert!(step(6, Action::Resume, off.quiet_epoch).playback == Playback::Running);
     assert_ne!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    let on = step(7, Action::SetQuiet(true), off.quiet_epoch);
+    let stale = step(8, Action::ResumeFromQuiet, off.quiet_epoch);
+    assert!(stale.quiet == Quiet::On && stale.playback == Playback::Paused);
+    assert!(stale.text.starts_with("Quiet mode changed"));
+    let resumed = step(9, Action::ResumeFromQuiet, on.quiet_epoch);
+    assert!(resumed.quiet == Quiet::Off && resumed.playback == Playback::Running);
+    assert!(!crate::quiet::enabled(&dir).unwrap());
+    assert!(
+        step(10, Action::ResumeFromQuiet, resumed.quiet_epoch)
+            .text
+            .contains("No paused wallpaper")
+    );
     assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
     drop(jobs);
     worker.join().unwrap();
+}
+
+#[test]
+fn resume_from_quiet_cannot_publish_over_a_new_cycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    c.work(Job(2, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    c.work(Job(3, Action::SetQuiet(true), 0)).unwrap();
+    let saved = fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap();
+    fs::remove_file(root.join("pid")).unwrap();
+    let original = c.quiet.identity;
+    let mut other = Controller::new(
+        c.bin.clone(),
+        c.runtime.clone(),
+        c.dir.clone(),
+        Default::default(),
+    );
+    c.before_quiet_publication = Some(Box::new(move |dir| {
+        // Runs after the resuming controller's final epoch check and before
+        // its locked compare-and-write, so the race cannot depend on timing.
+        other
+            .work(Job(1, Action::SetQuiet(false), other.quiet.epoch))
+            .unwrap();
+        other
+            .work(Job(2, Action::SetQuiet(true), other.quiet.epoch))
+            .unwrap();
+        assert_ne!(crate::quiet::snapshot(dir).unwrap().identity, original);
+    }));
+    let why = c
+        .work(Job(4, Action::ResumeFromQuiet, c.quiet.epoch))
+        .unwrap_err();
+    assert!(why.contains("Quiet mode changed"), "{why}");
+    assert!(crate::quiet::enabled(&c.dir).unwrap());
+    assert_ne!(c.quiet.identity, original);
+    assert_eq!(c.quiet(), Quiet::On);
+    assert!(c.paused && c.renderer.is_none() && !root.join("pid").exists());
+    assert_eq!(
+        fs::read(c.dir.join(store::PROFILE_FILENAME)).unwrap(),
+        saved
+    );
+}
+
+#[test]
+fn resume_from_quiet_never_starts_microphone_without_a_fresh_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    assert!(
+        c.work(Job(2, audio_apply(root, AudioMode::Microphone, 100), 0))
+            .is_err()
+    );
+    c.work(Job(3, Action::ConfirmMicrophone(2), 0)).unwrap();
+    c.work(Job(4, Action::SetQuiet(true), 0)).unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    let epoch = c.quiet.epoch;
+    assert!(c.work(Job(5, Action::Resume, epoch)).is_err());
+    assert!(
+        c.work(Job(6, Action::ResumeFromQuiet, epoch))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    let r = c.report(6, String::new(), false);
+    assert_eq!(
+        (r.quiet, r.playback, r.running_audio),
+        (Quiet::Off, Playback::Paused, None)
+    );
+    assert_eq!(r.microphone_prompt.unwrap().0, 6);
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert!(
+        c.work(Job(7, Action::ConfirmMicrophone(2), r.quiet_epoch))
+            .is_err()
+    );
+    assert!(c.renderer.is_none());
+    assert!(c.work(Job(8, Action::Resume, r.quiet_epoch)).is_err());
+    c.work(Job(9, Action::ConfirmMicrophone(8), r.quiet_epoch))
+        .unwrap();
+    assert_eq!(
+        c.report(9, String::new(), false).running_audio,
+        Some(AudioMode::Microphone)
+    );
 }
 
 #[test]
@@ -3879,13 +3977,13 @@ fn missing_pipes_load_and_resume_leave_saved_bytes_untouched() {
     assert!(
         c.work(Job(1, Action::LoadDraft, 0))
             .unwrap()
-            .contains("external paper-pipes")
+            .contains("external paperpipes")
     );
     assert!(!c.recovery && c.restored_pipes.is_none());
     assert!(
         c.work(Job(2, Action::Resume, 0))
             .unwrap_err()
-            .contains("external paper-pipes")
+            .contains("external paperpipes")
     );
     assert_eq!(fs::read(&file).unwrap(), raw);
     assert_eq!(c.saved.as_ref().unwrap().profile, pipes);

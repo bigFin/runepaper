@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Read and validate an explicit pair on the validator worker. Publish only
 //! the bytes it checked, and only while that exact request is still current.
-use crate::{Settings, bundle, catalog::Command, editor, settings::Workspace, validator, wire};
+use crate::{
+    Settings, bundle,
+    catalog::Command,
+    editor,
+    settings::{Page, Workspace},
+    validator, wire,
+};
 use rune::{
     El, FileDialogOptions, LiveRegion, ScrollSpec, TextEdit, Tx, col, row, text, tok::space,
 };
@@ -24,12 +30,17 @@ pub struct Panel {
 }
 
 impl Panel {
-    fn edited(&mut self) {
+    pub(super) fn cancel_pending(&mut self) {
         if let Some(job) = self.pending.take() {
             job.cancelled.store(true, Ordering::Release);
+            self.notice = "Import canceled. Choose an import action again to continue.".into();
         }
-        self.notice.clear();
         self.picker = None;
+    }
+
+    fn edited(&mut self) {
+        self.cancel_pending();
+        self.notice.clear();
     }
 
     pub fn leave(&mut self) {
@@ -148,6 +159,9 @@ fn close(s: &mut Settings, tx: &mut Tx) {
 }
 
 fn submit(s: &mut Settings, format: Format) {
+    if s.page != Page::Wallpaper || s.workspace != Workspace::Import {
+        return;
+    }
     let panel = &mut s.common_import;
     if panel.pending.is_some() {
         return;
@@ -175,6 +189,9 @@ fn submit(s: &mut Settings, format: Format) {
 }
 
 pub fn finish(s: &mut Settings, tx: &mut Tx, job: Arc<Project>, result: Result<Vec<u8>, String>) {
+    if s.page != Page::Wallpaper || s.workspace != Workspace::Import {
+        return;
+    }
     let panel = &mut s.common_import;
     if !panel
         .pending
@@ -207,7 +224,7 @@ fn browse(s: &mut Settings, tx: &mut Tx, slot: usize) {
         }
         .filter("GLSL", &["glsl", "GLSL"]),
         move |s: &mut Settings, result, _| {
-            if s.workspace != Workspace::Import {
+            if s.page != Page::Wallpaper || s.workspace != Workspace::Import {
                 return;
             }
             let panel = &mut s.common_import;
@@ -521,6 +538,36 @@ if b'missingBuffer' in data:
         assert!(job.encode().unwrap_err().contains("1 MiB"));
         job.common = job.image.clone();
         assert!(job.encode().unwrap_err().contains("different"));
+    }
+
+    #[test]
+    fn hidden_pages_cancel_project_publication_but_keep_import_fields() {
+        for page in [Page::AppSettings, Page::Experimental] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = fixture(dir.path());
+            let (tx, rx) = sync_channel(1);
+            s.validator = Some(tx);
+            let mut ui = Tx::default();
+            open(&mut s, &mut ui);
+            s.common_import.paths[1] =
+                TextEdit::new(dir.path().join("common.glsl").to_str().unwrap());
+            s.common_import.name = TextEdit::new("Merged");
+            submit(&mut s, Format::Flat);
+            let Request::Project(job) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            let bytes = job.encode().unwrap();
+            s.switch_page(page);
+            assert!(job.cancelled.load(Ordering::Acquire));
+            assert!(s.common_import.pending.is_none());
+            finish(&mut s, &mut ui, job.clone(), Ok(bytes.clone()));
+            s.switch_page(Page::Wallpaper);
+            finish(&mut s, &mut ui, job, Ok(bytes));
+            assert!(!dir.path().join("Merged.glsl").exists());
+            assert_eq!(s.workspace, Workspace::Import);
+            assert_eq!(s.common_import.name.text, "Merged");
+            assert!(!s.common_import.paths[1].text.is_empty());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Target membership is independent of the connector whose preferences are being edited.
 use crate::render_preferences::{Policy, Quality};
-use crate::settings::{Preference, Settings};
+use crate::settings::{Preference, Settings, section_card};
 use papertoy_profile_store::{DisplayTarget, RenderPreferences};
 use rune::tok::space;
 use rune::{El, TextEdit, col, row, text};
@@ -149,7 +149,37 @@ pub fn quality_selector(
     reference: Reference<'_>,
     select: impl Fn(&mut Settings, Quality) + Clone + 'static,
 ) -> El {
+    quality_selector_with_title(
+        k,
+        key,
+        native_label,
+        quality,
+        custom,
+        reference,
+        None,
+        select,
+    )
+}
+
+fn quality_selector_with_title(
+    k: &Kit,
+    key: &'static str,
+    native_label: &str,
+    quality: Quality,
+    custom: &str,
+    reference: Reference<'_>,
+    title: Option<&str>,
+    select: impl Fn(&mut Settings, Quality) + Clone + 'static,
+) -> El {
     let mut buttons = row().flex_wrap().gap(space::S2);
+    if let Some(title) = title {
+        buttons = buttons.items_center().child(
+            text(title)
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .role("heading"),
+        );
+    }
     let mut caption = match quality {
         Quality::Relative(p) => quality_caption(quality, &format!("{p}%"), custom, reference),
         _ => String::new(),
@@ -209,38 +239,134 @@ fn set_capped(s: &mut Settings, value: bool) {
     }
 }
 
-fn orientation_warning(s: &Settings) -> Option<String> {
+#[derive(Debug)]
+struct AspectMismatch {
+    name: String,
+    message: String,
+    connector_fix: bool,
+}
+
+fn aspect_mismatch(s: &Settings, name: &str) -> Option<AspectMismatch> {
     let defaults = s.display_draft.preferences().ok()?;
-    let mismatch = |(name, [width, height]): (&str, [u32; 2])| {
-        let connector = s
-            .override_drafts
-            .get(name)
-            .map(Draft::preferences)
-            .transpose()
-            .ok()?;
-        let [w, h] = s.effective_render(defaults, connector).resolution?;
-        let orientation = if width < height && w > h {
-            "portrait"
-        } else if width > height && w < h {
-            "landscape"
-        } else {
-            return None;
-        };
-        Some(format!(
-            "PaperToy stretches {w}×{h} to fill {name} ({width}×{height}). Use Native, Balanced (75%), Economy (50%) or matching {orientation} dimensions."
-        ))
-    };
+    let (_, [width, height]) = s.connector_reference(name)?;
+    let connector = s
+        .override_drafts
+        .get(name)
+        .map(Draft::preferences)
+        .transpose()
+        .ok()?;
+    let [w, h] = s.effective_render(defaults, connector).resolution?;
+    if u64::from(w) * u64::from(height) == u64::from(h) * u64::from(width) {
+        return None;
+    }
+    let balanced = Quality::Balanced.resolve("", None).expect("preset");
+    Some(AspectMismatch {
+        name: name.into(),
+        message: format!(
+            "PaperToy stretches {w}×{h} to fill {name} ({width}×{height}, {}). Balanced matches the wallpaper to the display's aspect ratio. The Settings preview stays 16:9.",
+            orientation(width, height)
+        ),
+        // A fixed per-display override or shader recommendation would take
+        // priority over the default fix. Override just this connector's size
+        // in that case, leaving its FPS and the shader's other settings alone.
+        connector_fix: s.editing_name.as_deref() == Some(name)
+            || connector.is_some_and(|p| p.resolution.is_some())
+            || s.effective_render(balanced, None).resolution.is_some(),
+    })
+}
+
+fn orientation(width: u32, height: u32) -> &'static str {
+    match width.cmp(&height) {
+        std::cmp::Ordering::Less => "Portrait",
+        std::cmp::Ordering::Greater => "Landscape",
+        std::cmp::Ordering::Equal => "Square",
+    }
+}
+
+fn orientation_warning(s: &Settings) -> Option<AspectMismatch> {
     if let Some(name) = &s.editing_name {
-        return mismatch(s.connector_reference(name)?);
+        return aspect_mismatch(s, name);
     }
     match s.output.as_ref()? {
-        DisplayTarget::Named(name) => mismatch(s.connector_reference(name)?),
-        DisplayTarget::All => s
-            .outputs
-            .iter()
-            .filter_map(|name| s.connector_reference(name))
-            .find_map(mismatch),
+        DisplayTarget::Named(name) => aspect_mismatch(s, name),
+        DisplayTarget::All => s.outputs.iter().find_map(|name| aspect_mismatch(s, name)),
     }
+}
+
+fn fix_aspect(s: &mut Settings, name: &str) {
+    let Some(warning) = aspect_mismatch(s, name) else {
+        return;
+    };
+    let draft = if warning.connector_fix {
+        s.edit_preference(Preference::Overrides);
+        s.override_drafts.entry(name.into()).or_default()
+    } else {
+        s.edit_preference(Preference::Render);
+        &mut s.display_draft
+    };
+    draft.quality = Quality::Balanced;
+    draft.size = TextEdit::default();
+    // This changes the applied wallpaper size, not the fixed-size preview.
+}
+
+fn aspect_notice(k: &Kit, warning: AspectMismatch) -> El {
+    let AspectMismatch { name, message, .. } = warning;
+    row()
+        .w_full()
+        .min_w(0.)
+        .gap(space::S2)
+        .padding(space::S2)
+        .items_center()
+        .flex_wrap()
+        .fill(k.c.layer_01)
+        .border(1., k.c.warning.fg)
+        .radius(8.)
+        .key(format!("orientation-warning:{name}"))
+        .child(
+            text(message)
+                .w(0.)
+                .min_w(200.)
+                .grow(1.)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap()
+                .live_region(rune::LiveRegion::Polite),
+        )
+        .child(
+            Button::new("Switch to Balanced (75%)")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut Settings| fix_aspect(s, &name))
+                .build(k)
+                .press_on_return()
+                .key("fix-aspect"),
+        )
+}
+
+pub(super) fn diagnostics(s: &Settings, k: &Kit) -> El {
+    let caption = |msg: &str| text(msg).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let mut card = section_card(k, "Display & Aspect Diagnostics")
+        .child(caption("Connected displays and fixed sizes from your PaperToy draft. Changes take effect on Apply."));
+    if s.outputs.is_empty() {
+        card = card.child(caption("No displays detected."));
+    }
+    for name in &s.outputs {
+        let label = s.connector_reference(name).map_or_else(
+            || format!("{name} · Resolution unavailable"),
+            |(_, [w, h])| format!("{name} · {w}×{h} · {}", orientation(w, h)),
+        );
+        card = card.child(
+            col()
+                .gap(space::S1)
+                .child(
+                    text(label)
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .children(aspect_mismatch(s, name).map(|warning| aspect_notice(k, warning))),
+        );
+    }
+    card
 }
 
 pub fn view(s: &Settings, k: &Kit) -> El {
@@ -286,7 +412,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
         .gap(space::S1)
         .role("group")
         .label("Render resolution")
-        .child(quality_selector(
+        .child(quality_selector_with_title(
             k,
             "display-quality",
             if editing.is_some() {
@@ -297,6 +423,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             d.quality,
             &d.size.text,
             reference,
+            Some("Render Quality"),
             set_quality,
         ));
     if d.quality == Quality::Custom {
@@ -312,11 +439,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
         );
     }
     if let Some(warning) = orientation_warning(s) {
-        sizes = sizes.child(
-            caption(&warning)
-                .key("orientation-warning")
-                .live_region(rune::LiveRegion::Polite),
-        );
+        sizes = sizes.child(aspect_notice(k, warning));
     }
     let mut rates = row()
         .flex_wrap()
@@ -389,13 +512,13 @@ pub fn view(s: &Settings, k: &Kit) -> El {
         }
         selector = selector.child(targets);
     }
-    col()
-        .w_full()
-        .gap(space::S1)
-        .children(s.editing_overrides.then(|| caption("Per-display overrides · choose a connector to edit")))
-        .child(selector)
-        .child(sizes)
-        .child(rates)
+    let heading = |label| {
+        text(label)
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
+            .role("heading")
+    };
+    let quality = col().gap(space::S1).child(sizes)
         .children(editing.is_none().then(|| {
             row().flex_wrap().gap(space::S2)
                 .child(choice(k, "Use shader preferences", s.render_policy == Policy::UseShader, |s| {
@@ -404,7 +527,37 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .child(choice(k, "Override with display defaults", s.render_policy == Policy::Override, |s| {
                     s.render_policy = Policy::Override;
                 }).description("Use the display defaults instead of shader preferences. This does not change the monitor mode."))
-        }))
+        }));
+    col()
+        .w_full()
+        .gap(space::S2)
+        .child(
+            col()
+                .gap(space::S1)
+                .children(
+                    s.editing_overrides
+                        .then(|| caption("Per-display overrides · choose a connector to edit")),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(space::S2)
+                        .child(heading("Target Display"))
+                        .child(selector),
+                ),
+        )
+        .child(quality)
+        .child(
+            row()
+                .items_center()
+                .flex_wrap()
+                .gap(space::S2)
+                .role("group")
+                .label("Frame Rate & Brightness")
+                .child(rates)
+                .child(crate::settings::brightness(s, k)),
+        )
 }
 
 #[cfg(test)]
@@ -435,7 +588,7 @@ mod tests {
                 quality: Quality::Balanced,
                 ..Default::default()
             },
-            custom("720x1280"),
+            custom("720x1720"),
         ] {
             s.override_drafts.insert("DP-1".into(), draft);
             assert!(orientation_warning(&s).is_none());
@@ -456,13 +609,25 @@ mod tests {
         s.render_preferences
             .save_recommendation(&shader, custom("1920x1080").preferences().unwrap())
             .unwrap();
-        assert!(orientation_warning(&s).unwrap().contains("1920×1080"));
+        assert!(
+            orientation_warning(&s)
+                .unwrap()
+                .message
+                .contains("1920×1080")
+        );
+        fix_aspect(&mut s, "DP-1");
+        assert!(orientation_warning(&s).is_none());
+        assert_eq!(s.render_policy, Policy::UseShader);
+        assert_eq!(
+            s.override_drafts.remove("DP-1").unwrap().quality,
+            Quality::Balanced
+        );
         s.render_policy = Policy::Override;
         assert!(orientation_warning(&s).is_none());
 
         s.display_draft = custom("1920x1080");
         s.render_preferences
-            .save_recommendation(&shader, custom("720x1280").preferences().unwrap())
+            .save_recommendation(&shader, custom("720x1720").preferences().unwrap())
             .unwrap();
         assert!(orientation_warning(&s).is_some());
         s.render_policy = Policy::UseShader;
@@ -478,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_sizes_warn_only_for_opposite_orientations_including_overrides() {
+    fn fixed_sizes_warn_for_aspect_mismatches_including_overrides() {
         let mut s = Settings {
             output: Some(DisplayTarget::Named("DP-1".into())),
             ..Default::default()
@@ -490,27 +655,93 @@ mod tests {
         .install(&mut s);
         s.display_draft = custom("1920x1080");
         let warning = orientation_warning(&s).unwrap();
-        assert!(warning.contains("DP-1") && warning.contains("portrait"));
-        for draft in [
-            custom("720x1280"),
-            custom("1920x"),
-            custom("720x720"),
-            Draft::default(),
-        ] {
+        assert!(warning.message.contains("DP-1") && warning.message.contains("Portrait"));
+        for draft in [custom("720x1280"), custom("720x720")] {
+            s.display_draft = draft;
+            assert!(orientation_warning(&s).is_some());
+        }
+        for draft in [custom("720x1720"), custom("1920x"), Draft::default()] {
             s.display_draft = draft;
             assert!(orientation_warning(&s).is_none());
         }
         s.display_draft = custom("1920x1080");
         s.output = Some(DisplayTarget::All);
         assert!(orientation_warning(&s).is_some());
-        s.override_drafts.insert("DP-1".into(), custom("720x1280"));
+        s.override_drafts.insert("DP-1".into(), custom("720x1720"));
         assert!(orientation_warning(&s).is_none());
         s.editing_name = Some("DP-2".into());
         assert!(orientation_warning(&s).is_none());
         s.override_drafts.insert("DP-2".into(), custom("720x1280"));
-        assert!(orientation_warning(&s).unwrap().contains("landscape"));
+        assert!(
+            orientation_warning(&s)
+                .unwrap()
+                .message
+                .contains("Landscape")
+        );
         s.editing_name = Some("disconnected".into());
         assert!(orientation_warning(&s).is_none());
+    }
+
+    #[test]
+    fn one_click_fix_in_hardware_and_diagnostics_preserves_target_and_fps() {
+        let views: [fn(&Settings, &mut rune::Cx<Settings>) -> El; 2] = [
+            |s, _| view(s, crate::appearance::kit(true, false)),
+            |s, _| diagnostics(s, crate::appearance::kit(true, false)),
+        ];
+        for view in views {
+            let s = Settings {
+                output: Some(DisplayTarget::Named("DP-8".into())),
+                outputs: vec!["DP-8".into()],
+                output_sizes: [("DP-8".into(), [1440, 3440])].into(),
+                display_draft: Draft {
+                    capped: true,
+                    rate: TextEdit::new("55"),
+                    ..custom("2880x1620")
+                },
+                ..Default::default()
+            };
+            let mut rt = rune::Runtime::new(s, view, (660., 500.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let (x, y) = rt.find("fix-aspect").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(rt.find("fix-aspect").is_none());
+            assert_eq!(rt.state.output, Some(DisplayTarget::Named("DP-8".into())));
+            assert_eq!(
+                rt.state.display_draft.preferences().unwrap(),
+                Quality::Balanced.resolve("", Some("55")).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn balanced_fix_clears_custom_text_only_in_the_draft_it_changes() {
+        for connector in [false, true] {
+            let mut s = Settings {
+                output: Some(DisplayTarget::Named("DP-8".into())),
+                outputs: vec!["DP-8".into()],
+                output_sizes: [("DP-8".into(), [1440, 3440])].into(),
+                display_draft: custom("2880x1620"),
+                ..Default::default()
+            };
+            if connector {
+                s.override_drafts.insert("DP-8".into(), custom("1920x1080"));
+            }
+            let caption = aspect_mismatch(&s, "DP-8").unwrap().message;
+            assert!(caption.contains("wallpaper to the display's aspect ratio"));
+            assert!(caption.contains("Settings preview stays 16:9"));
+            fix_aspect(&mut s, "DP-8");
+            let fixed = if connector {
+                assert_eq!(s.display_draft.size.text, "2880x1620");
+                &s.override_drafts["DP-8"]
+            } else {
+                &s.display_draft
+            };
+            assert_eq!(fixed.quality, Quality::Balanced);
+            assert!(fixed.size.text.is_empty());
+            assert!(aspect_mismatch(&s, "DP-8").is_none());
+        }
     }
 
     #[test]

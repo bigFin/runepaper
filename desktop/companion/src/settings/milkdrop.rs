@@ -146,9 +146,9 @@ pub(super) fn choice(s: &Settings, k: &Kit) -> El {
     let active = s.workspace == Workspace::Drop;
     Button::new("MilkDrop")
         .variant(if active {
-            ButtonVariant::Neutral
+            ButtonVariant::Contrast
         } else {
-            ButtonVariant::GhostMuted
+            ButtonVariant::Neutral
         })
         .pressed(active)
         .on_press(|s: &mut Settings| s.switch_workspace(Workspace::Drop))
@@ -296,7 +296,7 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
     col()
         .min_w(0.)
         .gap(space::S2)
-        .child(preview_card(s, k))
+        .child(preview_card(s, k, 272.))
         .child(caption("Blend mode (with Deck B)"))
         .child(choices(
             k,
@@ -413,13 +413,5 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                         false,
                     ))
             },
-        ))
-        .child(fold(
-            k,
-            "App & Startup",
-            s.folds.startup,
-            "Tray and Quiet mode",
-            |s, _| s.folds.startup = !s.folds.startup,
-            || startup(s, k),
         ))
 }

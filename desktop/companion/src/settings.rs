@@ -46,16 +46,12 @@ impl StatusKind {
 pub(super) struct Folds {
     hardware: bool,
     audio: bool,
-    screensaver: bool,
-    pub(super) startup: bool,
 }
 impl Default for Folds {
     fn default() -> Self {
         Self {
             hardware: true,
             audio: true,
-            screensaver: false,
-            startup: false,
         }
     }
 }
@@ -101,6 +97,28 @@ pub(super) enum Workspace {
     Import,
     Pipes,
     Drop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Page {
+    #[default]
+    Wallpaper,
+    AppSettings,
+    Experimental,
+}
+
+pub(super) struct MeterGeometry {
+    viewport: rune::Live<[f32; 4]>,
+    bars: rune::Live<[f32; 4]>,
+}
+
+impl Default for MeterGeometry {
+    fn default() -> Self {
+        Self {
+            viewport: rune::Live::new([0.; 4]),
+            bars: rune::Live::new([0.; 4]),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -201,6 +219,7 @@ pub struct Settings {
     pub(crate) drop_draft: DropDraft,
     pub(super) pipes: PipesDraft,
     pub(super) workspace: Workspace,
+    pub(super) page: Page,
     pub(super) community: crate::community::Browser,
     pub(super) common_import: crate::common_import::Panel,
     pub shadertoy: crate::shadertoy::Browser,
@@ -219,6 +238,7 @@ pub struct Settings {
     pub(super) live_meter_opt_in: bool,
     pub(super) meter_window_visible: bool,
     pub(super) meter_panel_visible: bool,
+    pub(super) meter_geometry: MeterGeometry,
     pub(super) window_open: bool,
     pub(super) preview_request: Option<Arc<StillPreview>>,
     pub(super) still_attempt: Option<Arc<StillPreview>>,
@@ -279,6 +299,7 @@ pub struct Settings {
     pub generation: u64,
     pub retry: bool,
     pub playback: Playback,
+    pub(super) has_saved_wallpaper: bool,
     pub running_audio: Option<AudioMode>,
     pub microphone_prompt: Option<(u64, AudioMode, String)>,
     pub(super) save_stop: Option<crate::controller::SaveStop>,
@@ -291,6 +312,25 @@ pub struct Settings {
     pub login_notice: String,
 }
 impl Settings {
+    pub(super) fn switch_page(&mut self, next: Page) {
+        if self.page != next {
+            if self.page == Page::Wallpaper {
+                self.community.cancel_apply();
+                self.shadertoy.pause_validation();
+                self.common_import.cancel_pending();
+                self.copy_focus = false;
+            }
+            self.page = next;
+            self.folders.open = false;
+            self.meter_panel_visible = false;
+            self.meter_geometry.viewport.set([0.; 4]);
+            self.meter_geometry.bars.set([0.; 4]);
+            self.reset_preview();
+            self.sync_editor(false);
+            self.sync_live_preview();
+        }
+    }
+
     pub(super) fn switch_workspace(&mut self, next: Workspace) {
         if self.workspace == next
             || (next == Workspace::Pipes && self.pipes_renderer.is_none())
@@ -331,7 +371,9 @@ impl Settings {
     }
 
     pub(super) fn import_apply_blocked(&self) -> Option<&'static str> {
-        if self.editor.open && self.editor.dirty() {
+        if self.page != Page::Wallpaper {
+            Some("Return to Wallpaper before applying.")
+        } else if self.editor.open && self.editor.dirty() {
             Some("Save or discard your Local edits before applying.")
         } else if self.quiet.blocks_playback() || self.quiet_starting {
             Some("Turn Quiet mode off to apply.")
@@ -347,6 +389,9 @@ impl Settings {
     }
 
     pub(super) fn apply_import(&mut self, path: PathBuf, digest: blake3::Hash) {
+        if self.import_apply_blocked().is_some() {
+            return;
+        }
         self.switch_workspace(Workspace::Local);
         self.library_search = Default::default();
         self.choose_shader(path.clone());
@@ -420,7 +465,11 @@ impl Settings {
         self.sync_emblem();
     }
     pub(super) fn sync_editor(&mut self, focus: bool) {
-        if !self.window_open || self.folders.open || self.workspace != Workspace::Local {
+        if !self.window_open
+            || self.folders.open
+            || self.page != Page::Wallpaper
+            || self.workspace != Workspace::Local
+        {
             return;
         }
         let available = self.available().cloned();
@@ -693,10 +742,15 @@ impl Settings {
         }
     }
     fn preview_visible(&self) -> bool {
-        !self.previews_suppressed() && self.window_open && !self.folders.open
+        !self.previews_suppressed()
+            && self.window_open
+            && !self.folders.open
+            && self.page == Page::Wallpaper
     }
     pub(super) fn sync_still_preview(&mut self) {
-        self.shadertoy.submit_validation(self.validator.as_ref());
+        if self.page == Page::Wallpaper && self.workspace == Workspace::Shadertoy {
+            self.shadertoy.submit_validation(self.validator.as_ref());
+        }
         let target = if self.preview_visible()
             && (matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
                 || (self.preview_enabled && (self.still_only || self.live_preview.is_none())))
@@ -885,6 +939,12 @@ impl Settings {
             self.send(Action::SetQuiet(self.quiet != Quiet::On));
         }
     }
+    fn can_resume_from_quiet(&self) -> bool {
+        self.quiet == Quiet::On
+            && self.playback == Playback::Paused
+            && self.has_saved_wallpaper
+            && !self.playback_switch_disabled()
+    }
     pub fn toggle_screensaver_enabled(&mut self) {
         if !self.playback_switch_disabled() {
             self.send(Action::SetScreensaverEnabled(
@@ -948,7 +1008,8 @@ impl Settings {
         let is_shader_apply = matches!(action, Action::Apply(..));
         let is_apply =
             is_shader_apply || matches!(action, Action::ApplyPipes(_) | Action::ApplyDrop(_));
-        if (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
+        if (matches!(action, Action::ResumeFromQuiet) && !self.can_resume_from_quiet())
+            || (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
             || (self.quiet.blocks_playback()
                 && matches!(
                     action,
@@ -972,7 +1033,7 @@ impl Settings {
             return;
         };
         let pending = match action {
-            Action::Pause | Action::Resume => StatusKind::PlaybackPending,
+            Action::Pause | Action::Resume | Action::ResumeFromQuiet => StatusKind::PlaybackPending,
             Action::CancelMicrophone => StatusKind::CancelMicrophonePending,
             _ => StatusKind::Pending,
         };
@@ -983,6 +1044,7 @@ impl Settings {
             Action::LoadDraft => "Reading saved wallpaper…",
             Action::SetQuiet(true) => "Turning on Quiet mode…",
             Action::SetQuiet(false) => "Turning off Quiet mode…",
+            Action::ResumeFromQuiet => "Turning off Quiet mode and resuming wallpaper…",
             Action::Retry => "Retrying…",
             Action::CancelMicrophone => "Cancelling microphone request…",
             Action::ConfirmMicrophone(_) => "Microphone capture requested. Waiting for renderer…",
@@ -1064,6 +1126,7 @@ impl Settings {
         }
         self.retry = r.retry;
         self.playback = r.playback;
+        self.has_saved_wallpaper = r.has_saved_wallpaper;
         self.running_audio = r.running_audio;
         self.meter_renderer = r.meter_renderer;
         self.save_stop = r.save_stop;
@@ -1235,6 +1298,9 @@ impl Settings {
         }
     }
     pub(super) fn apply(&mut self, _: &mut Tx) {
+        if self.page != Page::Wallpaper || self.folders.open {
+            return;
+        }
         if self.workspace == Workspace::Drop {
             match self.drop_draft.profile() {
                 Ok(profile) => self.send(Action::ApplyDrop(profile)),
@@ -1405,7 +1471,10 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
     }
     // Keep the mode buttons under the same parent when recipes appear. Moving
     // a focused toggle into a new subtree makes keyboard focus skip the recipes.
-    let controls = col().gap(space::S2).child(modes);
+    let controls = col().gap(space::S3).child(section_card(k, "Audio Source")
+        .child(modes)
+        .children(s.meter_available().then(|| meter_controls(s, k, Page::Wallpaper)))
+        .child(caption(k, "System playback listens to desktop audio. Microphone needs confirmation each time wallpaper starts.")));
     if s.audio == AudioMode::Off {
         return controls;
     }
@@ -1424,12 +1493,15 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
     }
     controls
         .child(
-            text("Playback effect")
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
+            section_card(k, "Beat Filter")
+                .child(caption(k, "Playback effect"))
+                .child(recipes)
+                .children(crate::audio_editor::global_effect(s, k)),
         )
-        .child(recipes)
-        .child(crate::audio_editor::global_view(s, k))
+        .child(
+            section_card(k, "Shader Modulation")
+                .child(crate::audio_editor::global_modulation(s, k)),
+        )
 }
 
 impl Settings {
@@ -1447,12 +1519,7 @@ impl Settings {
     }
 
     fn sync_meter_demand(&mut self) {
-        if !self.live_meter_opt_in
-            || !self.meter_available()
-            || !self.folds.audio
-            || self.workspace != Workspace::Local
-            || self.folders.open
-        {
+        if !self.meter_panel_mounted() {
             self.meter_panel_visible = false;
         }
         // Rune can retain the last viewport observation across a hide, or
@@ -1468,6 +1535,32 @@ impl Settings {
                 None
             },
         );
+    }
+
+    fn meter_panel_mounted(&self) -> bool {
+        self.live_meter_opt_in
+            && self.meter_available()
+            && !self.folders.open
+            && match self.page {
+                Page::Wallpaper => self.workspace == Workspace::Local && self.folds.audio,
+                Page::AppSettings => false,
+                Page::Experimental => true,
+            }
+    }
+
+    fn observe_meter(&mut self, page: Page, tx: &mut Tx) {
+        if self.page != page {
+            return;
+        }
+        // Rune's on_visible only intersects the window, not the scroll pane.
+        // The footer can cover bars that are still inside the window bounds.
+        let [x, y, w, h] = self.meter_geometry.bars.get();
+        let [left, top, width, height] = self.meter_geometry.viewport.get();
+        let visible_w = (x + w).min(left + width) - x.max(left);
+        let visible_h = (y + h).min(top + height) - y.max(top);
+        self.meter_panel_visible = w > 0. && h > 0. && visible_w >= w / 2. && visible_h >= h / 2.;
+        self.sync_meter_demand();
+        tx.live_only();
     }
 
     fn set_audio_mode(&mut self, mode: AudioMode) {
@@ -1520,6 +1613,21 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
                 )
                 .child(text("RunePaper").font(type_::TITLE).color(k.c.text_base)),
         );
+    let mut tabs = row()
+        .gap(space::S1)
+        .flex_wrap()
+        .role("group")
+        .label("Workspace");
+    for (label, page) in [
+        ("Wallpaper", Page::Wallpaper),
+        ("App Settings", Page::AppSettings),
+        ("Experimental", Page::Experimental),
+    ] {
+        tabs = tabs.child(
+            crate::displays::choice(k, label, s.page == page, move |s| s.switch_page(page))
+                .key(format!("page:{label}")),
+        );
+    }
     let mut actions = row()
         .min_w(0.)
         .gap(space::S2)
@@ -1530,23 +1638,36 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             Some("Stop microphone & pause wallpaper")
         }
         Playback::Running => Some("Pause wallpaper"),
+        Playback::Paused if s.quiet == Quiet::On => Some("Resume (exit Quiet)"),
         Playback::Paused => Some("Resume wallpaper"),
         Playback::Idle => None,
     } {
         // One shared control stays mounted and focused while the worker replies.
-        let control = button(k, label, ButtonVariant::Neutral, |s, _| match s.playback {
-            Playback::Running => s.send(Action::Pause),
-            Playback::Paused => s.send(Action::Resume),
-            Playback::Idle => (),
-        })
-        .key("playback")
-        .disabled(s.playback == Playback::Paused && s.quiet.blocks_playback())
-        .on_focus_change(|s: &mut Settings, focused, _| {
-            s.playback_focused = focused;
-            if !focused && s.status_kind == StatusKind::PlaybackResult {
-                s.status_kind = StatusKind::Notice;
-            }
-        });
+        // Bind the intent that was actually presented, not the Quiet state
+        // at callback time: a stale ordinary Resume must never exit Quiet.
+        let action: fn(&mut Settings, &mut Tx) = match (s.playback, s.quiet) {
+            (Playback::Running, _) => |s, _| s.send(Action::Pause),
+            (Playback::Paused, Quiet::On) => |s, _| s.send(Action::ResumeFromQuiet),
+            _ => |s, _| s.send(Action::Resume),
+        };
+        let control = Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Large)
+            .on_press_tx(action)
+            .build(k)
+            .press_on_return()
+            .key("playback")
+            .disabled(
+                s.playback == Playback::Paused
+                    && (s.quiet == Quiet::Unavailable
+                        || (s.quiet == Quiet::On && !s.can_resume_from_quiet())),
+            )
+            .on_focus_change(|s: &mut Settings, focused, _| {
+                s.playback_focused = focused;
+                if !focused && s.status_kind == StatusKind::PlaybackResult {
+                    s.status_kind = StatusKind::Notice;
+                }
+            });
         actions = actions.child(if let Some(mode) = s.live_microphone() {
             control.label(format!(
                 "{} capture requested. {label}",
@@ -1562,7 +1683,8 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         });
     }
     // Never offer to apply a hidden Local draft.
-    if s.microphone_prompt.is_none()
+    if s.page == Page::Wallpaper
+        && s.microphone_prompt.is_none()
         && !s.folders.open
         && matches!(
             s.workspace,
@@ -1587,7 +1709,7 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
                 .press_on_return(),
         );
     }
-    window.child(toolbar.child(actions))
+    window.child(toolbar.child(tabs).child(actions))
 }
 
 const COMPACT_WIDTH: f32 = 520.;
@@ -1622,6 +1744,22 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let workspace = if s.folders.open {
         crate::folders::view(s, k, gutter)
+    } else if s.page != Page::Wallpaper {
+        meter_viewport(col(), s, s.page)
+            .key(format!("page-scroll:{:?}", s.page))
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .px(gutter)
+                    .py(space::S3)
+                    .gap(space::S3)
+                    .child(match s.page {
+                        Page::AppSettings => app_settings(s, k),
+                        Page::Experimental => experimental(s, k),
+                        Page::Wallpaper => unreachable!(),
+                    }),
+            )
     } else if s.workspace == Workspace::Import {
         col().scroll(ScrollSpec::default()).child(
             crate::common_import::view(s, k)
@@ -1682,7 +1820,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     library.w(296.).min_w(296.).h_full().min_h(0.)
                 })
                 .child(
-                    col()
+                    meter_viewport(col(), s, Page::Wallpaper)
                         .key("details-scroll")
                         .grow(1.)
                         .min_w(0.)
@@ -1691,7 +1829,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         .child(details),
                 )
         } else {
-            col()
+            meter_viewport(col(), s, Page::Wallpaper)
                 .key("compact-scroll")
                 .scroll(ScrollSpec::default())
                 .child(
@@ -1708,23 +1846,27 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let mic = microphone_banner(s, k);
     let editor = crate::editor::banner(s, k);
+    let quiet = quiet_banner(s, k);
     shell(s, k, gutter, width, height)
-        .children((mic.is_some() || editor.is_some()).then(|| {
-            col()
-                .w_full()
-                .max_h(height * 0.42)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .key("top-banners")
-                        .w_full()
-                        .px(gutter)
-                        .py(space::S2)
-                        .gap(space::S2)
-                        .children(mic)
-                        .children(editor),
-                )
-        }))
+        .children(
+            (quiet.is_some() || mic.is_some() || editor.is_some()).then(|| {
+                col()
+                    .w_full()
+                    .max_h(height * 0.42)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("top-banners")
+                            .w_full()
+                            .px(gutter)
+                            .py(space::S2)
+                            .gap(space::S2)
+                            .children(quiet)
+                            .children(mic)
+                            .children(editor),
+                    )
+            }),
+        )
         .child(workspace.w_full().grow(1.).min_h(0.))
         .child(footer(s, k, gutter, width))
 }
@@ -1737,6 +1879,59 @@ pub(super) fn banner_surface(k: &Kit) -> El {
         .fill(k.c.bg_base)
         .border(1., k.c.border_muted)
         .radius(8.)
+}
+
+pub(super) fn section_card(k: &Kit, title: &str) -> El {
+    banner_surface(k).child(
+        text(title)
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
+            .role("heading")
+            .wrap(),
+    )
+}
+
+fn caption(k: &Kit, message: &str) -> El {
+    text(message).wrap().font(k.ty.ui).color(k.c.text_muted)
+}
+
+const QUIET_PAUSED: &str = "Wallpaper playback, audio capture, and automatic previews are paused until you turn Quiet mode off.";
+const QUIET_RECOVERY: &str = "Wallpaper playback, audio capture, and automatic previews are blocked. Check that your profile directory and Quiet mode file are private and readable.";
+
+fn quiet_banner(s: &Settings, k: &Kit) -> Option<El> {
+    let (title, explanation) = match s.quiet {
+        Quiet::Off => return None,
+        Quiet::On => ("Quiet mode is on", QUIET_PAUSED),
+        Quiet::Unavailable => ("Quiet mode status is unavailable", QUIET_RECOVERY),
+    };
+    Some(
+        section_card(k, title)
+            .key("quiet-banner")
+            .child(caption(k, explanation).live_region(LiveRegion::Polite))
+            .children((s.quiet == Quiet::On).then(|| {
+                row()
+                    .gap(space::S2)
+                    .flex_wrap()
+                    .child(
+                        compact_button(k, "Turn off Quiet mode", |s, _| {
+                            if s.quiet == Quiet::On && !s.playback_switch_disabled() {
+                                s.send(Action::SetQuiet(false));
+                            }
+                        })
+                        .key("quiet-banner-off")
+                        .disabled(s.playback_switch_disabled()),
+                    )
+                    .children(
+                        (s.playback == Playback::Paused && s.has_saved_wallpaper).then(|| {
+                            compact_button(k, "Turn off Quiet mode & Resume", |s, _| {
+                                s.send(Action::ResumeFromQuiet)
+                            })
+                            .key("quiet-banner-resume")
+                            .disabled(!s.can_resume_from_quiet())
+                        }),
+                    )
+            })),
+    )
 }
 
 fn microphone_banner(s: &Settings, k: &Kit) -> Option<El> {
@@ -1798,7 +1993,9 @@ fn library_source(s: &Settings, k: &Kit) -> El {
 fn native_sources(s: &Settings, k: &Kit) -> El {
     row()
         .gap(space::S2)
+        .items_center()
         .flex_wrap()
+        .child(caption(k, "Engines"))
         .children(s.pipes_renderer.is_some().then(|| pipes_choice(s, k)))
         .children(s.drop_renderer.is_some().then(|| milkdrop::choice(s, k)))
 }
@@ -1806,9 +2003,9 @@ fn native_sources(s: &Settings, k: &Kit) -> El {
 fn pipes_choice(s: &Settings, k: &Kit) -> El {
     Button::new("3D Pipes")
         .variant(if s.workspace == Workspace::Pipes {
-            ButtonVariant::Neutral
+            ButtonVariant::Contrast
         } else {
-            ButtonVariant::GhostMuted
+            ButtonVariant::Neutral
         })
         .pressed(s.workspace == Workspace::Pipes)
         .on_press(|s: &mut Settings| s.switch_workspace(Workspace::Pipes))
@@ -1909,7 +2106,7 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
         .w_full()
         .min_w(0.)
         .gap(space::S2)
-        .child(preview_card(s, k))
+        .child(preview_card(s, k, 272.))
         .child(fold(
             k,
             "Hardware & Displays",
@@ -1935,14 +2132,6 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
                         ),
                 )
             },
-        ))
-        .child(fold(
-            k,
-            "App & Startup",
-            s.folds.startup,
-            "Tray and Quiet mode",
-            |s, _| s.folds.startup = !s.folds.startup,
-            || startup(s, k),
         ))
 }
 
@@ -2004,7 +2193,7 @@ fn meter_bars(k: &Kit, key: &str, bars: &[rune::Pixels; 4]) -> El {
     meter
 }
 
-fn preview_card(s: &Settings, k: &Kit) -> El {
+fn preview_card(s: &Settings, k: &Kit, preview_width: f32) -> El {
     let native = match s.workspace {
         Workspace::Pipes => Some(("3D Pipes preview", "Preview 3D Pipes")),
         Workspace::Drop => Some(("MilkDrop preview", "Preview MilkDrop")),
@@ -2060,7 +2249,7 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
             .child(
                 rune::el()
                     .w_full()
-                    .max_w(272.)
+                    .max_w(preview_width)
                     .aspect_ratio(16. / 9.)
                     .pixels_fit(still, rune::SurfaceFit::Fit),
             )
@@ -2071,7 +2260,7 @@ fn preview_card(s: &Settings, k: &Kit) -> El {
         viewport.child(
             col()
                 .w_full()
-                .max_w(272.)
+                .max_w(preview_width)
                 .aspect_ratio(16. / 9.)
                 .fill(k.c.bg_base)
                 .padding(space::S3)
@@ -2227,14 +2416,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
         "Import Image + Common",
         crate::common_import::open,
     ));
-    library_actions = library_actions.child(compact_button(k, "Manage folders", |s, tx| {
-        s.copy_request = None;
-        s.copy_focus = false;
-        s.copy_notice.clear();
-        s.folders.open = true;
-        s.sync_live_preview();
-        tx.focus("choose-folder", true);
-    }));
+    library_actions = library_actions.child(compact_button(k, "Manage folders", manage_folders));
     library_actions = library_actions.child(compact_button(
         k,
         "Open in file browser",
@@ -2270,55 +2452,54 @@ fn compact_button(k: &Kit, label: &str, act: fn(&mut Settings, &mut Tx)) -> El {
         .press_on_return()
 }
 
-fn brightness(s: &Settings, k: &Kit) -> El {
+fn manage_folders(s: &mut Settings, tx: &mut Tx) {
+    s.copy_request = None;
+    s.copy_focus = false;
+    s.copy_notice.clear();
+    s.folders.open = true;
+    s.sync_live_preview();
+    tx.focus("choose-folder", true);
+}
+
+pub(super) fn brightness(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let mut brightness = col().w_full().gap(space::S1).child(
-        compact_button(k, "Wallpaper brightness", |s, _| {
+    let mut brightness = row().items_center().flex_wrap().gap(space::S2).child(
+        compact_button(k, "Brightness", |s, _| {
             s.brightness_open = !s.brightness_open
         })
-        .expanded(s.brightness_open),
+        .expanded(s.brightness_open)
+        .description("Wallpaper RGB, 0–100%. Does not change monitor brightness or opacity."),
     );
     if s.brightness_open {
         brightness = brightness
-            .child(caption(
-                "Wallpaper RGB, 0–100%. Monitor brightness and opacity stay unchanged.",
-            ))
             .child(
-                row()
-                    .gap(space::S2)
-                    .flex_wrap()
-                    .child(
-                        rune_kit::TextInput::new(&s.brightness.0)
-                            .label("Wallpaper brightness percent")
-                            .width(Some(72.))
-                            .on_edit(|s: &mut Settings| &mut s.brightness.0)
-                            .on_change(|s: &mut Settings, _| {
-                                s.edit_preference(Preference::Brightness);
-                                s.refresh_test_beat();
-                            })
-                            .build(k)
-                            .key("brightness-percent"),
-                    )
-                    .child(button(
-                        k,
-                        "Reset to 100%",
-                        ButtonVariant::Neutral,
-                        |s, _| {
-                            if s.brightness.0.text != "100" {
-                                s.edit_preference(Preference::Brightness);
-                                s.brightness = Default::default();
-                                s.refresh_test_beat();
-                            }
-                        },
-                    )),
-            );
+                rune_kit::TextInput::new(&s.brightness.0)
+                    .label("Wallpaper brightness percent")
+                    .width(Some(72.))
+                    .on_edit(|s: &mut Settings| &mut s.brightness.0)
+                    .on_change(|s: &mut Settings, _| {
+                        s.edit_preference(Preference::Brightness);
+                        s.refresh_test_beat();
+                    })
+                    .build(k)
+                    .key("brightness-percent"),
+            )
+            .child(compact_button(k, "Reset to 100%", |s, _| {
+                if s.brightness.0.text != "100" {
+                    s.edit_preference(Preference::Brightness);
+                    s.brightness = Default::default();
+                    s.refresh_test_beat();
+                }
+            }));
+    } else {
+        brightness = brightness.child(caption(&format!("{}%", s.brightness.0.text)));
     }
     brightness
 }
 
 fn startup(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let mut startup = col().w_full().gap(space::S1);
+    let mut startup = section_card(k, "Tray & Startup");
     if s.login.managed_tray {
         startup = startup.child(caption(crate::login::MANAGED_TRAY_NOTICE));
     }
@@ -2327,46 +2508,190 @@ fn startup(s: &Settings, k: &Kit) -> El {
     }
     if let Some(action) = s.login.action() {
         startup = startup.child(
-            Button::new(action.label())
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .on_press(move |s: &mut Settings| {
-                    s.login_notice = s
-                        .login
-                        .change(action)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|e| format!("Tray login: {e}"));
-                })
-                .build(k)
-                .key("tray-login")
-                .press_on_return(),
+            row().flex_wrap().child(
+                Button::new(action.label())
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut Settings| {
+                        s.login_notice = s
+                            .login
+                            .change(action)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|e| format!("Tray login: {e}"));
+                    })
+                    .build(k)
+                    .key("tray-login")
+                    .press_on_return(),
+            ),
         );
     }
-    startup
-        .child(
-            text(&s.login_notice)
-                .wrap()
-                .live_region(LiveRegion::Polite)
-                .font(k.ty.ui)
-                .color(k.c.text_base),
-        )
-        .child(
+    startup.child(
+        text(&s.login_notice)
+            .wrap()
+            .live_region(LiveRegion::Polite)
+            .font(k.ty.ui)
+            .color(k.c.text_base),
+    )
+}
+
+fn app_settings(s: &Settings, k: &Kit) -> El {
+    let quiet = section_card(k, "Quiet Mode")
+        .child(caption(k, "Quiet mode stops wallpaper rendering, audio capture, and automatic previews across RunePaper until you turn it off."))
+        .child(text(s.quiet.status()).font(k.ty.body_medium).color(k.c.text_base).wrap())
+        .children((s.quiet != Quiet::Unavailable).then(|| row().flex_wrap().child(
             Button::new(s.quiet.toggle_label())
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
                 .disabled(s.playback_switch_disabled() && s.save_stop.is_none())
                 .on_press(Settings::toggle_quiet)
                 .build(k)
                 .key("quiet-mode")
                 .press_on_return(),
+        )));
+    let local_target = s.available().and_then(|p| p.file_name()).map_or_else(
+        || "No Local shader selected. Choose one in Wallpaper → Local.".into(),
+        |file| format!("Selected Local shader: {}", file.to_string_lossy()),
+    );
+    let screensaver = section_card(k, "Screensaver & Lock Screen")
+        .child(caption(k, &local_target).key("screensaver-local-target"))
+        .child(
+            row().flex_wrap().child(
+                compact_button(k, "Use current shader as screensaver", |s, _| {
+                    s.use_as_screensaver()
+                })
+                .disabled(s.available().is_none() || s.screensaver_pending),
+            ),
         )
-        .child(caption(match s.quiet {
-            Quiet::On => "Quiet mode is on. Wallpaper playback and automatic previews are stopped.",
-            Quiet::Off => "Quiet mode is off. Turn it on to stop wallpaper and automatic previews.",
-            Quiet::Unavailable => {
-                "Quiet mode status is unavailable. Wallpaper and previews won’t start."
-            }
+        .children((!s.screensaver_notice.is_empty()).then(|| {
+            caption(k, &s.screensaver_notice)
+                .key("screensaver-status")
+                .live_region(LiveRegion::Polite)
         }))
+        .child(crate::lock_export::library(s, k))
+        .child(crate::screensaver_settings::view(s, k))
+        .child(crate::lock_export::settings(s, k));
+    let folders =
+        section_card(k, "Shader Library Folders")
+            .child(caption(
+                k,
+                "Choose where RunePaper looks for local shaders and bundles.",
+            ))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(space::S2)
+                    .child(compact_button(k, "Manage folders", manage_folders))
+                    .child(compact_button(
+                        k,
+                        "Open in file browser",
+                        crate::folders::open_in_file_browser,
+                    )),
+            )
+            .children((!s.folders.file_browser_notice().is_empty()).then(|| {
+                caption(k, s.folders.file_browser_notice()).live_region(LiveRegion::Polite)
+            }));
+    col()
+        .w_full()
+        .gap(space::S3)
+        .child(quiet)
+        .child(startup(s, k))
+        .child(screensaver)
+        .child(folders)
+}
+
+fn meter_controls(s: &Settings, k: &Kit, page: Page) -> El {
+    col()
+        .gap(space::S2)
+        .child(
+            row().child(
+                crate::displays::choice(k, "Live desktop meter", s.live_meter_opt_in, |s| {
+                    s.live_meter_opt_in = !s.live_meter_opt_in;
+                    s.sync_meter_demand();
+                })
+                .key("live-desktop-meter-toggle"),
+            ),
+        )
+        .children((s.meter_panel_mounted() && s.page == page).then(|| {
+            meter_bars(k, "live-meter", s.live_meter.bars())
+                .key("live-meter-bars")
+                .drawn_rect_into(&s.meter_geometry.bars)
+                .on_visible(move |s: &mut Settings, _, tx| s.observe_meter(page, tx))
+                .on_drawn_layout_tx(move |s: &mut Settings, _, tx| s.observe_meter(page, tx))
+        }))
+        .children(
+            (page == Page::Experimental && s.live_meter_opt_in && !s.meter_available()).then(
+                || {
+                    caption(
+                        k,
+                        "Waiting for a PaperToy wallpaper running with System playback audio.",
+                    )
+                },
+            ),
+        )
+}
+
+fn meter_viewport(pane: El, s: &Settings, page: Page) -> El {
+    pane.drawn_rect_into(&s.meter_geometry.viewport)
+        .on_drawn_layout_tx(move |s: &mut Settings, _, tx| s.observe_meter(page, tx))
+}
+
+fn experimental(s: &Settings, k: &Kit) -> El {
+    let meter = section_card(k, "Live Desktop Audio Meter")
+        .child(caption(k, "Read low-rate Bass, Mid, Treble, and Kick levels from an active PaperToy wallpaper using System playback. No extra PipeWire streams are opened. This opt-in lasts until RunePaper quits."))
+        .child(meter_controls(s, k, Page::Experimental));
+    let mut engines = section_card(k, "External Engines");
+    for (binary, name, path, jump, workspace, hint) in [
+        (
+            "paperpipes",
+            "paperpipes · 3D Pipes",
+            &s.pipes_renderer,
+            "Open 3D Pipes",
+            Workspace::Pipes,
+            "Install paperpipes, then reopen RunePaper with --pipes-renderer PATH or set programs.papertoy.pipesPackage.",
+        ),
+        (
+            "paperdrop",
+            "paperdrop · MilkDrop",
+            &s.drop_renderer,
+            "Open MilkDrop",
+            Workspace::Drop,
+            "Install paperdrop, then reopen RunePaper with --drop-renderer PATH or set programs.papertoy.dropPackage.",
+        ),
+    ] {
+        engines = engines.child(
+            col()
+                .gap(space::S1)
+                .child(text(name).font(k.ty.body_medium).color(k.c.text_base))
+                .child(if let Some(path) = path {
+                    col()
+                        .gap(space::S1)
+                        .child(
+                            caption(k, &path.display().to_string())
+                                .key(format!("engine-path:{binary}")),
+                        )
+                        .child(row().child(compact_button_to_workspace(k, jump, workspace)))
+                } else {
+                    caption(k, hint).key(format!("engine-hint:{binary}"))
+                }),
+        );
+    }
+    col()
+        .w_full()
+        .gap(space::S3)
+        .child(meter)
+        .child(engines)
+        .child(crate::displays::diagnostics(s, k))
+}
+
+fn compact_button_to_workspace(k: &Kit, label: &str, workspace: Workspace) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .on_press(move |s: &mut Settings| {
+            s.switch_workspace(workspace);
+            s.switch_page(Page::Wallpaper);
+        })
+        .build(k)
+        .key(label)
+        .press_on_return()
 }
 
 fn fold(
@@ -2400,36 +2725,23 @@ fn fold(
 
 fn details(s: &Settings, k: &Kit, height: f32) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let hardware = || {
-        col()
-            .gap(space::S1)
-            .child(crate::displays::view(s, k))
-            .child(brightness(s, k))
-    };
     let audio = || {
-        col().gap(space::S1)
-            .children(s.meter_available().then(|| {
-                col().gap(space::S1)
-                    .child(crate::displays::choice(k, "Live desktop meter", s.live_meter_opt_in, |s| {
-                        s.live_meter_opt_in = !s.live_meter_opt_in;
-                        s.sync_meter_demand();
-                    }).key("live-desktop-meter-toggle"))
-                    .children(s.live_meter_opt_in.then(|| {
-                        meter_bars(k, "live-meter", s.live_meter.bars())
-                            .key("live-meter-bars")
-                            .on_visible(|s: &mut Settings, visible, tx| {
-                                s.meter_panel_visible = visible;
-                                s.sync_meter_demand();
-                                tx.live_only();
-                            })
-                    }))
-            }))
+        col()
+            .gap(space::S3)
+            .children(
+                (!s.supports_wallpaper_audio && s.meter_available())
+                    .then(|| meter_controls(s, k, Page::Wallpaper)),
+            )
             .children(s.supports_wallpaper_audio.then(|| audio_controls(s, k)))
-            .children((s.supports_wallpaper_audio && s.audio != AudioMode::Off).then(|| {
-                caption("Playback monitors system output. Microphone requires confirmation each time wallpaper starts.")
-            }))
-            .children(crate::shader_preferences::view(s, k))
-            .children(crate::audio_editor::item_view(s, k))
+            .child(
+                section_card(k, "Shader Channel & Overrides")
+                    .children(
+                        (s.supports_wallpaper_audio && s.audio != AudioMode::Off)
+                            .then(|| crate::audio_editor::global_channel(s, k)),
+                    )
+                    .children(crate::shader_preferences::view(s, k))
+                    .children(crate::audio_editor::item_view(s, k)),
+            )
     };
     let editor = || {
         if s.editor.open {
@@ -2438,27 +2750,19 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
             caption(&s.copy_notice)
         }
     };
-    let screensaver = || {
-        col()
-            .gap(space::S2)
-            .child(
-                compact_button(k, "Use as screensaver", |s, _| s.use_as_screensaver())
-                    .disabled(s.available().is_none()),
-            )
-            .children((!s.screensaver_notice.is_empty()).then(|| {
-                caption(&s.screensaver_notice)
-                    .key("screensaver-status")
-                    .live_region(LiveRegion::Polite)
-            }))
-            .child(crate::screensaver_settings::view(s, k))
-            .child(crate::lock_export::library(s, k))
-            .child(crate::lock_export::settings(s, k))
+    // Leave the first display and audio controls in view in shorter windows.
+    let preview_width = if height < 680. {
+        208.
+    } else if height < 770. {
+        244.
+    } else {
+        272.
     };
     col()
         .w_full()
         .min_w(0.)
         .gap(space::S2)
-        .child(preview_card(s, k))
+        .child(preview_card(s, k, preview_width))
         .child(fold(
             k,
             "Hardware & Displays",
@@ -2467,7 +2771,7 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
                 .as_ref()
                 .map_or("Choose displays", DisplayTarget::label),
             |s, _| s.folds.hardware = !s.folds.hardware,
-            hardware,
+            || crate::displays::view(s, k),
         ))
         .child(fold(
             k,
@@ -2491,26 +2795,6 @@ fn details(s: &Settings, k: &Kit, height: f32) -> El {
             "GLSL source",
             crate::editor::toggle,
             editor,
-        ))
-        .child(fold(
-            k,
-            "Screensaver & Lock Screen",
-            s.folds.screensaver,
-            "Idle and still export",
-            |s, _| s.folds.screensaver = !s.folds.screensaver,
-            screensaver,
-        ))
-        .child(fold(
-            k,
-            "App & Startup",
-            s.folds.startup,
-            if s.quiet.blocks_playback() {
-                "Quiet mode"
-            } else {
-                "Tray and Quiet mode"
-            },
-            |s, _| s.folds.startup = !s.folds.startup,
-            || startup(s, k),
         ))
 }
 
@@ -2608,7 +2892,9 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
                 .font(k.ty.ui)
                 .color(k.c.text_base),
         );
-    let summary = if width >= COMPACT_WIDTH {
+    let summary = if s.page != Page::Wallpaper {
+        current
+    } else if width >= COMPACT_WIDTH {
         row()
             .w_full()
             .gap(space::S6)
@@ -2664,6 +2950,170 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);
+    }
+
+    fn settle_layout(rt: &mut rune::Runtime<Settings>) {
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+    }
+
+    #[test]
+    fn top_level_navigation_preserves_wallpaper_draft_and_shows_engine_discovery() {
+        let s = Settings {
+            pipes_renderer: Some("/external/paperpipes".into()),
+            window_open: true,
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(s, view, (900., 700.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        click(&mut rt, "page:App Settings");
+        assert!(rt.find("quiet-mode").is_some());
+        assert!(rt.find("screensaver-toggle").is_some());
+        assert!(rt.find("shader-preview").is_none() && rt.find("Apply wallpaper").is_none());
+        click(&mut rt, "page:Experimental");
+        assert_eq!(rt.state.page, Page::Experimental);
+        assert!(rt.find("engine-path:paperpipes").is_some());
+        assert!(rt.find("engine-hint:paperdrop").is_some());
+        assert!(rt.find("Open MilkDrop").is_none());
+        click(&mut rt, "Open 3D Pipes");
+        assert_eq!(
+            (rt.state.page, rt.state.workspace),
+            (Page::Wallpaper, Workspace::Pipes)
+        );
+        click(&mut rt, "page:App Settings");
+        click(&mut rt, "page:Wallpaper");
+        assert_eq!(rt.state.workspace, Workspace::Pipes);
+        assert!(rt.find("pipes-native").is_some());
+    }
+
+    #[test]
+    fn screensaver_actions_name_the_local_target_from_other_workspaces() {
+        for workspace in [Workspace::Community, Workspace::Pipes, Workspace::Drop] {
+            let path = PathBuf::from("/library/Mixed Case - shader 02.glsl");
+            let s = Settings {
+                workspace,
+                draft: Some(path.clone()),
+                listing: Arc::new(Listing {
+                    files: vec![path],
+                    ..Default::default()
+                }),
+                window_open: true,
+                ..Default::default()
+            };
+            let mut rt = rune::Runtime::new(s, view, (900., 1200.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            click(&mut rt, "page:App Settings");
+            assert_eq!(rt.state.workspace, workspace);
+            assert!(rt.find("screensaver-local-target").is_some());
+            assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.value() == Some("Selected Local shader: Mixed Case - shader 02.glsl")
+            }));
+            rt.update(|s, _| s.listing = Arc::new(Listing::default()));
+            rt.frame(0.);
+            assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.value() == Some("No Local shader selected. Choose one in Wallpaper → Local.")
+            }));
+            for label in [
+                "Use current shader as screensaver",
+                "Export lock-screen still",
+            ] {
+                assert!(
+                    rt.accessibility_tree()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| { node.label() == Some(label) && node.is_disabled() })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_banner_and_toolbar_send_only_the_explicit_resume_override() {
+        for (control, override_quiet) in [
+            ("quiet-banner-off", false),
+            ("quiet-banner-resume", true),
+            ("playback", true),
+        ] {
+            let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+            let s = Settings {
+                worker: Some(worker),
+                generation: 7,
+                quiet_epoch: 3,
+                quiet: Quiet::On,
+                playback: Playback::Paused,
+                has_saved_wallpaper: true,
+                ..Default::default()
+            };
+            let mut rt = rune::Runtime::new(s, view, (880., 680.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.find("quiet-banner").is_some());
+            rt.state.send(Action::Resume);
+            assert!(jobs.try_recv().is_err());
+            click(&mut rt, control);
+            let Job(8, action, 3) = jobs.try_recv().unwrap() else {
+                panic!("wrong request")
+            };
+            assert!(if override_quiet {
+                matches!(action, Action::ResumeFromQuiet)
+            } else {
+                matches!(action, Action::SetQuiet(false))
+            });
+            rt.update(|s, _| {
+                s.report(Report {
+                    id: 8,
+                    playback: Playback::Paused,
+                    quiet: Quiet::Unavailable,
+                    has_saved_wallpaper: true,
+                    quiet_epoch: 4,
+                    ..Default::default()
+                })
+            });
+            rt.frame(0.);
+            assert!(rt.find("quiet-banner").is_some());
+            assert!(
+                rt.find("quiet-banner-off").is_none() && rt.find("quiet-banner-resume").is_none()
+            );
+            click(&mut rt, "playback");
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn live_meter_visibility_and_opt_in_are_shared_across_pages() {
+        let s = Settings {
+            window_open: true,
+            meter_window_visible: true,
+            supports_wallpaper_audio: true,
+            playback: Playback::Running,
+            running_audio: Some(AudioMode::SystemPlayback),
+            meter_renderer: Some(2),
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(s, view, (1200., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        click(&mut rt, "page:Experimental");
+        assert!(rt.find("live-meter-bars").is_none());
+        click(&mut rt, "live-desktop-meter-toggle");
+        settle_layout(&mut rt);
+        assert!(
+            rt.state.live_meter_opt_in && rt.state.meter_panel_visible,
+            "page {:?}, opted in {}, geometry visible {}, viewport {:?}, bars {:?}",
+            rt.state.page,
+            rt.state.live_meter_opt_in,
+            rt.state.meter_panel_visible,
+            rt.state.meter_geometry.viewport.get(),
+            rt.state.meter_geometry.bars.get(),
+        );
+        click(&mut rt, "page:App Settings");
+        assert!(rt.state.live_meter_opt_in && !rt.state.meter_panel_visible);
+        click(&mut rt, "page:Wallpaper");
+        settle_layout(&mut rt);
+        assert!(rt.state.meter_panel_visible && rt.find("live-meter-bars").is_some());
+        click(&mut rt, "live-desktop-meter-toggle");
+        click(&mut rt, "page:Experimental");
+        assert!(!rt.state.live_meter_opt_in && !rt.state.meter_panel_visible);
+        assert!(rt.find("live-meter-bars").is_none());
     }
 
     #[test]
@@ -2815,7 +3265,7 @@ mod tests {
         let (worker, jobs) = std::sync::mpsc::sync_channel(2);
         let (validator, previews) = std::sync::mpsc::sync_channel(1);
         let s = Settings {
-            pipes_renderer: Some("/external/paper-pipes".into()),
+            pipes_renderer: Some("/external/paperpipes".into()),
             generation: 1,
             worker: Some(worker),
             validator: Some(validator),
@@ -2832,7 +3282,7 @@ mod tests {
             panic!("expected still request")
         };
         assert!(
-            matches!(&initial.document, Document::Pipes(bin, _) if bin == &PathBuf::from("/external/paper-pipes"))
+            matches!(&initial.document, Document::Pipes(bin, _) if bin == &PathBuf::from("/external/paperpipes"))
         );
         for label in [
             "Local",
@@ -2853,7 +3303,7 @@ mod tests {
         for key in [
             "Code Editor",
             "Shader & Audio",
-            "Wallpaper brightness",
+            "Brightness",
             "display-quality:Native",
             "Live preview",
         ] {
@@ -2885,7 +3335,7 @@ mod tests {
         assert_eq!(
             latest.document,
             Document::Pipes(
-                "/external/paper-pipes".into(),
+                "/external/paperpipes".into(),
                 crate::pipes::fixture().engine
             )
         );
@@ -2941,7 +3391,7 @@ mod tests {
         let mut rt = rune::Runtime::new(
             Settings {
                 drop_renderer: Some("/external/paperdrop".into()),
-                pipes_renderer: Some("/external/paper-pipes".into()),
+                pipes_renderer: Some("/external/paperpipes".into()),
                 // Settings has already loaded the initial saved revision.
                 generation: 1,
                 window_open: true,
@@ -3011,7 +3461,7 @@ mod tests {
         };
         s.report(report());
         assert_eq!(s.workspace, Workspace::Local);
-        s.pipes_renderer = Some("/external/paper-pipes".into());
+        s.pipes_renderer = Some("/external/paperpipes".into());
         s.report(report());
         assert_eq!(s.workspace, Workspace::Pipes);
         assert_eq!(s.pipes.profile().unwrap(), crate::pipes::fixture());
@@ -3036,7 +3486,7 @@ mod tests {
             let mut s = Settings {
                 workspace,
                 pipes_renderer: (workspace == Workspace::Pipes)
-                    .then(|| "/external/paper-pipes".into()),
+                    .then(|| "/external/paperpipes".into()),
                 playback: Playback::Running,
                 running_audio: Some(AudioMode::SystemAndMicrophone),
                 ..Default::default()
@@ -3137,6 +3587,10 @@ mod tests {
                 "unfocused Return must not confirm"
             );
             assert!(rt.state.microphone_prompt.is_some());
+            for tab in ["page:Wallpaper", "page:App Settings", "page:Experimental"] {
+                press(&mut rt, Key::Tab);
+                assert_eq!(rt.presented_focus_key(), Some(tab));
+            }
             press(&mut rt, Key::Tab);
             assert_eq!(rt.presented_focus_key(), Some("playback"));
             if target != "playback" {
@@ -3474,8 +3928,14 @@ mod tests {
         assert!(demand.ticket(7).is_none());
         assert!(rt.find("live-meter-Bass").is_none());
         click(&mut rt, "live-desktop-meter-toggle");
-        rt.frame(0.);
-        let ticket = demand.ticket(7).expect("visible opt-in bars");
+        settle_layout(&mut rt);
+        let ticket = demand.ticket(7).unwrap_or_else(|| {
+            panic!(
+                "visible opt-in bars: viewport {:?}, bars {:?}",
+                rt.state.meter_geometry.viewport.get(),
+                rt.state.meter_geometry.bars.get()
+            )
+        });
         let commits = rt.stats.commits;
         assert!(demand.publish(ticket, [255; 4]));
         rt.frame(0.);
@@ -3490,7 +3950,7 @@ mod tests {
         assert_eq!(pixel(&demand.bars()[0]).unwrap(), [76, 85, 101, 255]);
         assert!(rt.find("live-desktop-meter-toggle").is_none());
         click(&mut rt, "Shader & Audio");
-        rt.frame(0.);
+        settle_layout(&mut rt);
         let new_ticket = demand.ticket(7).expect("visible again");
         assert_ne!(new_ticket, ticket);
         assert!(!demand.publish(ticket, [255; 4]));

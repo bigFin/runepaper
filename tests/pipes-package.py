@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Drive the packaged Settings and an independently built paper-pipes on private Sway."""
+"""Drive the packaged Settings and an independently built paperpipes on private Sway."""
 import argparse
 import contextlib
 import ctypes
@@ -53,7 +53,7 @@ def animation(d, label):
 
 def quit_stalled_preview(d, cli, extra):
     marker = d.root / 'stalled-preview.pid'
-    mock = d.root / 'stalled-paper-pipes'
+    mock = d.root / 'stalled-paperpipes'
     mock.write_text(f'#!{sys.executable}\n'
                     'import os, signal, sys\n'
                     'from pathlib import Path\n'
@@ -113,7 +113,7 @@ def test(d, stack):
 
         def apply_pipes(label):
             push(d, label, 'Apply wallpaper')
-            pid, exe, args = until('owned external paper-pipes wallpaper', find_pipes)
+            pid, exe, args = until('owned external paperpipes wallpaper', find_pipes)
             receipt(d, label + '-child', pid=pid, exe=str(exe), argv=args)
             require(args[args.index('--theme') + 1] == 'jade' and args[args.index('--joints') + 1] == 'mixed'
                     and args[args.index('--output') + 1] == F['PEER'] and '--export-still-png' not in args,
@@ -149,11 +149,11 @@ def test(d, stack):
 
     path_dir = d.root / 'optional-bin'
     path_dir.mkdir()
-    (path_dir / 'paper-pipes').symlink_to(d.args.pipes)
+    (path_dir / 'paperpipes').symlink_to(d.args.pipes)
     without_pipes = {**extra, 'RUNEPAPER_PIPES_ENGINE': '', 'PATH': f"{path_dir}:{d.env['PATH']}"}
     with d.process('missing-pipes', cli, extra=without_pipes, service=False) as missing:
         F['window'](d, missing.pid)
-        S['status'](d, 'saved-pipes-unavailable', 'external paper-pipes executable')
+        S['status'](d, 'saved-pipes-unavailable', 'external paperpipes executable')
         lines = F['read_ui'](d, 'source-switcher-without-pipes', enlarge=True)
         labels = [' '.join(word['text'].lower() for word in line) for line in lines]
         require(all('3d pipes' != line.strip() for line in labels), 'missing engine still offered as a source')

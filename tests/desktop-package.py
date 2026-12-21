@@ -55,6 +55,21 @@ def reap():
     require(not descendants(os.getpid()), 'orphaned fixture descendants')
 
 
+def scroll_details(d, steps):
+    rect = F['window'](d)['rect']
+    x = rect['x'] + rect['width'] * 2 // 3
+    y = rect['y'] + rect['height'] // 2
+    ms = lambda: int(time.monotonic() * 1000) & 0xffffffff
+    F['wire'](d, 5, 1, ms(), x, y, 1920, 800)  # private virtual pointer
+    F['wire'](d, 5, 4)
+    time.sleep(.1)  # Let the compositor deliver the pointer enter before the wheel.
+    F['wire'](d, 5, 5, 0)  # wl_pointer.axis_source.wheel
+    # wire() packs raw unsigned words, including the signed axis values.
+    F['wire'](d, 5, 7, ms(), 0, (steps * 15 * 256) & 0xffffffff, steps & 0xffffffff)
+    F['wire'](d, 5, 4)
+    receipt(d, 'scroll wallpaper details', steps=steps, pointer=[x, y])
+
+
 def test(d, stack, profile):
     a = d.args
     entry = Path('share/applications') / (APP + '.desktop')
@@ -525,15 +540,18 @@ PanelWindow {
             # Expose the recipe row and numeric editor without changing display policy.
             window = f'[con_id={F["window"](d)["id"]}]'
             F['sway'](d, window, 'resize set 1200 750, move position center')
+            scroll_details(d, 2)
             F['push'](d, 'choose-shader-only', 'Shader only')
-            F['push'](d, 'expand-brightness', 'Wallpaper brightness')
+            F['push'](d, 'expand-brightness', 'Brightness')
             F['push'](d, 'edit-brightness', '100')
             d.run('wtype', '-s', '150', '-k', 'End', '-k', 'BackSpace', '-k', 'BackSpace', '-k', 'BackSpace', '60')
             check_live('live-recipe-brightness', 60, 'Cyan', (0, 153, 153))
             F['push'](d, 'reset-brightness', 'Reset to 100%')
+            F['push'](d, 'collapse-brightness', 'Brightness')
+            # The next check samples the preview itself, not just the peer output.
+            scroll_details(d, -4)
             choose('select-combined', 'Magenta')
             check_live('live-shader-and-reset', 100, 'Magenta', F['COLORS']['Magenta'])
-            F['push'](d, 'collapse-brightness', 'Wallpaper brightness')
             F['sway'](d, window, 'resize set 900 650, move position center')
 
             F['push'](d, 'stop-synthetic-mic', 'Stop microphone & pause wallpaper')
@@ -544,6 +562,19 @@ PanelWindow {
             child = renderer(owner, '--no-audio', output=None)
             pids.append(child)
             raw = saved.read_bytes()
+
+            # Quiet is discoverable without scrolling a shader workspace.
+            F['push'](d, 'open-app-settings', 'App Settings')
+            F['push'](d, 'turn-on-quiet', 'Turn on Quiet mode')
+            until('Quiet stopped the saved wallpaper', lambda: not live(child) and not streams())
+            S['status'](d, 'quiet-banner', 'Quiet mode is on')
+            F['push'](d, 'return-to-wallpaper-from-quiet', 'Wallpaper')
+            F['push'](d, 'exit-quiet-and-resume', 'Turn off Quiet mode & Resume')
+            child = renderer(owner, '--no-audio', output=None)
+            pids.append(child)
+            F['pixels'](d, 'resumed-saved-wallpaper', F['PEER'], F['COLORS']['Magenta'])
+            require(saved.read_bytes() == raw and not streams(),
+                    'exiting Quiet rewrote the profile or opened a recorder')
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])

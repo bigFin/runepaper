@@ -539,7 +539,7 @@ pub fn preview_pipes(request: &StillPreview) -> Result<Vec<u8>, String> {
         )?;
         if !reply.status.success() {
             return Err(io::Error::other(format!(
-                "paper-pipes export exited with {}",
+                "paperpipes export exited with {}",
                 reply.status
             )));
         }

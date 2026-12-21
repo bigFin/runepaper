@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Offline originals. Only an explicit save publishes a file in Local.
-use crate::{Settings, catalog::Command, editor, live_preview::Document, validator::Request};
+use crate::{
+    Settings,
+    catalog::Command,
+    editor,
+    live_preview::Document,
+    settings::{Page, Workspace},
+    validator::Request,
+};
 use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::sync::{
@@ -94,7 +101,7 @@ impl Browser {
     pub fn cancel_apply(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.token.store(true, Ordering::Release);
-            self.notice = "Playback changed. Choose Save & Apply again to continue.".into();
+            self.notice = "Apply canceled. Choose Save & Apply again to continue.".into();
         }
     }
 
@@ -154,7 +161,11 @@ pub fn validated(s: &mut Settings, token: Arc<AtomicBool>, result: Result<(), St
     if !Arc::ptr_eq(&pending.token, &token) {
         return;
     }
-    if pending.generation != s.generation || pending.quiet_epoch != s.quiet_epoch {
+    if s.page != Page::Wallpaper
+        || s.workspace != Workspace::Community
+        || pending.generation != s.generation
+        || pending.quiet_epoch != s.quiet_epoch
+    {
         s.community.cancel_apply();
         return;
     }
@@ -169,6 +180,9 @@ pub fn validated(s: &mut Settings, token: Arc<AtomicBool>, result: Result<(), St
 }
 
 fn save(s: &mut Settings, apply: bool) {
+    if s.page != Page::Wallpaper || s.workspace != Workspace::Community {
+        return;
+    }
     let Some(shader) = s.community.selected else {
         return;
     };
@@ -310,7 +324,7 @@ mod tests {
     use super::*;
     use crate::{
         controller::{Action, Job, Playback, Quiet, Report, ShaderSource},
-        settings::{StatusKind, Workspace},
+        settings::StatusKind,
     };
     use std::{fs, sync::mpsc::sync_channel};
 
@@ -401,6 +415,47 @@ mod tests {
         assert_eq!(rt.state.workspace, Workspace::Local);
         assert_eq!(rt.state.draft, Some("local.glsl".into()));
         assert!(rt.state.playback == Playback::Running && jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn hidden_pages_cancel_community_apply_and_reject_late_validation() {
+        for page in [Page::AppSettings, Page::Experimental] {
+            for cancel_on_navigation in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (worker, jobs) = sync_channel(1);
+                let (validator, requests) = sync_channel(1);
+                let mut s = Settings {
+                    library: tmp.path().join("local"),
+                    generation: 1,
+                    output: Some(papertoy_profile_store::DisplayTarget::All),
+                    worker: Some(worker),
+                    validator: Some(validator),
+                    ..Default::default()
+                };
+                s.switch_workspace(Workspace::Community);
+                select(&mut s, &CATALOG[0]);
+                apply(&mut s);
+                let Request::Import(_, token) = requests.try_recv().unwrap() else {
+                    panic!("expected Community validation")
+                };
+                if cancel_on_navigation {
+                    s.switch_page(page);
+                    assert!(token.load(Ordering::Acquire));
+                    assert!(s.community.pending.is_none());
+                } else {
+                    // Independently exercise the callback's commit guard.
+                    s.page = page;
+                }
+                validated(&mut s, token, Ok(()));
+                assert!(!s.library.exists());
+                assert!(jobs.try_recv().is_err());
+                assert!(s.community.pending.is_none());
+                assert_eq!(s.workspace, Workspace::Community);
+                s.switch_page(Page::Wallpaper);
+                apply(&mut s);
+                assert!(matches!(requests.try_recv(), Ok(Request::Import(..))));
+            }
+        }
     }
 
     #[test]

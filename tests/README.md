@@ -33,7 +33,9 @@ python3 tests/live-meter.py --package "$desktop" --renderer "$renderer" \
 This also needs `strace` and `pw-play`. It plays a pulsed three-band tone on
 the private default sink, checks the four rendered bars and the actual managed
 wire requests, and watches for extra recorder processes and streams. It verifies
-that toggling off, folding the panel, hiding Settings, and pausing stop pulls.
+that toggling off, folding the panel, switching away from the meter, hiding
+Settings, and pausing stop pulls. Wallpaper and Experimental share the same
+opt-in; App Settings does not request samples.
 
 The preview CLI's default gate requires valid GLSL without a trailing newline
 to work. For the published bring-up pin only, `--baseline-final-newline`
@@ -49,13 +51,13 @@ Home Manager flake and the RunePaper flake as `homeManager` and `papertoy`
 respectively and evaluates the generated package, service and marker choices
 without activating a configuration.
 
-To verify the optional external engine, build `paper-pipes` independently and
+To verify the optional external engine, build `paperpipes` independently and
 pass its launcher to the private Sway fixture:
 
 ```sh
-pipes=$(nix build --no-link --print-out-paths /path/to/paper-pipes#default)
+pipes=$(nix build --no-link --print-out-paths /path/to/paperpipes#default)
 python3 tests/pipes-package.py --package "$desktop" --renderer "$renderer" \
-  --pipes "$pipes/bin/paper-pipes" --evidence "$new_pipes_evidence_dir"
+  --pipes "$pipes/bin/paperpipes" --evidence "$new_pipes_evidence_dir"
 ```
 
 This checks the silent PNG preview, both live renderer handoffs, child cleanup
@@ -68,7 +70,7 @@ check handoffs to and from 3D Pipes; omit `--pipes` to skip those two handoffs.
 ```sh
 paperdrop=$(nix build --no-link --print-out-paths /path/to/paperdrop#default)
 python3 tests/drop-package.py --package "$desktop" --renderer "$renderer" \
-  --drop "$paperdrop/bin/paperdrop" --pipes "$pipes/bin/paper-pipes" \
+  --drop "$paperdrop/bin/paperdrop" --pipes "$pipes/bin/paperpipes" \
   --evidence "$new_drop_evidence_dir"
 ```
 
