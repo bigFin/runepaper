@@ -268,6 +268,7 @@ pub struct Settings {
     pub profile_dir: PathBuf,
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
+    pub(crate) drop_starters: Option<Vec<String>>,
     pub(crate) drop_draft: DropDraft,
     pub(super) pipes: PipesDraft,
     pub(super) workspace: Workspace,

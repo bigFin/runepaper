@@ -166,10 +166,9 @@ fn quit(s: &mut Settings) {
         || s.save_stop.is_some()
     {
         s.reset_preview();
-        // Rune exits directly after this callback. Wait for both the wallpaper
-        // and preview owners to reap their children, with one shared deadline.
-        // Neither worker sends messages on this channel: when the last token
-        // is dropped, both workers are done (including after unwinding).
+        // Rune exits directly after this callback. Wait for the wallpaper,
+        // preview and catalog workers to reap their children, with one shared
+        // deadline. The channel closes when the last worker drops its token.
         if let Some(workers) = s.quit_workers.take() {
             let _ = workers.recv_timeout(std::time::Duration::from_secs(2));
         }
@@ -262,6 +261,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     owned.pipes_renderer = pipes_renderer.clone();
     owned.drop_renderer = drop_renderer.clone();
     let (transactions_alive, quit_workers) = std::sync::mpsc::channel();
+    let drop_catalog = drop_renderer
+        .clone()
+        .map(|bin| (bin, transactions_alive.clone()));
     let validator_alive = transactions_alive.clone();
     let manual_screensaver = owned.manual_screensaver();
     let live_meter = owned.meter_demand();
@@ -372,6 +374,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .name("papertoy-activation".into())
         .spawn(move || session::serve(listener, |token| tray::raise(&opener, token)))?;
     let events = app.handle();
+    let drop_catalog = if let Some((bin, alive)) = drop_catalog {
+        let ui = app.handle();
+        let quitting = stop.clone();
+        let catalog = std::thread::Builder::new()
+            .name("papertoy-drop-catalog".into())
+            .spawn(move || {
+                let _alive = alive;
+                let names = drop::list_bundled_presets(&bin, &quitting);
+                if !quitting.load(Ordering::Acquire) {
+                    ui.update(move |s, _| s.drop_starters = Some(names));
+                }
+            });
+        if catalog.is_err() {
+            app.handle()
+                .update(|s, _| s.drop_starters = Some(Vec::new()));
+        }
+        catalog.ok()
+    } else {
+        None
+    };
     let worker = std::thread::Builder::new()
         .name("papertoy-transactions".into())
         .spawn(move || {
@@ -530,6 +552,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || catalog::watch(roots, catalog_rx, ui))?;
     let result = app.try_run().map_err(io::Error::other);
     stop.store(true, Ordering::Release);
+    if let Some(worker) = drop_catalog {
+        worker
+            .join()
+            .map_err(|_| "MilkDrop catalog worker panicked")?;
+    }
     let _ = catalog_stop.send(catalog::Command::Stop);
     catalog.join().map_err(|_| "library worker panicked")?;
     validation.join().map_err(|_| "validator worker panicked")?;

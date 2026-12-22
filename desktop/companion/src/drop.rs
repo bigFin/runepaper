@@ -4,15 +4,17 @@
 use crate::native::NativeRenderer;
 use papertoy_profile_store::{
     AudioMode, ConfirmedProfile, DisplayTarget, DropBlend, DropPreset, DropSettings, Engine,
+    validate_bundled_preset,
 };
 #[cfg(test)]
 use std::fs;
 use std::{
     ffi::OsStr,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::Duration,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 pub const MISSING: &str = "MilkDrop needs the external paperdrop executable. Install it or configure --drop-renderer, then reopen RunePaper.";
@@ -35,6 +37,74 @@ pub fn discover(
     crate::native::discover("paperdrop", cli, env, path)
 }
 
+/// Run on a worker, never during layout or Settings initialization.
+pub fn list_bundled_presets(bin: &Path, stop: &AtomicBool) -> Vec<String> {
+    const LIMIT: usize = 64 * 1024;
+    if stop.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut cmd = Command::new(bin);
+    cmd.arg("--list-bundled-presets")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::native::protect_child(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let result = (|| -> io::Result<Vec<u8>> {
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        crate::validator::nonblocking(&stdout)?;
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        let mut eof = false;
+        while Instant::now() < deadline {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if !eof {
+                match stdout.read(&mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(n) if bytes.len() + n <= LIMIT => {
+                        bytes.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Ok(_) => return Err(io::Error::other("Bundled preset list is too large")),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(io::Error::other("Bundled preset list unavailable"));
+                }
+                if eof {
+                    return Ok(bytes);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    })();
+    let Ok(bytes) = result else {
+        // SIGKILL directly: a discovery command gets no shutdown grace period.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+    let mut names: Vec<_> = bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter(|name| validate_bundled_preset(name).is_ok())
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 pub(crate) fn blend_name(mode: DropBlend) -> &'static str {
     match mode {
         DropBlend::Mix => "mix",
@@ -54,16 +124,23 @@ pub fn settings(engine: &Engine) -> io::Result<&DropSettings> {
     }
 }
 
-// Flags, literal paths, and whether the renderer expects a directory.
-fn external_presets(s: &DropSettings) -> impl Iterator<Item = (&'static str, &str, bool)> {
-    let deck_a = match &s.preset {
-        DropPreset::Bundled {} => None,
+// Literal paths used for Deck A, and whether the renderer expects a directory.
+fn external_deck_a(preset: &DropPreset) -> Option<(&'static str, &str, bool)> {
+    match preset {
+        DropPreset::Bundled {}
+        | DropPreset::BundledPreset { .. }
+        | DropPreset::Mashup { dir: None, .. } => None,
         DropPreset::File { path } => Some(("--preset", path.as_str(), false)),
         DropPreset::Directory { path } => Some(("--preset-dir", path.as_str(), true)),
-    };
-    deck_a
+        DropPreset::Mashup { dir: Some(dir), .. } => Some(("--mashup-dir", dir.as_str(), true)),
+    }
+}
+
+fn external_presets(s: &DropSettings) -> impl Iterator<Item = (&str, bool)> {
+    external_deck_a(&s.preset)
         .into_iter()
-        .chain(s.deck_b.as_deref().map(|path| ("--deck-b", path, false)))
+        .map(|(_, path, is_dir)| (path, is_dir))
+        .chain(s.deck_b.as_deref().map(|path| (path, false)))
 }
 
 pub fn has_external_presets(s: &DropSettings) -> bool {
@@ -78,8 +155,8 @@ pub fn preflight(
     cancelled: &AtomicBool,
     mut metadata: impl FnMut(&Path) -> io::Result<std::fs::Metadata>,
 ) -> io::Result<()> {
-    for (_, path, is_dir) in external_presets(s) {
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+    for (path, is_dir) in external_presets(s) {
+        if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Preset check cancelled",
@@ -102,8 +179,20 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
     let mut args = Vec::new();
-    for (flag, path, _) in external_presets(s) {
+    if let Some((flag, path, _)) = external_deck_a(&s.preset) {
         args.extend([flag.to_owned(), path.to_owned()]);
+    }
+    match &s.preset {
+        DropPreset::BundledPreset { name } => {
+            args.extend(["--bundled-preset".into(), name.clone()])
+        }
+        DropPreset::Mashup { seed, .. } => args.extend(["--mashup-seed".into(), seed.to_string()]),
+        _ => (),
+    }
+    if let Some(name) = &s.deck_b_bundled {
+        args.extend(["--deck-b-bundled".into(), name.clone()]);
+    } else if let Some(path) = &s.deck_b {
+        args.extend(["--deck-b".into(), path.clone()]);
     }
     args.extend([
         "--blend-mode".into(),
@@ -206,6 +295,7 @@ if '--export-still-png' in args:
     output = pathlib.Path(args[args.index('--export-still-png') + 1])
     assert args[-7:] == ['--width', '384', '--height', '216', '--frames', '20', '--test-beat']
     (root/'still-path').write_text(str(output))
+    (root/'drop-preview-args').write_text('\n'.join(args))
     if (root/'stall-preview').exists():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         output.write_bytes(b'incomplete')
@@ -238,6 +328,198 @@ sys.exit(0)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starter_and_mashup_args_use_only_the_selected_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let mut p = fixture();
+        for (preset, expected, external) in [
+            (
+                DropPreset::BundledPreset {
+                    name: "10-aurora-warp.milk".into(),
+                },
+                vec!["--bundled-preset", "10-aurora-warp.milk"],
+                false,
+            ),
+            (
+                DropPreset::Mashup {
+                    seed: u64::MAX,
+                    dir: None,
+                },
+                vec!["--mashup-seed", "18446744073709551615"],
+                false,
+            ),
+            (
+                DropPreset::Mashup {
+                    seed: 0,
+                    dir: Some(folder.into()),
+                },
+                vec!["--mashup-dir", folder, "--mashup-seed", "0"],
+                true,
+            ),
+        ] {
+            let Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.preset = preset;
+            settings.deck_b = None;
+            settings.deck_b_bundled = Some("07-kaleido-lotus.milk".into());
+            let mut reads = 0;
+            assert_eq!(has_external_presets(settings), external);
+            let stop = AtomicBool::new(false);
+            preflight(settings, &stop, |path| {
+                reads += 1;
+                assert_eq!(path, dir.path());
+                fs::metadata(path)
+            })
+            .unwrap();
+            assert_eq!(reads, usize::from(external));
+            if external {
+                let file = dir.path().join("not-a-directory.milk");
+                fs::write(&file, "").unwrap();
+                assert!(preflight(settings, &stop, |_| fs::metadata(&file)).is_err());
+                assert!(
+                    preflight(settings, &stop, |_| fs::metadata(
+                        file.with_extension("missing")
+                    ))
+                    .is_err()
+                );
+                assert_eq!(
+                    preflight(settings, &AtomicBool::new(true), |_| panic!("cancelled"))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::Interrupted
+                );
+            }
+            let expected: Vec<_> = expected
+                .into_iter()
+                .chain(["--deck-b-bundled", "07-kaleido-lotus.milk"])
+                .collect();
+            let actual = args(&p, false).unwrap();
+            assert_eq!(&actual[..expected.len()], &expected);
+            assert_eq!(actual[expected.len()], "--blend-mode");
+            assert!(!actual.iter().any(|arg| arg == "--audio"));
+
+            let Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.deck_b_bundled = None;
+            settings.deck_b = Some("/local/deck b.milk".into());
+            let actual = args(&p, false).unwrap();
+            let deck_b_at = expected.len() - 2;
+            assert_eq!(&actual[..deck_b_at], &expected[..deck_b_at]);
+            assert_eq!(
+                &actual[deck_b_at..expected.len()],
+                ["--deck-b", "/local/deck b.milk"]
+            );
+        }
+    }
+
+    fn listing_fixture(root: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("paperdrop");
+        let python = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        fs::write(&bin, format!("{python}\nimport os, pathlib, signal, sys\nassert sys.argv[1:] == ['--list-bundled-presets']\nassert sys.stdin.read() == ''\npathlib.Path(__file__).with_name('pid').write_text(str(os.getpid()))\n{body}\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+
+    fn assert_listing_reaped(root: &Path) {
+        let pid = fs::read_to_string(root.join("pid")).unwrap();
+        assert!(
+            !Path::new("/proc").join(pid).exists(),
+            "catalog child survived return"
+        );
+    }
+
+    #[test]
+    fn bundled_listing_validates_sorts_and_deduplicates() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = listing_fixture(
+            root.path(),
+            r#"
+os.write(2, b'ignored.milk\n')
+os.write(1, b'z.milk\n../escape.milk\na.milk\nz.milk\nC:\\bad.milk\nwrong.MILK\nbad\x85.milk\nutf8\xc2\x85.milk\nbad\t.milk\nbad.milk\r\n' + b'x'*4096 + b'.milk\nlast.milk')
+"#,
+        );
+        assert_eq!(
+            list_bundled_presets(&bin, &AtomicBool::new(false)),
+            ["a.milk", "last.milk", "z.milk"]
+        );
+        assert_listing_reaped(root.path());
+    }
+
+    #[test]
+    fn bundled_listing_degrades_on_old_empty_missing_or_oversized_catalogs() {
+        let root = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(list_bundled_presets(&root.path().join("missing"), &stop).is_empty());
+        for body in [
+            "print('valid.milk', flush=True); sys.exit(1)",
+            "pass",
+            "print('valid.milk', flush=True); os.write(1, b'x'*65536); signal.pause()",
+        ] {
+            let bin = listing_fixture(root.path(), body);
+            assert!(list_bundled_presets(&bin, &stop).is_empty(), "{body}");
+            assert_listing_reaped(root.path());
+        }
+    }
+
+    #[test]
+    fn bundled_listing_times_out_and_reaps_a_stalled_child_even_after_eof() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = listing_fixture(
+            root.path(),
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('partial.milk', flush=True)\nos.close(1)\nsignal.pause()",
+        );
+        let start = Instant::now();
+        assert!(list_bundled_presets(&bin, &AtomicBool::new(false)).is_empty());
+        assert!((Duration::from_secs(2)..Duration::from_secs(3)).contains(&start.elapsed()));
+        assert_listing_reaped(root.path());
+    }
+
+    #[test]
+    fn quit_interrupts_and_reaps_bundled_listing_after_eof() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = listing_fixture(
+            root.path(),
+            r#"
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print('partial.milk', flush=True)
+os.close(1)
+pathlib.Path(__file__).with_name('catalog-closed').touch()
+signal.pause()
+"#,
+        );
+        let (alive, quit_workers) = std::sync::mpsc::channel();
+        let mut ui = crate::settings::Settings {
+            drop_renderer: Some(bin.clone()),
+            quit_workers: Some(quit_workers),
+            ..Default::default()
+        };
+        let stop = ui.stop.clone();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let _alive = alive;
+                list_bundled_presets(&bin, &stop)
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !root.path().join("catalog-closed").exists() {
+                assert!(Instant::now() < deadline, "catalog never closed stdout");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let before_quit = Instant::now();
+            crate::quit(&mut ui);
+            assert!(before_quit.elapsed() < Duration::from_millis(500));
+            assert_listing_reaped(root.path());
+            assert!(worker.join().unwrap().is_empty());
+        });
+    }
+
     #[test]
     fn drop_uses_literal_arguments_and_gates_microphone_at_launch() {
         let dir = tempfile::tempdir().unwrap();

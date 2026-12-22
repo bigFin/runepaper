@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -61,23 +62,133 @@ def animated(d, label):
     receipt(d, label, output=F['PEER'], hashes=until('two different MilkDrop frames', images))
 
 
-def confirm_drop(d, owner, file, revision, label):
-    pid, exe, args = until('owned paperdrop wallpaper', lambda: child_of(owner, d.args.drop, '--status-fd'))
+def preset_sources(args):
+    flags = ('--preset', '--preset-dir', '--bundled-preset', '--mashup-dir', '--mashup-seed',
+             '--deck-b', '--deck-b-bundled')
+    return {flag: args[args.index(flag) + 1] for flag in flags if flag in args}
+
+
+def confirm_drop(d, owner, file, revision, label, preset=None, deck_b=None, sources=None):
+    def selected_child():
+        child = child_of(owner, d.args.drop, '--status-fd')
+        if child and preset_sources(child[2]) == (sources or {}):
+            return child
+    pid, exe, args = until('owned paperdrop wallpaper with selected sources', selected_child)
     require(args[args.index('--output') + 1] == F['PEER'] and
             not {'--audio', '--audio-source', '--test-beat', '--export-still-png'}.intersection(args),
             f'wrong live flags: {args}')
+    def saved_revision():
+        with contextlib.suppress(FileNotFoundError):
+            return tomllib.loads(file.read_text())['revision'] == revision
+    until(f'confirmed profile revision {revision}', saved_revision)
     S['status'](d, label + '-confirmed', 'Confirmed MilkDrop')
     raw = file.read_bytes()
     cfg = tomllib.loads(raw.decode())
-    require(cfg['version'] == 2 and cfg['revision'] == revision, f'wrong revision/version: {cfg}')
+    require(cfg['version'] == 2 and cfg['revision'] == revision, f'wrong confirmed profile version/revision: {cfg}')
     profile = cfg['last_confirmed']
     engine = profile['engine']
+    drop = engine['settings']
     require(profile['selected_output'] == F['PEER'] and engine['kind'] == 'drop' and
-            engine['settings']['preset']['kind'] == 'bundled' and engine['settings']['audio'] == 'off', str(cfg))
+            drop['preset'] == (preset or {'kind': 'bundled'}) and drop['audio'] == 'off' and
+            drop.get('deck_b_bundled') == deck_b and 'deck_b' not in drop, str(cfg))
     (d.logs / (label + '.toml')).write_bytes(raw)
     receipt(d, label + '-child', pid=pid, executable=str(exe), argv=args, revision=revision)
     animated(d, label + '-frames')
     return pid
+
+
+def browse_and_mashup(d, cli, extra, bare):
+    listing = subprocess.run([d.args.drop, '--list-bundled-presets'], text=True, capture_output=True,
+                             stdin=subprocess.DEVNULL, env={**d.env, **extra}, cwd=d.cwd,
+                             check=True, timeout=2).stdout.splitlines()
+    aurora, lotus = '10-aurora-warp.milk', '07-kaleido-lotus.milk'
+    require(len(listing) == len(set(listing)) == 12 and {aurora, lotus} <= set(listing), str(listing))
+    receipt(d, 'external starter catalog', executable=str(d.args.drop), presets=listing)
+
+    # Observe the real helper's launch without substituting any PNG or renderer.
+    proxy = d.root / 'trace-paperdrop'
+    journal = d.logs / 'starter-browser-argv.jsonl'
+    proxy.write_text(f'#!{sys.executable}\n'
+                     'import json, os, sys\n'
+                     'args = sys.argv[1:]\n'
+                     f'with open({str(journal)!r}, "a") as f:\n'
+                     '    print(json.dumps({"pid": os.getpid(), "argv": args,\n'
+                     '                      "displays": [e for e in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET")\n'
+                     '                                   if e in os.environ]}), file=f)\n'
+                     f'os.execv({str(d.args.drop)!r}, [{str(d.args.drop)!r}, *args])\n')
+    proxy.chmod(0o700)
+
+    def entries():
+        if journal.exists():
+            return [json.loads(line) for line in journal.read_text().splitlines()]
+        return []
+
+    def preview(label, since, expected):
+        def launched():
+            return next((row for row in entries()[since:] if '--export-still-png' in row['argv']), None)
+        row = until('new paperdrop still export: ' + label, launched)
+        args = row['argv']
+        require(preset_sources(args) == expected, f'wrong preset flags: {args}, wanted {expected}')
+        require(not row['displays'] and '--test-beat' in args and
+                not {'--audio', '--audio-source', '--status-fd'}.intersection(args), str(row))
+        S['status'](d, label + '-preview-ready', 'Preview ready')
+        path = Path(args[args.index('--export-still-png') + 1])
+        require(gone(row['pid']) and not path.parent.exists(), f'still export leaked: {row}')
+        receipt(d, label + '-silent-test-beat', **row)
+
+    profile = d.root / 'starter-browser-profile'
+    saved = profile / 'launcher.toml'
+    with d.process('starter-browser-settings', cli, '--drop-renderer', proxy, '--output', F['PEER'],
+                   '--profile-dir', profile, extra=extra, service=False) as owner:
+        settings_window(d, owner)
+        push(d, 'open-starter-browser', 'MilkDrop')
+        preview('all-starters', 0, {})
+        require(sum(row['argv'] == ['--list-bundled-presets'] for row in entries()) == 1,
+                'Settings did not discover the bundled catalog once')
+        package['scroll_details'](d, 12)
+        S['status'](d, 'milkdrop-color-and-timing-card', 'Color Grade & Timing')
+        S['status'](d, 'milkdrop-all-displays-control', 'All Displays')
+        S['status'](d, 'milkdrop-per-monitor-control', 'Per Monitor')
+        S['status'](d, 'milkdrop-fps-cap', 'FPS cap')
+        package['scroll_details'](d, -12)
+        S['status'](d, 'milkdrop-preview-visible-again', 'Preview ready')
+
+        push(d, 'choose-starter-deck-b', 'Starter')
+        since = len(entries())
+        push(d, 'pick-kaleido-lotus-deck-b', 'Kaleido Lotus')
+        deck_b = {'--deck-b-bundled': lotus}
+        preview('deck-b-only', since, deck_b)
+
+        push(d, 'open-deck-a-starters', 'Pick Starter')
+        since = len(entries())
+        push(d, 'pick-aurora-warp-deck-a', 'Aurora Warp')
+        dual = {'--bundled-preset': aurora, **deck_b}
+        preview('two-bundled-decks', since, dual)
+        require(not saved.exists() and not child_of(owner.pid, d.args.drop),
+                'browsing started a wallpaper or wrote the profile')
+        F['pixels'](d, 'bare-while-browsing', F['PEER'], bare)
+        push(d, 'apply-two-bundled-decks', 'Apply wallpaper')
+        first = confirm_drop(d, owner.pid, saved, 1, 'two-bundled-decks',
+                             {'kind': 'bundled-preset', 'name': aurora}, lotus, dual)
+        prior = saved.read_bytes()
+
+        since = len(entries())
+        push(d, 'choose-dna-mashup', 'DNA Mashup')
+        preview('initial-mashup', since, {'--mashup-seed': '0', **deck_b})
+        since = len(entries())
+        push(d, 'new-mashup', 'New Mashup')
+        mashup = {'--mashup-seed': '1', **deck_b}
+        preview('rerolled-mashup', since, mashup)
+        require(saved.read_bytes() == prior and not gone(first),
+                'reroll changed the confirmed wallpaper before Apply')
+        push(d, 'apply-rerolled-mashup', 'Apply wallpaper')
+        second = confirm_drop(d, owner.pid, saved, 2, 'rerolled-mashup',
+                              {'kind': 'mashup', 'seed': '1'}, lotus, mashup)
+        require(gone(first), 'the old dual-deck renderer survived Apply')
+        push(d, 'quit-starter-browser', 'Quit Papertoy Desktop')
+        require(owner.wait(timeout=5) == 0 and gone(second), 'Quit left the mashup running')
+        F['pixels'](d, 'bare-after-browser-quit', F['PEER'], bare)
+        return [owner.pid, first, second, *(row['pid'] for row in entries())]
 
 
 def quit_target(d):
@@ -100,6 +211,7 @@ def stalled_quit(d, cli, extra, bare):
     stub.write_text(f'#!{sys.executable}\n'
                     'import os, pathlib, signal, sys\n'
                     'args = sys.argv[1:]\n'
+                    'if args == ["--list-bundled-presets"]: sys.exit(2)\n'  # Older CLI behavior.
                     'if "--status-fd" in args: args += ["--fps", "15"]\n'
                     f'if "--status-fd" in args or not pathlib.Path({str(stall)!r}).exists():\n'
                     f'    os.execv({str(d.args.drop)!r}, [{str(d.args.drop)!r}, *args])\n'
@@ -117,6 +229,9 @@ def stalled_quit(d, cli, extra, bare):
                    '--profile-dir', profile, extra=extra, service=False) as owner:
         settings_window(d, owner)
         push(d, 'select-live-before-stall', 'MilkDrop')
+        push(d, 'choose-pick-starter-with-older-cli', 'Pick Starter')
+        S['status'](d, 'older-cli-starter-list-fallback', 'No starter list available')
+        push(d, 'return-to-all-starters-with-older-cli', 'All Starters')
         push(d, 'apply-live-before-stall', 'Apply wallpaper')
         live = confirm_drop(d, owner.pid, profile / 'launcher.toml', 1, 'concurrent-live')
         quit_at = quit_target(d)
@@ -179,6 +294,7 @@ def exercise(d, stack):
         data = still.read_bytes()
         require(data[:8] == b'\x89PNG\r\n\x1a\n' and struct.unpack('>II', data[16:24]) == (384, 216),
                 'external export was not a 384×216 PNG')
+        stopped.extend(browse_and_mashup(d, cli, extra, bare))
 
         # Explicit CLI still wins with environment set to an empty string.
         with d.process('settings', cli, *flags, extra={**extra, 'RUNEPAPER_DROP_ENGINE': ''}, service=False) as owner:

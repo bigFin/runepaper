@@ -77,8 +77,9 @@ This checks the silent PNG preview, both live renderer handoffs, child cleanup
 on Quit (including a stalled still export), and read-only opening of a saved
 Pipes profile when discovery is disabled despite an executable on `PATH`.
 
-To verify MilkDrop, build paperdrop independently. The same fixture can also
-check handoffs to and from 3D Pipes; omit `--pipes` to skip those two handoffs.
+To verify MilkDrop, build paperdrop independently at `b90cbd1` (the 12-starter
+catalog). The same fixture can also check handoffs to and from 3D Pipes; omit
+`--pipes` to skip those two handoffs.
 
 ```sh
 paperdrop=$(nix build --no-link --print-out-paths /path/to/paperdrop#default)
@@ -88,7 +89,8 @@ python3 tests/drop-package.py --package "$desktop" --renderer "$renderer" \
 ```
 
 The fixture observes the private PipeWire graph through preview and silent
-playback, checks animation on a separate output, and tests Quit with a live
-wallpaper and a deliberately stalled still export. It also verifies that an
-absent executable and an empty `RUNEPAPER_DROP_ENGINE` leave the saved profile
-untouched.
+playback. It clicks through both bundled decks and New Mashup, checks the new
+silent previews, and verifies the rendered wallpaper and saved profile after
+Apply. It also checks animation on a separate output, Quit with a live
+wallpaper and a deliberately stalled still export, and that an absent executable
+or an empty `RUNEPAPER_DROP_ENGINE` leaves the saved profile untouched.

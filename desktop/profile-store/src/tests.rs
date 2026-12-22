@@ -1330,6 +1330,7 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
             path: "/media/missing milk presets".into(),
         },
         deck_b: Some("/media/missing deck.MILK".into()),
+        deck_b_bundled: None,
         blend_mode: DropBlend::LumaKey,
         blend_weight: 0.15.try_into().unwrap(),
         kaleidoscope: 6,
@@ -1421,6 +1422,132 @@ fn bundled_drop_preset_rejects_every_extra_field() {
         assert!(
             error.contains("unknown field") && error.contains(key),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn drop_starters_and_mashups_round_trip_in_v2_and_v3() {
+    for preset in [
+        DropPreset::BundledPreset {
+            name: "10-aurora-warp.milk".into(),
+        },
+        DropPreset::Mashup {
+            seed: u64::MAX,
+            dir: None,
+        },
+        DropPreset::Mashup {
+            seed: 0,
+            dir: Some("/missing custom presets".into()),
+        },
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let profile = ConfirmedProfile {
+            engine: Engine::Drop {
+                settings: DropSettings {
+                    preset: preset.clone(),
+                    deck_b_bundled: Some("07-kaleido-lotus.milk".into()),
+                    ..Default::default()
+                },
+            },
+            selected_output: DisplayTarget::All,
+            render: Default::default(),
+            overrides: Default::default(),
+        };
+        save_confirmed(root.path(), None, &profile).unwrap();
+        let path = root.path().join(PROFILE_FILENAME);
+        let v2 = load(root.path()).unwrap().unwrap();
+        assert!(!v2.is_v3());
+        assert_eq!(v2.profile.single(), Some(&profile));
+        let doc = fs::read_to_string(path).unwrap();
+        assert!(!doc.contains("deck_b ="));
+        if let DropPreset::Mashup { dir: None, .. } = preset {
+            assert!(!doc.contains("dir ="));
+            assert!(doc.contains("seed = \"18446744073709551615\""));
+        }
+        let independent = WallpaperProfile::Independent {
+            assignments: [(
+                "DP-1".into(),
+                Assignment {
+                    engine: profile.engine,
+                    render: profile.render,
+                },
+            )]
+            .into(),
+            overrides: Default::default(),
+        };
+        save_wallpaper(root.path(), Some(&v2), &independent).unwrap();
+        let v3 = load(root.path()).unwrap().unwrap();
+        assert!(v3.is_v3());
+        assert_eq!(v3.profile, independent);
+    }
+}
+
+#[test]
+fn drop_starter_basename_and_deck_b_exclusion() {
+    let oversized = format!("{}.milk", "x".repeat(MAX_IDENTIFIER_BYTES - 4));
+    for invalid in [
+        "",
+        "foo.MILK",
+        "../foo.milk",
+        "foo/other.milk",
+        "a\\b.milk",
+        "a..b.milk",
+        "tab\there.milk",
+        "del\u{007f}.milk",
+        "nel\u{0085}.milk",
+        &oversized,
+    ] {
+        assert!(validate_bundled_preset(invalid).is_err(), "{invalid:?}");
+        let a = DropSettings {
+            preset: DropPreset::BundledPreset {
+                name: invalid.into(),
+            },
+            ..Default::default()
+        };
+        let b = DropSettings {
+            deck_b_bundled: Some(invalid.into()),
+            ..Default::default()
+        };
+        assert!(a.validate().is_err());
+        assert!(b.validate().is_err());
+    }
+    assert!(
+        validate_bundled_preset(&format!("{}.milk", "x".repeat(MAX_IDENTIFIER_BYTES - 5))).is_ok()
+    );
+    let both: DropSettings =
+        toml::from_str("deck_b = '/local.milk'\ndeck_b_bundled = 'starter.milk'").unwrap();
+    assert!(both.validate().is_err());
+    for invalid in ["", "relative/presets", "/bad\npath"] {
+        assert!(
+            DropSettings {
+                preset: DropPreset::Mashup {
+                    seed: 1,
+                    dir: Some(invalid.into())
+                },
+                ..Default::default()
+            }
+            .validate()
+            .is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn drop_new_preset_kinds_reject_unknown_fields_and_invalid_seeds() {
+    for preset in [
+        "kind = 'bundled-preset', name = 'ok.milk', path = '/extra'",
+        "kind = 'bundled-preset'",
+        "kind = 'mashup', seed = '0', name = 'extra.milk'",
+        "kind = 'mashup'",
+        "kind = 'mashup', seed = '-1'",
+        "kind = 'mashup', seed = '+1'",
+        "kind = 'mashup', seed = '18446744073709551616'",
+    ] {
+        assert!(
+            toml::from_str::<DropSettings>(&format!("preset = {{ {preset} }}")).is_err(),
+            "{preset}"
         );
     }
 }

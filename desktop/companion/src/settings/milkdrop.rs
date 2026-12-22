@@ -7,10 +7,39 @@ const AUDIO: [AudioMode; 3] = [
     AudioMode::Microphone,
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresetMode {
+    All,
+    Starter,
+    Mashup,
+    File,
+    Folder,
+}
+const PRESET_MODES: [PresetMode; 5] = [
+    PresetMode::All,
+    PresetMode::Starter,
+    PresetMode::Mashup,
+    PresetMode::File,
+    PresetMode::Folder,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeckBMode {
+    Off,
+    Starter,
+    File,
+}
+const DECK_B_MODES: [DeckBMode; 3] = [DeckBMode::Off, DeckBMode::Starter, DeckBMode::File];
+
 pub(crate) struct DropDraft {
-    preset: usize,
+    preset: PresetMode,
     path: rune::TextEdit,
+    starter: Option<String>,
+    mashup_seed: rune::TextEdit,
+    mashup_dir: rune::TextEdit,
+    deck_b_mode: DeckBMode,
     deck_b: rune::TextEdit,
+    deck_b_starter: Option<String>,
     blend: usize,
     kaleidoscope: usize,
     weight: rune::TextEdit,
@@ -48,16 +77,46 @@ impl DropDraft {
         let Engine::Drop { settings } = profile.engine else {
             return None;
         };
-        let (preset, path) = match settings.preset {
-            DropPreset::Bundled {} => (0, String::new()),
-            DropPreset::File { path } => (1, path),
-            DropPreset::Directory { path } => (2, path),
+        let mut path = String::new();
+        let mut starter = None;
+        let mut mashup_seed = 0;
+        let mut mashup_dir = None;
+        let preset = match settings.preset {
+            DropPreset::Bundled {} => PresetMode::All,
+            DropPreset::BundledPreset { name } => {
+                starter = Some(name);
+                PresetMode::Starter
+            }
+            DropPreset::Mashup { seed, dir } => {
+                mashup_seed = seed;
+                mashup_dir = dir;
+                PresetMode::Mashup
+            }
+            DropPreset::File { path: file } => {
+                path = file;
+                PresetMode::File
+            }
+            DropPreset::Directory { path: dir } => {
+                path = dir;
+                PresetMode::Folder
+            }
         };
         let number = |value: DropNumber| rune::TextEdit::new(value.to_string());
         Some(Self {
             preset,
             path: rune::TextEdit::new(path),
+            starter,
+            mashup_seed: rune::TextEdit::new(mashup_seed.to_string()),
+            mashup_dir: rune::TextEdit::new(mashup_dir.unwrap_or_default()),
+            deck_b_mode: if settings.deck_b_bundled.is_some() {
+                DeckBMode::Starter
+            } else if settings.deck_b.is_some() {
+                DeckBMode::File
+            } else {
+                DeckBMode::Off
+            },
             deck_b: rune::TextEdit::new(settings.deck_b.unwrap_or_default()),
+            deck_b_starter: settings.deck_b_bundled,
             blend: crate::drop::BLENDS
                 .iter()
                 .position(|&v| v == settings.blend_mode)?,
@@ -93,6 +152,19 @@ impl DropDraft {
             .expect("validated MilkDrop audio mode");
     }
 
+    fn seed(&self) -> Option<u64> {
+        let text = self.mashup_seed.text.trim();
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    }
+
+    fn reroll(&mut self) {
+        self.mashup_seed =
+            rune::TextEdit::new(self.seed().unwrap_or_default().wrapping_add(1).to_string());
+    }
+
     pub(super) fn engine(&self, silent: bool) -> Result<Engine, String> {
         let number = |edit: &rune::TextEdit, label: &str| {
             edit.text
@@ -105,11 +177,32 @@ impl DropDraft {
         let path = || self.path.text.clone();
         let settings = DropSettings {
             preset: match self.preset {
-                1 => DropPreset::File { path: path() },
-                2 => DropPreset::Directory { path: path() },
-                _ => DropPreset::Bundled {},
+                PresetMode::All => DropPreset::Bundled {},
+                PresetMode::Starter => DropPreset::BundledPreset {
+                    name: self
+                        .starter
+                        .clone()
+                        .ok_or("Pick a starter preset for Deck A.")?,
+                },
+                PresetMode::Mashup => DropPreset::Mashup {
+                    seed: self
+                        .seed()
+                        .ok_or("Enter a whole mashup seed from 0 to 18446744073709551615.")?,
+                    dir: (!self.mashup_dir.text.is_empty()).then(|| self.mashup_dir.text.clone()),
+                },
+                PresetMode::File => DropPreset::File { path: path() },
+                PresetMode::Folder => DropPreset::Directory { path: path() },
             },
-            deck_b: (!self.deck_b.text.is_empty()).then(|| self.deck_b.text.clone()),
+            deck_b: (self.deck_b_mode == DeckBMode::File).then(|| self.deck_b.text.clone()),
+            deck_b_bundled: if self.deck_b_mode == DeckBMode::Starter {
+                Some(
+                    self.deck_b_starter
+                        .clone()
+                        .ok_or("Pick a starter preset for Deck B.")?,
+                )
+            } else {
+                None
+            },
             blend_mode: crate::drop::BLENDS[self.blend],
             blend_weight: number(&self.weight, "blend weight")?,
             kaleidoscope: crate::drop::KALEIDOSCOPES[self.kaleidoscope],
@@ -174,65 +267,577 @@ fn edited(s: &mut Settings, preview: bool) {
 
 pub(super) fn library(s: &Settings, k: &Kit) -> El {
     let d = &s.drop_draft;
-    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
     col()
         .min_w(0.)
         .gap(space::S2)
         .child(library_source(s, k))
         .child(native_sources(s, k))
-        .child(caption("Preset selection"))
-        .child(choices(
+        .child(deck_a_card(s, k))
+        .child(deck_b_card(s, k))
+        .child(
+            section_card(k, "Audio reactivity")
+                .child(choices(
+                    k,
+                    "Audio reactivity",
+                    "drop-audio",
+                    &["Off", "System playback", "Microphone"],
+                    d.audio,
+                    |s, i| {
+                        s.mark_audio_edit(super::AudioEdit::DropMode);
+                        s.drop_draft.audio = i;
+                        edited(s, false);
+                    },
+                ))
+                .child(caption(
+                    k,
+                    "Preview uses a test beat, never your audio devices.",
+                )),
+        )
+        .children(d.profile().err().map(|message| caption(k, &message)))
+}
+
+fn deck_a_card(s: &Settings, k: &Kit) -> El {
+    let d = &s.drop_draft;
+    let selection = choices(
+        k,
+        "Preset selection",
+        "drop-preset",
+        &[
+            "All Starters",
+            "Pick Starter",
+            "DNA Mashup",
+            "File",
+            "Folder",
+        ],
+        PRESET_MODES
+            .iter()
+            .position(|mode| *mode == d.preset)
+            .unwrap(),
+        |s, i| {
+            s.drop_draft.preset = PRESET_MODES[i];
+            edited(s, true);
+        },
+    );
+    let controls = match d.preset {
+        PresetMode::All => None,
+        PresetMode::Starter => Some(starters(s, k, false)),
+        PresetMode::Mashup => Some(mashup_controls(d, k)),
+        PresetMode::File | PresetMode::Folder => Some(field(
             k,
-            "Preset selection",
-            "drop-preset",
-            &["Bundled Starters", "File", "Folder"],
-            d.preset,
-            |s, i| {
-                s.drop_draft.preset = i;
-                edited(s, true);
+            &d.path,
+            "Absolute preset path",
+            if d.preset == PresetMode::File {
+                "/path/to/preset.milk"
+            } else {
+                "/path/to/presets"
             },
+            "drop-preset-path",
+            |s| &mut s.drop_draft.path,
+            true,
+        )),
+    };
+    section_card(k, "Deck A")
+        .child(selection)
+        .children(controls)
+}
+
+fn mashup_controls(d: &DropDraft, k: &Kit) -> El {
+    col()
+        .gap(space::S2)
+        .child(caption(
+            k,
+            "Splice four presets into one. Blank folder uses the bundled starters.",
         ))
-        .children((d.preset != 0).then(|| {
-            field(
-                k,
-                &d.path,
-                "Absolute preset path",
-                if d.preset == 1 {
-                    "/path/to/preset.milk"
-                } else {
-                    "/path/to/presets"
-                },
-                "drop-preset-path",
-                |s| &mut s.drop_draft.path,
-                true,
-            )
-        }))
         .child(field(
             k,
+            &d.mashup_seed,
+            "Mashup Seed",
+            "0",
+            "drop-mashup-seed",
+            |s| &mut s.drop_draft.mashup_seed,
+            true,
+        ))
+        .child(
+            Button::new("New Mashup")
+                .variant(ButtonVariant::Contrast)
+                .on_press(new_mashup)
+                .build(k)
+                .key("drop-new-mashup")
+                .press_on_return(),
+        )
+        .child(field(
+            k,
+            &d.mashup_dir,
+            "Custom folder (optional)",
+            "/path/to/presets",
+            "drop-mashup-dir",
+            |s| &mut s.drop_draft.mashup_dir,
+            true,
+        ))
+}
+
+fn deck_b_card(s: &Settings, k: &Kit) -> El {
+    let d = &s.drop_draft;
+    let selection = choices(
+        k,
+        "Deck B",
+        "drop-deck-b-mode",
+        &["Off", "Starter", "File"],
+        DECK_B_MODES
+            .iter()
+            .position(|mode| *mode == d.deck_b_mode)
+            .unwrap(),
+        |s, i| {
+            s.drop_draft.deck_b_mode = DECK_B_MODES[i];
+            edited(s, true);
+        },
+    );
+    let controls = match d.deck_b_mode {
+        DeckBMode::Off => None,
+        DeckBMode::Starter => Some(starters(s, k, true)),
+        DeckBMode::File => Some(field(
+            k,
             &d.deck_b,
-            "Deck B (optional)",
+            "Absolute Deck B path",
             "/path/to/second.milk",
             "drop-deck-b",
             |s| &mut s.drop_draft.deck_b,
             true,
-        ))
-        .child(caption("Audio reactivity"))
-        .child(choices(
-            k,
-            "Audio reactivity",
-            "drop-audio",
-            &["Off", "System playback", "Microphone"],
-            d.audio,
-            |s, i| {
-                s.mark_audio_edit(super::AudioEdit::DropMode);
-                s.drop_draft.audio = i;
-                edited(s, false);
+        )),
+    };
+    section_card(k, "Deck B")
+        .child(selection)
+        .children(controls)
+}
+
+fn new_mashup(s: &mut Settings) {
+    s.drop_draft.reroll();
+    edited(s, true);
+}
+
+fn starter_label(name: &str) -> String {
+    let stem = name.strip_suffix(".milk").unwrap_or(name);
+    let stem = stem
+        .split_once('-')
+        .filter(|(prefix, _)| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem, |(_, rest)| rest);
+    let label = stem
+        .split(['-', '_', ' '])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            let mut word: String = chars.next().unwrap().to_uppercase().collect();
+            word.push_str(chars.as_str());
+            word
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if label.is_empty() {
+        name.to_owned()
+    } else {
+        label
+    }
+}
+
+fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
+    let active = if deck_b {
+        &s.drop_draft.deck_b_starter
+    } else {
+        &s.drop_draft.starter
+    };
+    let prefix = if deck_b {
+        "drop-starter-b"
+    } else {
+        "drop-starter-a"
+    };
+    let mut list = row()
+        .flex_wrap()
+        .min_w(0.)
+        .gap(space::S1)
+        .role("group")
+        .label(if deck_b {
+            "Deck B starters"
+        } else {
+            "Deck A starters"
+        });
+    match s.drop_starters.as_deref() {
+        None => list = list.child(caption(k, "Looking for bundled starters…")),
+        Some([]) => {
+            list = list.child(caption(
+                k,
+                "No starter list available. All Starters and local presets are still available.",
+            ))
+        }
+        Some(names) => {
+            for name in names {
+                let key = format!("{prefix}-{name}");
+                let selected = active.as_ref() == Some(name);
+                let name = name.clone();
+                list = list.child(
+                    crate::displays::choice(k, &starter_label(&name), selected, move |s| {
+                        if deck_b {
+                            s.drop_draft.deck_b_starter = Some(name.clone());
+                        } else {
+                            s.drop_draft.starter = Some(name.clone());
+                        }
+                        edited(s, true);
+                    })
+                    .key(key),
+                );
+            }
+        }
+    }
+    if let Some(name) = active
+        && !s
+            .drop_starters
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    {
+        list = list.child(caption(k, &format!("Selected: {}", starter_label(name))));
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::Path,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    fn next_preview(jobs: &mpsc::Receiver<Request>) -> Arc<StillPreview> {
+        let Request::Preview(request) = jobs.try_recv().unwrap() else {
+            panic!("expected a MilkDrop still request")
+        };
+        request
+    }
+
+    fn render_preview(root: &Path, request: &StillPreview, sources: &[&str]) -> Vec<u8> {
+        let pixels = validator::preview_drop(request).unwrap();
+        let recorded = fs::read_to_string(root.join("drop-preview-args")).unwrap();
+        let mut actual: Vec<_> = recorded.lines().collect();
+        let output = actual
+            .iter()
+            .position(|&arg| arg == "--export-still-png")
+            .unwrap()
+            + 1;
+        assert!(
+            !Path::new(actual[output]).exists(),
+            "still export left a PNG"
+        );
+        actual[output] = "<temporary PNG>";
+        let expected: Vec<_> = sources
+            .iter()
+            .copied()
+            .chain([
+                "--blend-mode",
+                "mix",
+                "--blend-weight",
+                "0.5",
+                "--kaleidoscope",
+                "1",
+                "--hue-shift",
+                "0",
+                "--saturation",
+                "1",
+                "--brightness",
+                "1",
+                "--preset-duration",
+                "30",
+                "--beat-sensitivity",
+                "1",
+                "--export-still-png",
+                "<temporary PNG>",
+                "--width",
+                "384",
+                "--height",
+                "216",
+                "--frames",
+                "20",
+                "--test-beat",
+            ])
+            .collect();
+        assert_eq!(actual, expected);
+        pixels
+    }
+
+    fn finish_stale(ui: &mut Settings, request: Arc<StillPreview>) {
+        assert!(request.cancelled());
+        ui.preview_finished(request, Ok(vec![42; 384 * 216 * 4]));
+        assert!(
+            ui.preview_image.is_none(),
+            "a stale preview repainted the active draft"
+        );
+    }
+
+    fn select_mashup(ui: &mut Settings, seed: u64) {
+        ui.drop_draft.preset = PresetMode::Mashup;
+        ui.drop_draft.mashup_seed = rune::TextEdit::new(seed.to_string());
+        edited(ui, true);
+    }
+
+    #[test]
+    fn milkdrop_monitor_drafts_isolate_pending_previews_and_confirm_independent_assignments() {
+        use papertoy_profile_store::{self as store, WallpaperProfile};
+        const A: &str = "DP-1";
+        const B: &str = "DP-2";
+        const A_STARTER: &str = "10-aurora-warp.milk";
+        const B_STARTER: &str = "01-everforest-pulse.milk";
+        const A_DECK_B: &str = "07-kaleido-lotus.milk";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = root.join("profiles");
+        let file = root.join("Deck B.milk");
+        fs::write(&file, "fixture").unwrap();
+        let file = file.to_str().unwrap();
+        let a_starter = ["--bundled-preset", A_STARTER, "--deck-b-bundled", A_DECK_B];
+        let b_starter = ["--bundled-preset", B_STARTER, "--deck-b", file];
+        let a_mash = ["--mashup-seed", "44", "--deck-b-bundled", A_DECK_B];
+        let b_mash = ["--mashup-seed", "901", "--deck-b", file];
+        let mut png = png::Encoder::new(
+            fs::File::create(root.join("preview.png")).unwrap(),
+            384,
+            216,
+        );
+        png.set_color(png::ColorType::Rgba);
+        png.write_header()
+            .unwrap()
+            .write_image_data(&vec![255; 384 * 216 * 4])
+            .unwrap();
+        let drop_bin = crate::drop::mock_binary(root);
+
+        std::thread::scope(|scope| {
+            let (worker, jobs) = mpsc::sync_channel(1);
+            let (report, reports) = mpsc::channel();
+            let (validator, previews) = mpsc::sync_channel(1);
+            let ui = Settings {
+                drop_renderer: Some(drop_bin.clone()),
+                validator: Some(validator),
+                worker: Some(worker),
+                generation: 1,
+                window_open: true,
+                outputs: vec![A.into(), B.into()],
+                ..Default::default()
+            };
+            let mut controller = Controller::new(
+                root.join("unused-papertoy"),
+                root.into(),
+                config.clone(),
+                ui.stop.clone(),
+            );
+            controller.topology.publish([A.into(), B.into()]);
+            controller.drop_renderer = Some(drop_bin);
+            let controller = scope.spawn(move || {
+                controller.run(jobs, |r| {
+                    let _ = report.send(r);
+                })
+            });
+            let mut rt = rune::Runtime::new(ui, view, (900., 700.), rune::Env::new(true, 1.));
+            let apply = |rt: &mut rune::Runtime<Settings>, selected: &str, revision| {
+                let expected = rt.state.drop_draft.profile().unwrap();
+                assert_eq!(
+                    expected.selected_output,
+                    DisplayTarget::Named(selected.into())
+                );
+                rt.update(|s, tx| s.apply(tx));
+                let id = rt.state.generation;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let r = reports
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    let confirmed = r.confirmed_apply == Some(id);
+                    rt.state.report(r);
+                    if confirmed {
+                        break;
+                    }
+                }
+                let saved = store::load(&config).unwrap().unwrap();
+                assert!(saved.is_v3());
+                assert_eq!(saved.revision, revision);
+                let WallpaperProfile::Independent { assignments, .. } = saved.profile else {
+                    panic!("expected independent assignments")
+                };
+                assert_eq!(assignments[selected].launch(selected), expected);
+                assignments
+            };
+            let complete = |ui: &mut Settings, flags: &[&str]| {
+                let r = next_preview(&previews);
+                let pixels = render_preview(root, &r, flags);
+                ui.preview_finished(r, Ok(pixels));
+                assert!(ui.preview_image.is_some());
+            };
+
+            let ui = &mut rt.state;
+            ui.edit_monitor(A.into());
+            ui.switch_workspace(Workspace::Drop);
+            let unedited = next_preview(&previews);
+            ui.drop_draft.preset = PresetMode::Starter;
+            ui.drop_draft.starter = Some(A_STARTER.into());
+            ui.drop_draft.deck_b_mode = DeckBMode::Starter;
+            ui.drop_draft.deck_b_starter = Some(A_DECK_B.into());
+            edited(ui, true);
+            finish_stale(ui, unedited);
+            let pending_a = next_preview(&previews);
+            render_preview(root, &pending_a, &a_starter);
+
+            ui.edit_monitor(B.into());
+            assert!(ui.workspace == Workspace::Local);
+            ui.switch_workspace(Workspace::Drop);
+            ui.drop_draft.preset = PresetMode::Starter;
+            ui.drop_draft.starter = Some(B_STARTER.into());
+            ui.drop_draft.deck_b_mode = DeckBMode::File;
+            ui.drop_draft.deck_b = rune::TextEdit::new(file.to_owned());
+            edited(ui, true);
+            finish_stale(ui, pending_a);
+            let pending_b = next_preview(&previews);
+            render_preview(root, &pending_b, &b_starter);
+            ui.switch_workspace(Workspace::Local);
+            finish_stale(ui, pending_b);
+            assert!(previews.try_recv().is_err());
+            ui.switch_workspace(Workspace::Drop);
+            complete(ui, &b_starter);
+
+            select_mashup(ui, 901);
+            let pending = next_preview(&previews);
+            for page in [Page::AppSettings, Page::Experimental] {
+                ui.switch_page(page);
+                assert!(previews.try_recv().is_err());
+            }
+            ui.switch_page(Page::Wallpaper);
+            finish_stale(ui, pending);
+            assert_eq!(ui.drop_draft.seed(), Some(901));
+            assert_eq!(ui.drop_draft.starter.as_deref(), Some(B_STARTER));
+            complete(ui, &b_mash);
+            assert!(
+                !config.join("launcher.toml").exists(),
+                "draft edits saved before Apply"
+            );
+            let first = apply(&mut rt, B, 1);
+            assert_eq!(first.len(), 1);
+
+            rt.state.edit_monitor(A.into());
+            assert!(rt.state.workspace == Workspace::Drop);
+            complete(&mut rt.state, &a_starter);
+            let second = apply(&mut rt, A, 2);
+            assert_eq!(second.len(), 2);
+            assert_eq!(second[B], first[B]);
+
+            let ui = &mut rt.state;
+            select_mashup(ui, 44);
+            let pending = next_preview(&previews);
+            ui.edit_monitor(B.into());
+            assert_eq!(ui.drop_draft.seed(), Some(901));
+            finish_stale(ui, pending);
+            complete(ui, &b_mash);
+            ui.edit_monitor(A.into());
+            assert_eq!(ui.drop_draft.seed(), Some(44));
+            assert_eq!(ui.drop_draft.starter.as_deref(), Some(A_STARTER));
+            complete(ui, &a_mash);
+            let third = apply(&mut rt, A, 3);
+            assert_eq!(third.len(), 2);
+            assert_eq!(third[B], first[B]);
+            assert_ne!(third[A], second[A]);
+
+            drop(rt); // Disconnect the controller's inbox before joining it.
+            controller.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn milkdrop_draft_round_trips_bundled_decks_mashups_and_legacy_files() {
+        for preset in [
+            DropPreset::Bundled {},
+            DropPreset::BundledPreset {
+                name: "10-aurora-warp.milk".into(),
             },
-        ))
-        .child(caption(
-            "Preview uses a test beat, never your audio devices.",
-        ))
-        .children(d.profile().err().map(|message| caption(&message)))
+            DropPreset::Mashup {
+                seed: u64::MAX,
+                dir: None,
+            },
+            DropPreset::Mashup {
+                seed: 0,
+                dir: Some("/custom milk presets".into()),
+            },
+            DropPreset::File {
+                path: "/my preset.milk".into(),
+            },
+            DropPreset::Directory {
+                path: "/milk presets".into(),
+            },
+        ] {
+            for (file, starter) in [
+                (None, None),
+                (Some("/deck b.milk"), None),
+                (None, Some("07-kaleido-lotus.milk")),
+            ] {
+                let mut profile = crate::drop::fixture();
+                profile.selected_output = DisplayTarget::Named("DP-1".into());
+                profile.render.fps_cap = Some(16);
+                let Engine::Drop { settings } = &mut profile.engine else {
+                    unreachable!()
+                };
+                settings.preset = preset.clone();
+                settings.deck_b = file.map(str::to_owned);
+                settings.deck_b_bundled = starter.map(str::to_owned);
+                settings.audio = AudioMode::Microphone;
+                let draft = DropDraft::from_profile(profile.clone()).unwrap();
+                assert_eq!(draft.profile().unwrap(), profile);
+                let Engine::Drop { settings } = draft.engine(true).unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!(settings.audio, AudioMode::Off);
+                assert_eq!(settings.preset, preset);
+                assert_eq!(settings.deck_b_bundled.as_deref(), starter);
+            }
+        }
+        assert_eq!(
+            starter_label("01-everforest-pulse.milk"),
+            "Everforest Pulse"
+        );
+        assert_eq!(starter_label("10-aurora-warp.milk"), "Aurora Warp");
+    }
+
+    #[test]
+    fn new_mashup_wraps_repairs_invalid_seed_and_replaces_the_silent_preview() {
+        let (validator, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            workspace: Workspace::Drop,
+            drop_renderer: Some("/paperdrop".into()),
+            validator: Some(validator),
+            window_open: true,
+            ..Default::default()
+        };
+        s.drop_draft.preset = PresetMode::Mashup;
+        s.drop_draft.mashup_seed = rune::TextEdit::new(u64::MAX.to_string());
+        s.drop_draft.set_audio(AudioMode::Microphone);
+        s.request_preview();
+        let Request::Preview(old) = jobs.try_recv().unwrap() else {
+            unreachable!()
+        };
+        new_mashup(&mut s);
+        assert!(old.cancelled());
+        assert!(s.drop_draft.touched);
+        assert_eq!(s.drop_draft.seed(), Some(0));
+        s.preview_finished(old, Err("cancelled".into()));
+        let Request::Preview(next) = jobs.try_recv().unwrap() else {
+            unreachable!()
+        };
+        let Document::Drop(_, Engine::Drop { settings }) = &next.document else {
+            unreachable!()
+        };
+        assert_eq!(settings.preset, DropPreset::Mashup { seed: 0, dir: None });
+        assert_eq!(settings.audio, AudioMode::Off);
+
+        s.drop_draft.mashup_seed = rune::TextEdit::new("not-a-seed".to_owned());
+        assert!(s.drop_draft.profile().is_err());
+        new_mashup(&mut s);
+        assert_eq!(s.drop_draft.seed(), Some(1));
+        assert!(s.drop_draft.profile().is_ok());
+    }
 }
 
 fn field(
@@ -251,6 +856,7 @@ fn field(
         .child(
             TextInput::new(edit)
                 .label(label)
+                .width(None)
                 .placeholder(placeholder)
                 .on_edit(bind)
                 .on_change(move |s: &mut Settings, _| edited(s, preview))
@@ -304,12 +910,8 @@ fn choices(
 
 pub(super) fn details(s: &Settings, k: &Kit) -> El {
     let d = &s.drop_draft;
-    let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
-    col()
-        .min_w(0.)
-        .gap(space::S2)
-        .child(preview_card(s, k, 272.))
-        .child(caption("Blend mode (with Deck B)"))
+    let dual = section_card(k, "Dual-Deck & Kaleidoscope")
+        .child(caption(k, "Blend mode (with Deck B)"))
         .child(choices(
             k,
             "Blend mode",
@@ -329,16 +931,19 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                 edited(s, true);
             },
         ))
-        .child(field(
-            k,
-            &d.weight,
-            "Blend weight",
-            "0 to 1",
-            "drop-weight",
-            |s| &mut s.drop_draft.weight,
-            true,
-        ))
-        .child(caption("Kaleidoscope"))
+        .child(
+            field(
+                k,
+                &d.weight,
+                "Blend weight",
+                "0 to 1",
+                "drop-weight",
+                |s| &mut s.drop_draft.weight,
+                true,
+            )
+            .w(128.),
+        )
+        .child(caption(k, "Kaleidoscope"))
         .child(choices(
             k,
             "Kaleidoscope",
@@ -349,85 +954,101 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                 s.drop_draft.kaleidoscope = i;
                 edited(s, true);
             },
-        ))
+        ));
+    let grade = section_card(k, "Color Grade & Timing")
         .child(
             row()
                 .gap(space::S2)
                 .flex_wrap()
-                .child(field(
-                    k,
-                    &d.hue,
-                    "Hue (degrees)",
-                    "0 to 360",
-                    "drop-hue",
-                    |s| &mut s.drop_draft.hue,
-                    true,
-                ))
-                .child(field(
-                    k,
-                    &d.saturation,
-                    "Saturation",
-                    "0 to 2",
-                    "drop-saturation",
-                    |s| &mut s.drop_draft.saturation,
-                    true,
-                ))
-                .child(field(
-                    k,
-                    &d.brightness,
-                    "Brightness",
-                    "0 to 2",
-                    "drop-brightness",
-                    |s| &mut s.drop_draft.brightness,
-                    true,
-                )),
-        )
-        .child(
-            row()
-                .gap(space::S2)
-                .flex_wrap()
-                .child(field(
-                    k,
-                    &d.duration,
-                    "Preset duration (seconds)",
-                    "30",
-                    "drop-duration",
-                    |s| &mut s.drop_draft.duration,
-                    true,
-                ))
-                .child(field(
-                    k,
-                    &d.beat,
-                    "Beat sensitivity",
-                    "1",
-                    "drop-beat",
-                    |s| &mut s.drop_draft.beat,
-                    true,
-                )),
-        )
-        .child(fold(
-            k,
-            "Hardware & Displays",
-            s.folds.hardware,
-            d.output.label(),
-            |s, _| s.folds.hardware = !s.folds.hardware,
-            || {
-                col()
-                    .gap(space::S2)
-                    .children(
-                        (s.per_monitor || crate::displays::replacing_assignments(s))
-                            .then(|| crate::displays::wallpaper_targets(s, k)),
-                    )
-                    .children((!s.per_monitor).then(|| display_choices(s, k)))
-                    .child(field(
+                .child(
+                    field(
                         k,
-                        &d.rate,
-                        "FPS cap (optional)",
-                        "1 to 240",
-                        "drop-fps-cap",
-                        |s| &mut s.drop_draft.rate,
-                        false,
-                    ))
-            },
-        ))
+                        &d.hue,
+                        "Hue (degrees)",
+                        "0 to 360",
+                        "drop-hue",
+                        |s| &mut s.drop_draft.hue,
+                        true,
+                    )
+                    .w(128.),
+                )
+                .child(
+                    field(
+                        k,
+                        &d.saturation,
+                        "Saturation",
+                        "0 to 2",
+                        "drop-saturation",
+                        |s| &mut s.drop_draft.saturation,
+                        true,
+                    )
+                    .w(128.),
+                )
+                .child(
+                    field(
+                        k,
+                        &d.brightness,
+                        "Brightness",
+                        "0 to 2",
+                        "drop-brightness",
+                        |s| &mut s.drop_draft.brightness,
+                        true,
+                    )
+                    .w(128.),
+                ),
+        )
+        .child(
+            row()
+                .gap(space::S2)
+                .flex_wrap()
+                .child(
+                    field(
+                        k,
+                        &d.duration,
+                        "Preset duration (seconds)",
+                        "30",
+                        "drop-duration",
+                        |s| &mut s.drop_draft.duration,
+                        true,
+                    )
+                    .w(180.),
+                )
+                .child(
+                    field(
+                        k,
+                        &d.beat,
+                        "Beat sensitivity",
+                        "1",
+                        "drop-beat",
+                        |s| &mut s.drop_draft.beat,
+                        true,
+                    )
+                    .w(128.),
+                ),
+        );
+    let hardware = section_card(k, "Hardware & Display")
+        .children(
+            (s.per_monitor || crate::displays::replacing_assignments(s))
+                .then(|| crate::displays::wallpaper_targets(s, k)),
+        )
+        .children((!s.per_monitor).then(|| display_choices(s, k)))
+        .child(
+            field(
+                k,
+                &d.rate,
+                "FPS cap (optional)",
+                "1 to 240",
+                "drop-fps-cap",
+                |s| &mut s.drop_draft.rate,
+                false,
+            )
+            .w(160.),
+        );
+    col()
+        .min_w(0.)
+        .gap(space::S2)
+        .child(preview_card(s, k, 272.))
+        .child(dual)
+        .child(grade)
+        .child(hardware)
 }

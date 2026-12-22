@@ -226,6 +226,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             let DropSettings {
                 preset,
                 deck_b,
+                deck_b_bundled,
                 blend_mode,
                 blend_weight,
                 kaleidoscope,
@@ -249,10 +250,38 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                     h.update(&[2]);
                     text(&mut h, path);
                 }
+                DropPreset::BundledPreset { name } => {
+                    h.update(&[3]);
+                    text(&mut h, name);
+                }
+                DropPreset::Mashup { seed, dir } => {
+                    h.update(&[4]);
+                    h.update(&seed.to_le_bytes());
+                    h.update(&[dir.is_some() as u8]);
+                    if let Some(dir) = dir {
+                        text(&mut h, dir);
+                    }
+                }
             }
-            h.update(&[deck_b.is_some() as u8]);
-            if let Some(path) = deck_b {
-                text(&mut h, path);
+            // Keep the exact old bytes for absent Deck B (0) and files (1).
+            match (deck_b, deck_b_bundled) {
+                (None, None) => {
+                    h.update(&[0]);
+                }
+                (Some(path), None) => {
+                    h.update(&[1]);
+                    text(&mut h, path);
+                }
+                (None, Some(name)) => {
+                    h.update(&[2]);
+                    text(&mut h, name);
+                }
+                (Some(path), Some(name)) => {
+                    // Validation rejects this state; still keep its identity distinct.
+                    h.update(&[3]);
+                    text(&mut h, path);
+                    text(&mut h, name);
+                }
             }
             text(&mut h, crate::drop::blend_name(*blend_mode));
             h.update(&[*kaleidoscope]);
@@ -489,6 +518,72 @@ mod tests {
             assert_ne!(identity(8, &p), identity(7, &p));
         }
     }
+    #[test]
+    fn milkdrop_recovery_hash_golden_vectors() {
+        use store::DropPreset;
+        let starter_b = Some("07-kaleido-lotus.milk");
+        for (preset, deck_b, deck_b_bundled, golden) in [
+            (
+                DropPreset::Bundled {},
+                None,
+                None,
+                "9f2f3840683fe51f57981713f3cc5f50ea558c0aee3f4beb773da7094975abf8",
+            ),
+            (
+                DropPreset::File {
+                    path: "/old.milk".into(),
+                },
+                Some("/old-b.milk"),
+                None,
+                "3867f850d9bae08bb8a42cfb3b75dd655a61be84fa1bf6fd746cf72f64a07345",
+            ),
+            (
+                DropPreset::Directory {
+                    path: "/old-dir".into(),
+                },
+                None,
+                None,
+                "01415904e6eb4c81e54e69976e833cdbe024cb2de48ea363d6592b3d28b759ea",
+            ),
+            (
+                DropPreset::BundledPreset {
+                    name: "10-aurora-warp.milk".into(),
+                },
+                None,
+                starter_b,
+                "d880a075921e486fc51bef1fda710c298b121371b769a5ad39f7e7edf66b51f6",
+            ),
+            (
+                DropPreset::Mashup {
+                    seed: u64::MAX,
+                    dir: None,
+                },
+                None,
+                starter_b,
+                "cfa6ae9ac1773187fa03b459a85baec36c1270a80ac4fb3b4eb9e17143dffb20",
+            ),
+            (
+                DropPreset::Mashup {
+                    seed: u64::MAX,
+                    dir: Some("/media/presets".into()),
+                },
+                None,
+                starter_b,
+                "867fb8eb505921cca8fff9529b699389fec647b935bd2f3ad534ab480350823f",
+            ),
+        ] {
+            let mut profile = crate::drop::fixture();
+            let Engine::Drop { settings } = &mut profile.engine else {
+                unreachable!()
+            };
+            settings.preset = preset;
+            settings.deck_b = deck_b.map(str::to_owned);
+            settings.deck_b_bundled = deck_b_bundled.map(str::to_owned);
+            profile.validate().unwrap();
+            assert_eq!(identity(7, &profile).to_string(), golden);
+        }
+    }
+
     #[test]
     fn modern_audio_hashes_distinguish_every_combination() {
         use papertoy_profile_store::AudioVisualStyle;

@@ -8,8 +8,39 @@ use std::path::Path;
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum DropPreset {
     Bundled {},
-    File { path: String },
-    Directory { path: String },
+    BundledPreset {
+        name: String,
+    },
+    Mashup {
+        // TOML integers are signed; use decimal text, like the Pipes seed,
+        // so every seed accepted by paperdrop can round-trip.
+        #[serde(with = "mashup_seed")]
+        seed: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
+    },
+    File {
+        path: String,
+    },
+    Directory {
+        path: String,
+    },
+}
+
+mod mashup_seed {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(seed: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(seed)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let text = String::deserialize(d)?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(D::Error::custom("expected unsigned decimal mashup seed"));
+        }
+        text.parse().map_err(D::Error::custom)
+    }
 }
 
 impl Default for DropPreset {
@@ -62,6 +93,8 @@ pub struct DropSettings {
     pub preset: DropPreset,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deck_b: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck_b_bundled: Option<String>,
     pub blend_mode: DropBlend,
     pub blend_weight: DropNumber,
     pub kaleidoscope: u8,
@@ -77,6 +110,7 @@ impl Default for DropSettings {
         Self {
             preset: DropPreset::default(),
             deck_b: None,
+            deck_b_bundled: None,
             blend_mode: DropBlend::Mix,
             blend_weight: DropNumber(0.5),
             kaleidoscope: 1,
@@ -92,12 +126,22 @@ impl Default for DropSettings {
 impl DropSettings {
     pub fn validate(&self) -> Result<(), &'static str> {
         match &self.preset {
-            DropPreset::Bundled {} => (),
+            DropPreset::Bundled {} | DropPreset::Mashup { dir: None, .. } => (),
+            DropPreset::BundledPreset { name } => validate_bundled_preset(name)?,
+            DropPreset::Mashup {
+                dir: Some(path), ..
+            } => validate_path(path, false)?,
             DropPreset::File { path } => validate_path(path, true)?,
             DropPreset::Directory { path } => validate_path(path, false)?,
         }
+        if self.deck_b.is_some() && self.deck_b_bundled.is_some() {
+            return Err("Choose either a starter or a file for Deck B, not both.");
+        }
         if let Some(path) = &self.deck_b {
             validate_path(path, true)?;
+        }
+        if let Some(name) = &self.deck_b_bundled {
+            validate_bundled_preset(name)?;
         }
         for (value, min, max, error) in [
             (
@@ -139,6 +183,19 @@ impl DropSettings {
         }
         Ok(())
     }
+}
+
+/// Match paperdrop's literal basename rules, with the profile identifier limit.
+pub fn validate_bundled_preset(name: &str) -> Result<(), &'static str> {
+    if name.len() > MAX_IDENTIFIER_BYTES
+        || !name.ends_with(".milk")
+        || name.contains(['/', '\\'])
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+    {
+        return Err("Choose a bundled .milk preset by basename (up to 4096 bytes).");
+    }
+    Ok(())
 }
 
 fn validate_path(text: &str, milk: bool) -> Result<(), &'static str> {
