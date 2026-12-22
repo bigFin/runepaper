@@ -110,6 +110,41 @@ start. RunePaper hides the MilkDrop source if paperdrop is unavailable and leave
 MilkDrop profile unchanged. **Experimental → External Engines** shows which
 executables RunePaper found and how to configure missing engines.
 
+## Optional runtime updates
+
+If you have a trusted external updater, set `RUNEPAPER_UPDATER` to its
+executable or pass `--updater PATH` when starting the RunePaper controller.
+The command-line path takes priority. An empty environment variable disables
+updates unless you pass the flag. RunePaper never searches `PATH` for an
+updater. Without one, it shows no update controls and runs no update checks.
+
+When you open Settings, RunePaper can check once every 30 minutes. Quiet mode
+blocks automatic checks; **App Settings → Updates** still lets you check
+manually. Installing stages the update without interrupting playback. When
+you're ready, save or discard any unsaved shader edits, then click
+**Restart RunePaper** to use the staged version.
+
+An updater must implement these commands:
+
+- `--check`: exit successfully and print `UP_TO_DATE`, `UPDATE_AVAILABLE`, or
+  `RESTART_READY` on the first non-empty stdout line. The last two may include
+  a short summary after a space. RunePaper gives the check 15 seconds and sets
+  `RUNEPAPER_RUNNING_EXE` to the running companion executable when available.
+- No arguments: stage a prebuilt update within 180 seconds without restarting
+  RunePaper. After success, RunePaper checks again. Report `RESTART_READY`
+  until the staged version is running. The follow-up check determines the
+  status; installation logs do not tell RunePaper whether it needs to restart.
+- `--restart-tray`: request the replacement tray after the user clicks
+  **Restart RunePaper**. For example, a managed installation can use
+  `systemctl --user restart --no-block papertoy-tray.service`. After the service
+  manager accepts the request, print `RESTART_QUEUED` on the first non-empty
+  stdout line and exit successfully. RunePaper waits for the service manager
+  to stop it. For a standalone launch, exit successfully without this line;
+  RunePaper quits and you can reopen it from the staged launcher. RunePaper
+  waits up to five seconds for the helper and stays open if it reports failure.
+
+RunePaper passes through `RUNEPAPER_RUNNING_SET` when the launcher sets it.
+
 ## Documentation
 
 - [Product specification](SPEC.md)

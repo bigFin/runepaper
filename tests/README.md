@@ -23,6 +23,19 @@ Vulkan ICD for the companion with `--vulkan-icd`. The app starts with an empty
 command, not an actual user sign-in. `--with-tray` also checks the status
 notifier icon in a private tray.
 
+To verify optional runtime updates without contacting an update server or
+restarting a live tray, use a mock updater on the same private Sway fixture:
+
+```sh
+python3 tests/updater-package.py --package "$desktop" --renderer "$renderer" \
+  --evidence "$new_updater_evidence_dir"
+```
+
+The fixture checks strict path discovery, the automatic check and header
+controls, continued wallpaper playback during installation, and the acknowledged,
+standalone, and failed restart handoffs. It does not use the host's updater
+or systemd service.
+
 To exercise the opt-in live desktop meter on the same package:
 
 ```sh

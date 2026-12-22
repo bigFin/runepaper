@@ -8,6 +8,7 @@ use crate::controller::{
 use crate::live_preview::{Document, Frame, Generation, Mode};
 use crate::render_preferences::{Policy, Store, Wallpaper};
 use crate::screensaver::ScreensaverState;
+use crate::updater::{self, Request as UpdateRequest, UpdateState};
 use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{
     AudioMode, AudioRecipe, AudioSettings, ConfirmedProfile, DisplayTarget, Engine, PipesJoints,
@@ -23,6 +24,7 @@ use std::{
         Arc,
         mpsc::{Sender, SyncSender},
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -268,6 +270,11 @@ pub struct Settings {
     pub profile_dir: PathBuf,
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
+    pub updater: Option<PathBuf>,
+    pub update_worker: Option<SyncSender<UpdateRequest>>,
+    pub(super) update_state: UpdateState,
+    pub(super) last_update_check: Option<Instant>,
+    pub(super) restart_notice: String,
     pub(crate) drop_starters: Option<Vec<String>>,
     pub(crate) drop_draft: DropDraft,
     pub(super) pipes: PipesDraft,
@@ -379,6 +386,99 @@ pub struct Settings {
     pub login_notice: String,
 }
 impl Settings {
+    pub fn maybe_check_updates(&mut self) -> bool {
+        self.updater.is_some()
+            && self.quiet == Quiet::Off
+            && !self.quiet_starting
+            && self
+                .last_update_check
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(30 * 60))
+            && self.request_update(UpdateRequest::Check)
+    }
+
+    fn request_update(&mut self, request: UpdateRequest) -> bool {
+        if self.updater.is_none()
+            || self.update_state.busy()
+            || (matches!(request, UpdateRequest::Install)
+                && !matches!(self.update_state, UpdateState::Available(_)))
+        {
+            return false;
+        }
+        self.restart_notice.clear();
+        if matches!(request, UpdateRequest::Check) {
+            self.last_update_check = Some(Instant::now());
+        }
+        self.update_state = if self
+            .update_worker
+            .as_ref()
+            .is_some_and(|worker| worker.try_send(request).is_ok())
+        {
+            match request {
+                UpdateRequest::Check => UpdateState::Checking,
+                UpdateRequest::Install => UpdateState::Updating,
+            }
+        } else {
+            UpdateState::Error("Updater worker is unavailable.".into())
+        };
+        true
+    }
+
+    pub fn update_finished(&mut self, request: UpdateRequest, state: UpdateState) {
+        if matches!(request, UpdateRequest::Check) || !matches!(state, UpdateState::Error(_)) {
+            self.last_update_check = Some(Instant::now());
+        }
+        self.update_state = state;
+    }
+
+    fn install_update(&mut self, _: &mut Tx) {
+        self.request_update(UpdateRequest::Install);
+    }
+
+    fn restart_for_update(&mut self, tx: &mut Tx) {
+        if self.request_update_restart() {
+            tx.quit();
+        }
+    }
+
+    // Return true only when a successful standalone handoff asks us to quit.
+    fn request_update_restart(&mut self) -> bool {
+        let Some(bin) = self.updater.as_deref() else {
+            return false;
+        };
+        if !matches!(self.update_state, UpdateState::RestartReady(_)) {
+            return false;
+        }
+        if self.editor.dirty() {
+            self.restart_notice = "You have unsaved shader edits. Save or discard them in the Code Editor before restarting.".into();
+            return false;
+        }
+        if self
+            .shared_draft
+            .iter()
+            .chain(self.monitor_drafts.values())
+            .any(|draft| draft.editor.dirty())
+        {
+            self.restart_notice = "You have unsaved shader edits in another wallpaper draft. Return to that draft and save or discard them before restarting.".into();
+            return false;
+        }
+        self.restart_notice.clear();
+        match updater::restart(bin) {
+            Ok(updater::Restart::Queued) => {
+                // Systemd owns shutdown now. Exiting can tear down the service
+                // cgroup before the queued restart is delivered.
+                self.update_state = UpdateState::Restarting;
+                false
+            }
+            Ok(updater::Restart::Standalone) => true,
+            Err(error) => {
+                let message = format!("Could not restart RunePaper: {error}");
+                self.restart_notice = message.clone();
+                self.update_state = UpdateState::Error(message);
+                false
+            }
+        }
+    }
+
     fn take_monitor_draft(&mut self) -> MonitorDraft {
         MonitorDraft {
             source_generation: std::mem::take(&mut self.source_generation),
@@ -2326,7 +2426,59 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             .press_on_return(),
         );
     }
-    window.child(toolbar.child(tabs).child(actions))
+    window.child(
+        toolbar
+            .child(tabs)
+            .child(actions.children(header_update(s, k))),
+    )
+}
+
+fn header_update(s: &Settings, k: &Kit) -> Option<El> {
+    s.updater.as_ref()?;
+    let (text, label, variant, busy, action): (_, String, _, _, fn(&mut Settings, &mut Tx)) =
+        match &s.update_state {
+            UpdateState::Available(summary) => (
+                "↓ Update",
+                available_update(summary),
+                ButtonVariant::Contrast,
+                false,
+                Settings::install_update,
+            ),
+            UpdateState::Updating => (
+                "↓ Updating…",
+                "Installing update…".into(),
+                ButtonVariant::Neutral,
+                true,
+                Settings::install_update,
+            ),
+            UpdateState::RestartReady(_) => (
+                "↻ Restart",
+                "Restart RunePaper to apply update".into(),
+                ButtonVariant::Contrast,
+                false,
+                Settings::restart_for_update,
+            ),
+            UpdateState::Restarting => (
+                "↻ Restarting…",
+                "Restarting RunePaper…".into(),
+                ButtonVariant::Neutral,
+                true,
+                Settings::restart_for_update,
+            ),
+            _ => return None,
+        };
+    Some(
+        Button::new(text)
+            .variant(variant)
+            .control_size(ControlSize::Small)
+            .disabled(busy)
+            .on_press_tx(action)
+            .build(k)
+            .key("header-update")
+            .label(label)
+            .busy(busy)
+            .press_on_return(),
+    )
 }
 
 const COMPACT_WIDTH: f32 = 520.;
@@ -2464,25 +2616,37 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     let mic = microphone_banner(s, k);
     let editor = crate::editor::banner(s, k);
     let quiet = quiet_banner(s, k);
+    let restart = (!s.restart_notice.is_empty()).then(|| {
+        banner_surface(k).key("restart-update-notice").child(
+            text(&s.restart_notice)
+                .wrap()
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .live_region(LiveRegion::Polite),
+        )
+    });
     shell(s, k, gutter, width, height)
         .children(
-            (quiet.is_some() || mic.is_some() || editor.is_some()).then(|| {
-                col()
-                    .w_full()
-                    .max_h(height * 0.42)
-                    .scroll(ScrollSpec::default())
-                    .child(
-                        col()
-                            .key("top-banners")
-                            .w_full()
-                            .px(gutter)
-                            .py(space::S2)
-                            .gap(space::S2)
-                            .children(quiet)
-                            .children(mic)
-                            .children(editor),
-                    )
-            }),
+            (quiet.is_some() || mic.is_some() || editor.is_some() || restart.is_some()).then(
+                || {
+                    col()
+                        .w_full()
+                        .max_h(height * 0.42)
+                        .scroll(ScrollSpec::default())
+                        .child(
+                            col()
+                                .key("top-banners")
+                                .w_full()
+                                .px(gutter)
+                                .py(space::S2)
+                                .gap(space::S2)
+                                .children(quiet)
+                                .children(mic)
+                                .children(editor)
+                                .children(restart),
+                        )
+                },
+            ),
         )
         .child(workspace.w_full().grow(1.).min_h(0.))
         .child(footer(s, k, gutter, width))
@@ -3163,6 +3327,64 @@ fn startup(s: &Settings, k: &Kit) -> El {
     )
 }
 
+fn available_update(summary: &str) -> String {
+    if summary.is_empty() {
+        "Update available".into()
+    } else {
+        format!("Update available: {summary}")
+    }
+}
+
+fn updates_card(s: &Settings, k: &Kit) -> Option<El> {
+    s.updater.as_ref()?;
+    let state = &s.update_state;
+    let status = match state {
+        UpdateState::Idle => "Not checked yet".into(),
+        UpdateState::Checking => "Checking for updates…".into(),
+        UpdateState::UpToDate => "Up to date".into(),
+        UpdateState::Available(summary) => available_update(summary),
+        UpdateState::Updating => "Installing update…".into(),
+        UpdateState::RestartReady(_) => {
+            "Update installed — restart RunePaper to use the new version".into()
+        }
+        UpdateState::Restarting => "Restarting RunePaper…".into(),
+        UpdateState::Error(message) => message.clone(),
+    };
+    let mut actions = row().gap(space::S2).flex_wrap().child(
+        compact_button(k, "Check for updates", |s, _| {
+            s.request_update(UpdateRequest::Check);
+        })
+        .disabled(state.busy()),
+    );
+    match state {
+        UpdateState::RestartReady(_) => {
+            actions = actions.child(compact_button(
+                k,
+                "Restart RunePaper",
+                Settings::restart_for_update,
+            ));
+        }
+        UpdateState::Available(_) => {
+            actions = actions.child(compact_button(
+                k,
+                "Install update",
+                Settings::install_update,
+            ));
+        }
+        _ => (),
+    }
+    Some(
+        section_card(k, "Updates")
+            .key("updates-card")
+            .child(caption(k, "Install prebuilt updates at runtime without rebuilding NixOS. Running wallpapers stay active until you restart."))
+            .child(text(&status).key("update-status").font(k.ty.body_medium).color(k.c.text_base).wrap().live_region(LiveRegion::Polite))
+            .children((s.quiet != Quiet::Off || s.quiet_starting).then(|| {
+                caption(k, "Automatic update checks are paused while Quiet mode is on or unavailable. You can still check manually.")
+            }))
+            .child(actions)
+    )
+}
+
 fn app_settings(s: &Settings, k: &Kit) -> El {
     let quiet = section_card(k, "Quiet Mode")
         .child(caption(k, "Quiet mode stops wallpaper rendering, audio capture, and automatic previews across RunePaper until you turn it off."))
@@ -3222,6 +3444,7 @@ fn app_settings(s: &Settings, k: &Kit) -> El {
         .w_full()
         .gap(space::S3)
         .child(quiet)
+        .children(updates_card(s, k))
         .child(startup(s, k))
         .child(screensaver)
         .child(folders)
@@ -3585,6 +3808,201 @@ mod tests {
         for _ in 0..30 {
             rt.frame(0.02);
         }
+    }
+
+    #[test]
+    fn updater_header_and_app_settings_follow_worker_state() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut rt = rune::Runtime::new(
+            Settings {
+                update_worker: Some(worker),
+                ..Default::default()
+            },
+            view,
+            (900., 800.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, "page:App Settings");
+        assert!(rt.find("header-update").is_none() && rt.find("updates-card").is_none());
+        rt.state.updater = Some("/external/runepaper-update".into());
+        for state in [
+            UpdateState::Idle,
+            UpdateState::Checking,
+            UpdateState::UpToDate,
+            UpdateState::Error("Offline".into()),
+        ] {
+            rt.state.update_state = state;
+            rt.invalidate();
+            rt.frame(0.);
+            assert!(rt.find("header-update").is_none() && rt.find("updates-card").is_some());
+            assert!(rt.find("Install update").is_none());
+            assert!(!rt.state.request_update(UpdateRequest::Install));
+            assert!(jobs.try_recv().is_err());
+        }
+        click(&mut rt, "Check for updates");
+        assert_eq!(rt.state.update_state, UpdateState::Checking);
+        click(&mut rt, "Check for updates");
+        assert!(matches!(jobs.try_recv(), Ok(UpdateRequest::Check)) && jobs.try_recv().is_err());
+        rt.state.update_finished(
+            UpdateRequest::Check,
+            UpdateState::Available("runepaper, paperdrop".into()),
+        );
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("Install update").is_some());
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Update available: runepaper, paperdrop")
+        );
+        click(&mut rt, "header-update");
+        assert_eq!(rt.state.update_state, UpdateState::Updating);
+        assert!(rt.find("Install update").is_none());
+        click(&mut rt, "header-update");
+        assert!(matches!(jobs.try_recv(), Ok(UpdateRequest::Install)) && jobs.try_recv().is_err());
+        rt.state.update_finished(
+            UpdateRequest::Install,
+            UpdateState::RestartReady("new version".into()),
+        );
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("header-update").is_some() && rt.find("Restart RunePaper").is_some());
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Restart RunePaper to apply update")
+        );
+        assert!(rt.find("Install update").is_none());
+        // A helper can disappear after discovery; stay open with a check retry.
+        click(&mut rt, "Restart RunePaper");
+        assert!(
+            rt.state
+                .restart_notice
+                .starts_with("Could not restart RunePaper:")
+        );
+        assert!(matches!(rt.state.update_state, UpdateState::Error(_)));
+        assert!(rt.find("Check for updates").is_some() && rt.find("Install update").is_none());
+    }
+
+    fn restart_fixture(root: &std::path::Path, script: &str) -> Settings {
+        Settings {
+            updater: Some(updater::mock(root, script)),
+            update_state: UpdateState::RestartReady(String::new()),
+            page: Page::AppSettings,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn queued_restart_waits_for_systemd_and_shows_restarting() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = restart_fixture(
+            root.path(),
+            r#"
+import ctypes, sys
+assert sys.argv[1:] == ['--restart-tray']
+sig = ctypes.c_int(-1)
+assert ctypes.CDLL(None).prctl(2, ctypes.byref(sig), 0, 0, 0) == 0 and sig.value == 0
+print('RESTART_QUEUED')
+"#,
+        );
+        assert!(
+            !s.request_update_restart(),
+            "systemd, not this callback, should stop the app"
+        );
+        assert_eq!(s.update_state, UpdateState::Restarting);
+        let mut rt = rune::Runtime::new(s, view, (900., 800.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Restarting RunePaper…")
+        );
+        assert!(rt.find("Install update").is_none() && rt.find("Restart RunePaper").is_none());
+        assert!(!rt.state.request_update_restart());
+    }
+
+    #[test]
+    fn standalone_restart_requests_graceful_quit_after_success() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = restart_fixture(
+            root.path(),
+            "import sys\nassert sys.argv[1:] == ['--restart-tray']\nprint('Standalone')",
+        );
+        assert!(s.request_update_restart());
+    }
+
+    #[test]
+    fn rejected_restart_stays_open_and_reports_error_even_with_a_queued_line() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = restart_fixture(
+            root.path(),
+            "import sys\nprint('RESTART_QUEUED')\nprint('service unavailable', file=sys.stderr)\nsys.exit(1)",
+        );
+        assert!(!s.request_update_restart());
+        assert_eq!(
+            s.update_state,
+            UpdateState::Error(
+                "Could not restart RunePaper: Updater failed: service unavailable".into()
+            )
+        );
+    }
+
+    #[test]
+    fn automatic_update_checks_respect_quiet_and_visibility_throttle() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            update_worker: Some(worker),
+            ..Default::default()
+        };
+        assert!(!s.maybe_check_updates());
+        s.updater = Some("/external/runepaper-update".into());
+        for quiet in [Quiet::On, Quiet::Unavailable] {
+            s.quiet = quiet;
+            assert!(!s.maybe_check_updates());
+        }
+        assert!(jobs.try_recv().is_err());
+        assert!(s.request_update(UpdateRequest::Check)); // explicit request in Quiet
+        assert!(matches!(jobs.try_recv(), Ok(UpdateRequest::Check)));
+        s.update_finished(UpdateRequest::Check, UpdateState::UpToDate);
+        s.quiet = Quiet::Off;
+        assert!(!s.maybe_check_updates());
+        s.last_update_check = Some(Instant::now() - Duration::from_secs(1801));
+        s.quiet_starting = true;
+        assert!(!s.maybe_check_updates());
+        s.quiet_starting = false;
+        assert!(s.maybe_check_updates());
+        assert!(!s.maybe_check_updates());
+        assert!(matches!(jobs.try_recv(), Ok(UpdateRequest::Check)) && jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn restart_actions_refuse_unsaved_shader_edits() {
+        let mut rt = rune::Runtime::new(
+            Settings {
+                updater: Some("/does-not-exist/runepaper-update".into()),
+                update_state: UpdateState::RestartReady(String::new()),
+                window_open: true,
+                ..Default::default()
+            },
+            view,
+            (900., 800.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        click(&mut rt, "New Shader");
+        rt.paste("// unsaved");
+        rt.frame(0.);
+        assert!(rt.state.editor.dirty());
+        click(&mut rt, "header-update");
+        assert!(rt.find("restart-update-notice").is_some());
+        assert!(rt.state.restart_notice.contains("unsaved shader edits"));
+        click(&mut rt, "page:App Settings");
+        click(&mut rt, "Restart RunePaper");
+        assert!(
+            rt.state.editor.dirty() && rt.state.restart_notice.contains("unsaved shader edits")
+        );
     }
 
     #[test]

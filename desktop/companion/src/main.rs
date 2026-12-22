@@ -33,6 +33,7 @@ mod shader_files;
 mod shader_preferences;
 mod shadertoy;
 mod tray;
+mod updater;
 mod validator;
 mod wire;
 
@@ -48,7 +49,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--updater PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -73,6 +74,7 @@ struct Options {
     renderer: PathBuf,
     pipes_renderer: Option<PathBuf>,
     drop_renderer: Option<PathBuf>,
+    updater: Option<PathBuf>,
     validator: Option<PathBuf>,
     output: Option<String>,
     dir: Option<PathBuf>,
@@ -87,6 +89,7 @@ fn parse_options(
     let mut validator = None;
     let mut pipes_renderer = None;
     let mut drop_renderer = None;
+    let mut updater = None;
     let mut output = None;
     let mut dir = None;
     let mut library = None;
@@ -116,6 +119,7 @@ fn parse_options(
             Some("--renderer") => renderer = value.into(),
             Some("--pipes-renderer" | "--pipes-engine") => pipes_renderer = Some(value.into()),
             Some("--drop-renderer") => drop_renderer = Some(value.into()),
+            Some("--updater") => updater = Some(value.into()),
             Some("--validator") if validator.is_some() => {
                 return Err("--validator may only be specified once".into());
             }
@@ -138,6 +142,7 @@ fn parse_options(
         renderer,
         pipes_renderer,
         drop_renderer,
+        updater,
         validator,
         output,
         dir,
@@ -152,12 +157,14 @@ fn quit(s: &mut Settings) {
     s.stop.store(true, Ordering::Release);
     s.manual_screensaver.shutdown();
     s.worker.take();
+    s.update_worker.take();
     s.validator.take();
     s.emblem.take();
     s.tray.take();
     if s.pipes_renderer.is_some()
         || s.drop_renderer.is_some()
         || s.meter_renderer.is_some()
+        || s.updater.is_some()
         || s.per_monitor
         || matches!(
             s.saved_wallpaper,
@@ -167,7 +174,7 @@ fn quit(s: &mut Settings) {
     {
         s.reset_preview();
         // Rune exits directly after this callback. Wait for the wallpaper,
-        // preview and catalog workers to reap their children, with one shared
+        // preview, catalog and updater workers to reap their children, with one shared
         // deadline. The channel closes when the last worker drops its token.
         if let Some(workers) = s.quit_workers.take() {
             let _ = workers.recv_timeout(std::time::Duration::from_secs(2));
@@ -200,6 +207,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         renderer,
         pipes_renderer,
         drop_renderer,
+        updater,
         validator,
         output,
         dir,
@@ -265,6 +273,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .map(|bin| (bin, transactions_alive.clone()));
     let validator_alive = transactions_alive.clone();
+    let updater = updater::discover(updater, env::var_os("RUNEPAPER_UPDATER"));
+    let (update_worker, update_requests) = updater
+        .clone()
+        .map(|bin| {
+            let (tx, rx) = sync_channel(1);
+            (tx, (bin, rx, transactions_alive.clone()))
+        })
+        .unzip();
     let manual_screensaver = owned.manual_screensaver();
     let live_meter = owned.meter_demand();
     let quiet = owned.quiet();
@@ -293,6 +309,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             pipes_renderer,
             pipes,
             drop_renderer,
+            updater,
+            update_worker,
             drop_draft: settings::DropDraft::with_output(
                 output
                     .clone()
@@ -354,7 +372,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     .release_gpu_when_closed()
     .on_visibility(|s, visible, tx| {
         s.set_meter_window_visible(visible);
-        tx.live_only();
+        if !visible || !s.maybe_check_updates() {
+            tx.live_only();
+        }
     })
     .on_close(|s, _| {
         s.lock_export.cancel();
@@ -416,6 +436,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             s.ready();
             topology.publish(s.outputs.iter().cloned());
             s.set_meter_window_visible(tx.window_visible());
+            if tx.window_visible() {
+                s.maybe_check_updates();
+            }
         });
     });
     let icon = tray::create(app.handle(), quiet, screensaver_enabled);
@@ -550,8 +573,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = std::thread::Builder::new()
         .name("papertoy-library".into())
         .spawn(move || catalog::watch(roots, catalog_rx, ui))?;
+    let updater = update_requests.and_then(|(bin, requests, alive)| {
+        let stopping = stop.clone();
+        let updates = app.handle();
+        match std::thread::Builder::new()
+            .name("runepaper-updater".into())
+            .spawn(move || {
+                let _alive = alive;
+                while !stopping.load(Ordering::Acquire) {
+                    let request = match requests.recv_timeout(std::time::Duration::from_millis(100))
+                    {
+                        Ok(request) => request,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => break,
+                    };
+                    let state = updater::perform(&bin, request, &stopping);
+                    if !stopping.load(Ordering::Acquire) {
+                        updates.update(move |s, _| s.update_finished(request, state));
+                    }
+                }
+            }) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                app.handle().update(move |s, _| {
+                    s.update_finished(
+                        updater::Request::Check,
+                        updater::UpdateState::Error(format!(
+                            "Could not start updater worker: {error}"
+                        )),
+                    );
+                });
+                None
+            }
+        }
+    });
     let result = app.try_run().map_err(io::Error::other);
     stop.store(true, Ordering::Release);
+    if let Some(worker) = updater {
+        worker.join().map_err(|_| "updater worker panicked")?;
+    }
     if let Some(worker) = drop_catalog {
         worker
             .join()
@@ -584,6 +644,21 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn updater_cli_is_optional_last_wins_and_requires_a_value() {
+        let parse = |args: &[&str]| parse_options(args.iter().map(std::ffi::OsString::from));
+        assert!(parse(&[]).unwrap().unwrap().updater.is_none());
+        assert!(parse(&["--updater"]).is_err());
+        assert!(parse(&["--updater", ""]).is_err());
+        assert_eq!(
+            parse(&["--updater", "/old", "--updater", "/with spaces/helper"])
+                .unwrap()
+                .unwrap()
+                .updater,
+            Some("/with spaces/helper".into())
+        );
+    }
 
     #[test]
     fn drop_discovery_honors_empty_environment_and_cli_precedence() {
