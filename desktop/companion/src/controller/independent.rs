@@ -51,6 +51,7 @@ pub(super) struct Change {
 }
 
 struct Prepared {
+    startup: Option<wire::PreparedStart>,
     profile: ConfirmedProfile,
     payload: Option<Vec<u8>>,
     plan: ApplyPlan,
@@ -327,6 +328,7 @@ impl Controller {
             }
         };
         Ok(Prepared {
+            startup: None,
             profile,
             payload,
             plan,
@@ -341,7 +343,10 @@ impl Controller {
         generation: u64,
     ) -> Result<Option<Slot>, String> {
         let Prepared {
-            profile, payload, ..
+            profile,
+            payload,
+            startup,
+            ..
         } = prepared;
         // A read-only inspection can adopt a peer's saved record without
         // changing our children. Do not infer capture ownership from that
@@ -366,14 +371,23 @@ impl Controller {
         };
         let renderer = match &profile.engine {
             Engine::PaperToy { .. } => {
-                let (r, status) = Renderer::start(
-                    &self.bin,
-                    &self.runtime,
-                    &profile,
-                    payload.as_ref().unwrap(),
-                    self.stop.clone(),
-                    &mut guard,
-                )
+                let (r, status) = match startup {
+                    Some(staged) => Renderer::start_prepared(
+                        &self.bin,
+                        &profile,
+                        staged,
+                        self.stop.clone(),
+                        &mut guard,
+                    ),
+                    None => Renderer::start(
+                        &self.bin,
+                        &self.runtime,
+                        &profile,
+                        payload.as_ref().unwrap(),
+                        self.stop.clone(),
+                        &mut guard,
+                    ),
+                }
                 .map_err(|e| e.to_string())?;
                 match status {
                     wire::READY | wire::READY_PARAMS | wire::READY_PARAMS_METER => {
@@ -487,8 +501,10 @@ impl Controller {
         id: u64,
         submission: Submission,
         emit: &mut dyn FnMut(Report),
+        quiet_exit: &mut Option<u64>,
     ) -> Result<String, String> {
-        self.check_quiet_transaction()?;
+        let from_quiet = quiet_exit.is_some();
+        self.check_apply_policy(*quiet_exit)?;
         let (mut c, confirmed) = match submission {
             Submission::Request(c) | Submission::Retry(c) => (c, false),
             Submission::Confirmed(c) => (c, true),
@@ -514,6 +530,7 @@ impl Controller {
         let mut skipped = Vec::new();
         let mut requested = BTreeSet::new();
         let mut resume_disconnected = BTreeSet::new();
+        let mut microphone = None;
         for (key, assignment) in assignments {
             if change.authorized_only
                 && (!self.authorized_connectors.contains(key)
@@ -554,6 +571,11 @@ impl Controller {
                 if !c.restore
                     && (target || (changed && assignment.engine.audio_mode() != AudioMode::Off))
                 {
+                    if from_quiet {
+                        return Err(format!(
+                            "Display {key} is not connected. Reconnect it and choose Apply again."
+                        ));
+                    }
                     let message = Self::waiting_message(&launch.selected_output);
                     c.independent = Some(change);
                     self.waiting = Some(c);
@@ -574,12 +596,16 @@ impl Controller {
                 && p.plan == ApplyPlan::StartOrReplace
                 && !confirmed
             {
-                c.profile = p.profile;
-                c.independent = Some(change);
-                self.microphone_prompt = Some((id, c));
-                return Err(
-                    "Open Settings to confirm microphone capture for this wallpaper.".into(),
-                );
+                if from_quiet {
+                    microphone = Some(p.profile.clone());
+                } else {
+                    c.profile = p.profile;
+                    c.independent = Some(change);
+                    self.microphone_prompt = Some((id, c));
+                    return Err(
+                        "Open Settings to confirm microphone capture for this wallpaper.".into(),
+                    );
+                }
             }
             requested.insert(key.clone());
             prepared.push((key.clone(), p));
@@ -588,6 +614,47 @@ impl Controller {
         // owner with a muted renderer must reap its capture before that point.
         prepared.sort_by_key(|(_, p)| p.profile.engine.audio_mode() != AudioMode::Off);
         let stop = SaveStop::default();
+        if from_quiet {
+            let preflight = (|| {
+                for (_, p) in &mut prepared {
+                    if p.plan == ApplyPlan::StartOrReplace
+                        && let Some(bytes) = &p.payload
+                    {
+                        p.startup = Some(
+                            Renderer::prepare_start(&self.runtime, &p.profile, bytes)
+                                .map_err(|e| format!("Cannot stage wallpaper for startup: {e}"))?,
+                        );
+                    }
+                    if let Ok(settings) = crate::drop::settings(&p.profile.engine)
+                        && crate::drop::has_external_presets(settings)
+                    {
+                        self.check_drop_presets(settings, id, emit, &stop, *quiet_exit)?;
+                    }
+                }
+                if if microphone.is_some() {
+                    stop.take(true).is_some()
+                } else {
+                    stop.requested()
+                } {
+                    return Err(
+                        "Monitor wallpaper Apply cancelled before exiting Quiet mode.".into(),
+                    );
+                }
+                self.begin_prepared_apply(quiet_exit)
+            })();
+            if let Err(error) = preflight {
+                stop.take(true);
+                return Err(error);
+            }
+            if let Some(profile) = microphone {
+                c.profile = profile;
+                c.independent = Some(change);
+                self.microphone_prompt = Some((id, c));
+                return Err(
+                    "Open Settings to confirm microphone capture for this wallpaper.".into(),
+                );
+            }
+        }
         let mut progress = self.status_report(id, "Preparing monitor wallpapers…".into(), false);
         progress.save_progress = true;
         progress.save_stop = Some(stop.clone());
@@ -632,11 +699,12 @@ impl Controller {
                 }
                 match p.plan {
                     ApplyPlan::StartOrReplace => {
-                        if let Some(settings) = crate::drop::settings(&p.profile.engine)
-                            .ok()
-                            .filter(|s| crate::drop::has_external_presets(s))
+                        if !from_quiet
+                            && let Some(settings) = crate::drop::settings(&p.profile.engine)
+                                .ok()
+                                .filter(|s| crate::drop::has_external_presets(s))
                         {
-                            self.check_drop_presets(settings, id, emit, &stop)?;
+                            self.check_drop_presets(settings, id, emit, &stop, None)?;
                         }
                         if let Some(old) = self.remove_slot(&key) {
                             replaced.insert(key.clone(), old);

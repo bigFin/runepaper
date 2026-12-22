@@ -86,7 +86,7 @@ fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
 struct PendingApply {
     token: Arc<AtomicBool>,
     generation: u64,
-    quiet_epoch: u64,
+    quiet_intent: Option<(crate::controller::Quiet, u64)>,
 }
 
 #[derive(Default)]
@@ -146,7 +146,7 @@ fn apply(s: &mut Settings) {
         s.community.pending = Some(PendingApply {
             token,
             generation: s.generation,
-            quiet_epoch: s.quiet_epoch,
+            quiet_intent: s.apply_intent(),
         });
         s.community.notice = "Validating before applying…".into();
     } else {
@@ -164,7 +164,7 @@ pub fn validated(s: &mut Settings, token: Arc<AtomicBool>, result: Result<(), St
     if s.page != Page::Wallpaper
         || s.workspace != Workspace::Community
         || pending.generation != s.generation
-        || pending.quiet_epoch != s.quiet_epoch
+        || pending.quiet_intent != s.apply_intent()
     {
         s.community.cancel_apply();
         return;
@@ -269,6 +269,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
             detail = detail.child(note(&s.preview_notice));
         }
         let blocked = s.import_apply_blocked();
+        let intent = s.apply_intent();
         detail = detail
             .child(
                 row()
@@ -283,10 +284,14 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                             .press_on_return(),
                     )
                     .child(
-                        Button::new("Save & Apply")
+                        Button::new(s.save_apply_label())
                             .variant(ButtonVariant::Contrast)
                             .disabled(b.pending.is_some() || blocked.is_some())
-                            .on_press(apply)
+                            .on_press(move |s: &mut Settings| {
+                                if s.apply_intent() == intent {
+                                    apply(s);
+                                }
+                            })
                             .build(k)
                             .key("Save & Apply")
                             .press_on_return(),
@@ -520,7 +525,7 @@ mod tests {
             s.live_generation.as_ref().unwrap().document,
             Document::Community("DriftField")
         );
-        s.quiet = Quiet::On;
+        s.quiet = Quiet::Unavailable;
         apply(&mut s);
         assert!(s.community.notice.contains("Quiet"));
         s.quiet = Quiet::Off;
@@ -550,12 +555,12 @@ mod tests {
         s.quiet = Quiet::On;
         validated(&mut s, token, Ok(()));
         assert!(!s.library.exists() && jobs.try_recv().is_err());
-        s.quiet = Quiet::Off;
         let token = validate(&mut s);
         validated(&mut s, token, Ok(()));
-        let Job(_, Action::Apply(ShaderSource::Imported(path, digest), ..), _) =
-            jobs.try_recv().unwrap()
-        else {
+        let Job(_, Action::ExitQuietThen(inner), _) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        let Action::Apply(ShaderSource::Imported(path, digest), ..) = *inner else {
             panic!()
         };
         assert_eq!(s.workspace, Workspace::Local);

@@ -67,8 +67,8 @@ impl Browser {
     pub(super) fn pause_validation(&mut self) {
         if let Some(token) = self.validation.take() {
             token.store(true, Ordering::Release);
-            // Preserve the selected result. Returning to Wallpaper can validate
-            // it again, but a reply from the old request can no longer match.
+            // Keep the selected result for fresh validation. Replies from the
+            // old page or Quiet epoch can no longer match.
             self.validation = Some(Arc::new(AtomicBool::new(false)));
             self.submitted_validation = false;
         }
@@ -453,16 +453,25 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
             detail = detail.child(note(&s.preview_notice))
         }
         if card.artifact.is_some() {
+            let intent = s.apply_intent();
             detail = detail.child(
                 line()
                     .child(action("Save to Library", b.validated.is_none(), |s| {
                         save(s, false)
                     }))
-                    .child(action(
-                        "Save & Apply",
-                        b.validated.is_none() || s.import_apply_blocked().is_some(),
-                        |s| save(s, true),
-                    )),
+                    .child(
+                        Button::new(s.save_apply_label())
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(b.validated.is_none() || s.import_apply_blocked().is_some())
+                            .on_press(move |s: &mut Settings| {
+                                if s.apply_intent() == intent {
+                                    save(s, true);
+                                }
+                            })
+                            .build(k)
+                            .key("Save & Apply")
+                            .press_on_return(),
+                    ),
             );
             if let Some(reason) = s.import_apply_blocked() {
                 detail = detail.child(note(reason))
@@ -817,11 +826,11 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&same, s.live_generation.as_ref().unwrap()));
         assert!(jobs.try_recv().is_err() && s.playback == Playback::Running && !s.library.exists());
-        s.quiet = Quiet::On;
+        s.quiet = Quiet::Unavailable;
         s.playback = Playback::Paused;
         save(&mut s, true);
         assert!(!s.library.exists() && jobs.try_recv().is_err());
-        s.quiet = Quiet::Off;
+        s.quiet = Quiet::On;
         save(&mut s, false);
         assert!(jobs.try_recv().is_err() && s.draft.is_none());
         assert_eq!(
@@ -829,15 +838,58 @@ mod tests {
             source.as_ref()
         );
         save(&mut s, true);
-        let Job(_, Action::Apply(ShaderSource::Imported(path, expected), ..), _) =
-            jobs.try_recv().unwrap()
-        else {
+        let Job(_, Action::ExitQuietThen(inner), _) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        let Action::Apply(ShaderSource::Imported(path, expected), ..) = *inner else {
             panic!()
         };
         assert_eq!(path, s.library.join("Storm - abc123-2.glsl"));
         assert_eq!(s.selected(), Some(&path));
         assert_eq!(expected, digest);
         assert_eq!(fs::read(path).unwrap(), source.as_ref());
+    }
+
+    #[test]
+    fn late_success_cannot_validate_across_a_quiet_cycle() {
+        use crate::controller::Report;
+
+        let (tx, rx) = sync_channel(1);
+        let mut s = Settings {
+            validator: Some(tx),
+            quiet: Quiet::On,
+            quiet_epoch: 1,
+            ..Default::default()
+        };
+        s.switch_workspace(Workspace::Shadertoy);
+        select(&mut s, fixture());
+        let Request::Import(_, stale) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let mut tokens = Vec::new();
+        for (quiet, quiet_epoch) in [(Quiet::Off, 2), (Quiet::On, 3)] {
+            s.report(Report {
+                quiet,
+                quiet_epoch,
+                quiet_event: true,
+                ..Default::default()
+            });
+            s.sync_live_preview();
+            let Request::Import(_, token) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            tokens.push(token);
+        }
+        let fresh = tokens.pop().unwrap();
+        for stale in [stale, tokens.pop().unwrap()] {
+            assert!(stale.load(Ordering::Acquire));
+            s.shadertoy.validated(stale, Ok(()));
+        }
+        assert!(s.shadertoy.validated.is_none() && s.shadertoy.preview().is_none());
+        assert!(!fresh.load(Ordering::Acquire));
+        s.shadertoy.validated(fresh, Ok(()));
+        assert!(s.shadertoy.validated.is_some());
+        assert!(s.live_generation.is_none());
     }
 
     #[test]

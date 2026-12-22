@@ -873,11 +873,37 @@ impl Settings {
     }
 
     fn send_wallpaper(&mut self, action: Action) {
-        self.send(if self.per_monitor {
+        self.send_gui_apply(if self.per_monitor {
             Action::PerMonitor(Box::new(action))
         } else {
             action
         });
+    }
+
+    pub(super) fn apply_intent(&self) -> Option<(Quiet, u64)> {
+        (self.quiet != Quiet::Unavailable && !self.quiet_starting)
+            .then_some((self.quiet, self.quiet_epoch))
+    }
+
+    pub(super) fn save_apply_label(&self) -> &'static str {
+        if self.quiet == Quiet::On {
+            "Save & Apply (exit Quiet)"
+        } else {
+            "Save & Apply"
+        }
+    }
+
+    fn send_gui_apply(&mut self, action: Action) {
+        if self.apply_pending() || self.microphone_prompt.is_some() {
+            return;
+        }
+        match self.apply_intent() {
+            Some((Quiet::On, _)) if action.can_exit_quiet() => {
+                self.send(Action::ExitQuietThen(Box::new(action)))
+            }
+            Some((Quiet::Off, _)) => self.send(action),
+            _ => (),
+        }
     }
     pub(super) fn switch_page(&mut self, next: Page) {
         if self.page != next {
@@ -942,8 +968,10 @@ impl Settings {
             Some("Return to Wallpaper before applying.")
         } else if self.editor.open && self.editor.dirty() {
             Some("Save or discard your Local edits before applying.")
-        } else if self.quiet.blocks_playback() || self.quiet_starting {
-            Some("Turn Quiet mode off to apply.")
+        } else if self.quiet == Quiet::Unavailable {
+            Some("Quiet mode status is unavailable. Check the profile directory before applying.")
+        } else if self.quiet_starting {
+            Some("Wait for Quiet mode to finish turning on.")
         } else if self.microphone_prompt.is_some() {
             Some("Confirm or cancel the microphone request first.")
         } else if self.apply_pending() {
@@ -1523,8 +1551,9 @@ impl Settings {
     }
     fn can_resume_from_quiet(&self) -> bool {
         self.quiet == Quiet::On
-            && self.playback == Playback::Paused
+            && self.playback != Playback::Running
             && self.has_saved_wallpaper
+            && !self.quiet_starting
             && !self.playback_switch_disabled()
     }
     pub fn toggle_screensaver_enabled(&mut self) {
@@ -1535,15 +1564,17 @@ impl Settings {
         }
     }
     pub fn start_screensaver_now(&mut self) {
+        if self.quiet.blocks_playback() || self.quiet_starting {
+            self.manual_screensaver_notice = crate::screensaver::MANUAL_QUIET_NOTICE.into();
+            return;
+        }
         // Rune remembers its initial output list even in tray-only mode, but
         // it does not call on_displays until that list changes.
         let displays = rune::displays();
         if !displays.is_empty() {
             crate::displays::discover(&displays).install(self);
         }
-        self.manual_screensaver_notice = if self.quiet.blocks_playback() {
-            crate::screensaver::MANUAL_QUIET_NOTICE.into()
-        } else if self.worker.as_ref().is_some_and(|worker| {
+        self.manual_screensaver_notice = if self.worker.as_ref().is_some_and(|worker| {
             worker
                 .try_send(Job(
                     self.generation,
@@ -1588,30 +1619,25 @@ impl Settings {
             // The blocking operation already settled. Queue the click behind its reply.
             late_stop = true;
         }
-        let is_shader_apply = matches!(action, Action::Apply(..))
-            || matches!(&action, Action::PerMonitor(inner) if matches!(**inner, Action::Apply(..)));
-        let is_apply = is_shader_apply
-            || matches!(
-                action,
-                Action::ApplyPipes(_)
-                    | Action::ApplyDrop(_)
-                    | Action::PerMonitor(_)
-                    | Action::RemoveAssignment(_)
-                    | Action::MoveAudio(_)
-                    | Action::CopyShared
-            );
+        let apply_action = match &action {
+            Action::ExitQuietThen(inner) => inner.as_ref(),
+            _ => &action,
+        };
+        let exit_quiet = matches!(action, Action::ExitQuietThen(_));
+        let is_apply = apply_action.is_apply_submission();
+        let is_shader_apply = matches!(apply_action, Action::Apply(..))
+            || matches!(apply_action, Action::PerMonitor(inner) if matches!(**inner, Action::Apply(..)));
         if (matches!(action, Action::ResumeFromQuiet) && !self.can_resume_from_quiet())
+            || (exit_quiet
+                && (!apply_action.can_exit_quiet()
+                    || self.quiet != Quiet::On
+                    || self.quiet_starting))
             || (self.pending() && !late_stop && !(is_apply && !self.apply_pending()))
             || (self.quiet.blocks_playback()
-                && (is_apply
+                && ((is_apply && !exit_quiet)
                     || matches!(
                         action,
-                        Action::Apply(..)
-                            | Action::ApplyPipes(_)
-                            | Action::ApplyDrop(_)
-                            | Action::Resume
-                            | Action::Retry
-                            | Action::ConfirmMicrophone(_)
+                        Action::Resume | Action::Retry | Action::ConfirmMicrophone(_)
                     )))
         {
             return;
@@ -1638,12 +1664,13 @@ impl Settings {
             Action::SetQuiet(true) => "Turning on Quiet mode…",
             Action::SetQuiet(false) => "Turning off Quiet mode…",
             Action::ResumeFromQuiet => "Turning off Quiet mode and resuming wallpaper…",
+            Action::ExitQuietThen(_) => "Turning off Quiet mode and applying wallpaper…",
             Action::Retry => "Retrying…",
             Action::CancelMicrophone => "Cancelling microphone request…",
             Action::ConfirmMicrophone(_) => "Microphone capture requested. Waiting for renderer…",
             _ => "Waiting for renderer…",
         };
-        let monitor_submission = self.monitor_submission(&action);
+        let monitor_submission = self.monitor_submission(apply_action);
         let preserved_meter = self.meter_renderer.filter(|_| {
             self.audio_output
                 .as_deref()
@@ -1731,6 +1758,8 @@ impl Settings {
         let quiet_changed = self.quiet_epoch != r.quiet_epoch;
         if quiet_changed {
             self.community.cancel_apply();
+            self.common_import.cancel_apply();
+            self.shadertoy.pause_validation();
             self.manual_screensaver_notice.clear();
         }
         self.retry = r.retry;
@@ -1978,7 +2007,7 @@ impl Settings {
         }
     }
     pub(super) fn apply(&mut self, _: &mut Tx) {
-        if self.page != Page::Wallpaper || self.folders.open {
+        if self.page != Page::Wallpaper || self.folders.open || self.apply_intent().is_none() {
             return;
         }
         if self.workspace == Workspace::Drop {
@@ -1995,6 +2024,25 @@ impl Settings {
             self.apply_draft(None);
         }
     }
+    fn local_apply_ready(&self) -> bool {
+        (self.available().is_some() || self.confirmed_shader.is_some())
+            && self.output.as_ref().is_some_and(|output| match output {
+                DisplayTarget::All => true,
+                DisplayTarget::Named(name) => crate::wire::valid_output(name),
+            })
+            && !(self.editor.open && self.editor.dirty())
+            && self.brightness.percent().is_ok()
+            && self.display_draft.preferences().is_ok()
+            && self
+                .override_drafts
+                .values()
+                .all(|draft| draft.preferences().is_ok())
+            && self.render_preferences.error().is_none()
+            && (!self.supports_wallpaper_audio
+                || self
+                    .preview_draft(self.selected().map(PathBuf::as_path))
+                    .is_ok())
+    }
     pub(super) fn effective_render(
         &self,
         defaults: RenderPreferences,
@@ -2010,7 +2058,7 @@ impl Settings {
 
     pub(crate) fn apply_draft(&mut self, imported: Option<(PathBuf, blake3::Hash)>) {
         // Bootstrap must observe the saved revision before any draft is submitted.
-        if self.apply_pending() || self.microphone_prompt.is_some() || self.quiet.blocks_playback()
+        if self.apply_pending() || self.microphone_prompt.is_some() || self.apply_intent().is_none()
         {
             return;
         }
@@ -2355,15 +2403,18 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         // One shared control stays mounted and focused while the worker replies.
         // Bind the intent that was actually presented, not the Quiet state
         // at callback time: a stale ordinary Resume must never exit Quiet.
-        let action: fn(&mut Settings, &mut Tx) = match (s.playback, s.quiet) {
-            (Playback::Running, _) => |s, _| s.send(Action::Pause),
-            (Playback::Paused, Quiet::On) => |s, _| s.send(Action::ResumeFromQuiet),
-            _ => |s, _| s.send(Action::Resume),
-        };
+        let (playback, quiet, epoch) = (s.playback, s.quiet, s.quiet_epoch);
         let control = Button::new(label)
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Large)
-            .on_press_tx(action)
+            .on_press_tx(move |s: &mut Settings, _| match (playback, quiet) {
+                (Playback::Running, _) => s.send(Action::Pause),
+                (Playback::Paused, Quiet::On) if s.quiet_epoch == epoch => {
+                    s.send(Action::ResumeFromQuiet);
+                }
+                (Playback::Paused, Quiet::On) => (),
+                _ => s.send(Action::Resume),
+            })
             .build(k)
             .press_on_return()
             .key("playback")
@@ -2401,12 +2452,20 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             Workspace::Local | Workspace::Pipes | Workspace::Drop
         )
     {
+        let intent = s.apply_intent();
+        let suffix = if s.quiet == Quiet::On {
+            " (exit Quiet)"
+        } else {
+            ""
+        };
         actions = actions.child(
             Button::new(&if s.per_monitor {
                 format!(
-                    "Apply to {}",
+                    "Apply to {}{suffix}",
                     s.output.as_ref().map_or("monitor", DisplayTarget::label)
                 )
+            } else if s.quiet == Quiet::On {
+                "Apply (exit Quiet)".into()
             } else {
                 "Apply wallpaper".into()
             })
@@ -2414,13 +2473,18 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             .control_size(ControlSize::Large)
             .disabled(
                 s.apply_pending()
-                    || s.quiet.blocks_playback()
-                    || (s.workspace == Workspace::Drop && s.drop_draft.profile().is_err())
-                    || (s.workspace == Workspace::Local
-                        && s.available().is_none()
-                        && s.confirmed_shader.is_none()),
+                    || intent.is_none()
+                    || match s.workspace {
+                        Workspace::Drop => s.drop_draft.profile().is_err(),
+                        Workspace::Pipes => s.pipes.profile().is_err(),
+                        _ => !s.local_apply_ready(),
+                    },
             )
-            .on_press_tx(Settings::apply)
+            .on_press_tx(move |s: &mut Settings, tx| {
+                if intent.is_some() && s.apply_intent() == intent {
+                    s.apply(tx);
+                }
+            })
             .build(k)
             .key("Apply wallpaper")
             .press_on_return(),
@@ -2680,6 +2744,7 @@ const QUIET_PAUSED: &str = "Wallpaper playback, audio capture, and automatic pre
 const QUIET_RECOVERY: &str = "Wallpaper playback, audio capture, and automatic previews are blocked. Check that your profile directory and Quiet mode file are private and readable.";
 
 fn quiet_banner(s: &Settings, k: &Kit) -> Option<El> {
+    let epoch = s.quiet_epoch;
     let (title, explanation) = match s.quiet {
         Quiet::Off => return None,
         Quiet::On => ("Quiet mode is on", QUIET_PAUSED),
@@ -2703,9 +2768,11 @@ fn quiet_banner(s: &Settings, k: &Kit) -> Option<El> {
                         .disabled(s.playback_switch_disabled()),
                     )
                     .children(
-                        (s.playback == Playback::Paused && s.has_saved_wallpaper).then(|| {
-                            compact_button(k, "Turn off Quiet mode & Resume", |s, _| {
-                                s.send(Action::ResumeFromQuiet)
+                        (s.playback != Playback::Running && s.has_saved_wallpaper).then(|| {
+                            compact_button(k, "Turn off Quiet mode & Resume", move |s, _| {
+                                if s.quiet_epoch == epoch {
+                                    s.send(Action::ResumeFromQuiet);
+                                }
                             })
                             .key("quiet-banner-resume")
                             .disabled(!s.can_resume_from_quiet())
@@ -3236,7 +3303,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
     library
 }
 
-fn compact_button(k: &Kit, label: &str, act: fn(&mut Settings, &mut Tx)) -> El {
+fn compact_button(k: &Kit, label: &str, act: impl Fn(&mut Settings, &mut Tx) + 'static) -> El {
     Button::new(label)
         .variant(ButtonVariant::Neutral)
         .on_press_tx(act)
@@ -3950,6 +4017,23 @@ print('RESTART_QUEUED')
     }
 
     #[test]
+    fn manual_screensaver_cannot_queue_while_quiet_is_starting() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            worker: Some(worker),
+            quiet_starting: true,
+            ..Default::default()
+        };
+        assert_eq!(s.quiet, Quiet::Off);
+        s.start_screensaver_now();
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(
+            s.manual_screensaver_notice,
+            crate::screensaver::MANUAL_QUIET_NOTICE
+        );
+    }
+
+    #[test]
     fn automatic_update_checks_respect_quiet_and_visibility_throttle() {
         let (worker, jobs) = std::sync::mpsc::sync_channel(1);
         let mut s = Settings {
@@ -4077,10 +4161,11 @@ print('RESTART_QUEUED')
 
     #[test]
     fn quiet_banner_and_toolbar_send_only_the_explicit_resume_override() {
-        for (control, override_quiet) in [
-            ("quiet-banner-off", false),
-            ("quiet-banner-resume", true),
-            ("playback", true),
+        for (control, playback, override_quiet) in [
+            ("quiet-banner-off", Playback::Paused, false),
+            ("quiet-banner-resume", Playback::Paused, true),
+            ("quiet-banner-resume", Playback::Idle, true),
+            ("playback", Playback::Paused, true),
         ] {
             let (worker, jobs) = std::sync::mpsc::sync_channel(2);
             let s = Settings {
@@ -4088,7 +4173,7 @@ print('RESTART_QUEUED')
                 generation: 7,
                 quiet_epoch: 3,
                 quiet: Quiet::On,
-                playback: Playback::Paused,
+                playback,
                 has_saved_wallpaper: true,
                 ..Default::default()
             };
@@ -5364,7 +5449,16 @@ print('RESTART_QUEUED')
         assert!(s.previews_suppressed());
         s.send(Action::Resume);
         s.send(Action::Retry);
-        s.apply(&mut Tx::default());
+        s.send(Action::Apply(
+            ShaderSource::Library("/A.glsl".into()),
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            Default::default(),
+            100,
+        ));
         assert!(jobs.try_recv().is_err());
         s.toggle_quiet();
         assert!(matches!(
@@ -5721,8 +5815,13 @@ print('RESTART_QUEUED')
     }
 
     #[test]
-    fn paused_toolbar_offers_resume_and_apply_of_a_new_draft_unless_quiet() {
-        for quiet in [Quiet::On, Quiet::Off] {
+    fn paused_toolbar_offers_explicit_apply_unless_quiet_is_unavailable_or_starting() {
+        for (quiet, quiet_starting) in [
+            (Quiet::On, false),
+            (Quiet::Off, false),
+            (Quiet::Unavailable, false),
+            (Quiet::On, true),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let new_shader = PathBuf::from("/new.glsl");
@@ -5738,6 +5837,8 @@ print('RESTART_QUEUED')
                 ),
                 audio: AudioMode::Microphone,
                 quiet,
+                quiet_starting,
+                quiet_epoch: 3,
                 listing: Arc::new(Listing {
                     files: vec![new_shader.clone()],
                     ..Default::default()
@@ -5750,13 +5851,21 @@ print('RESTART_QUEUED')
             rt.frame(0.);
             assert!(rt.find("playback").is_some());
             click(&mut rt, "Apply wallpaper");
-            if quiet == Quiet::On {
-                rt.state.apply_draft(None);
+            if quiet == Quiet::Unavailable || quiet_starting {
+                rt.state.apply(&mut Tx::default());
                 assert!(rx.try_recv().is_err());
             } else {
-                assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(
-                    ShaderSource::Library(path), _, _, AudioMode::SystemPlayback, ..), 0
-                )) if path == new_shader));
+                let Job(2, action, 3) = rx.try_recv().unwrap() else {
+                    panic!("wrong request")
+                };
+                let action = match (quiet, action) {
+                    (Quiet::On, Action::ExitQuietThen(inner)) => *inner,
+                    (Quiet::Off, action) => action,
+                    _ => panic!("expected explicit Quiet override"),
+                };
+                assert!(
+                    matches!(action, Action::Apply(ShaderSource::Library(path), _, _, AudioMode::SystemPlayback, ..) if path == new_shader)
+                );
             }
         }
     }

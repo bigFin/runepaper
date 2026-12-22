@@ -486,12 +486,20 @@ pub(super) fn wallpaper_targets(s: &Settings, k: &Kit) -> El {
                 .children((s.audio_output.as_ref() == Some(output)).then(|| caption("Audio"))),
         );
     }
-    let busy = s.apply_pending() || s.microphone_prompt.is_some() || s.quiet.blocks_playback();
+    let intent = s.apply_intent();
+    let busy = s.apply_pending()
+        || s.microphone_prompt.is_some()
+        || s.quiet.blocks_playback()
+        || intent.is_none();
     if matches!(saved, Some(WallpaperProfile::Shared(_))) {
         panel = panel.child(
             Button::new("Copy shared to all monitors")
                 .disabled(busy || s.outputs.is_empty())
-                .on_press_tx(|s: &mut Settings, _| s.send(crate::controller::Action::CopyShared))
+                .on_press_tx(move |s: &mut Settings, _| {
+                    if intent == s.apply_intent() {
+                        s.send(crate::controller::Action::CopyShared);
+                    }
+                })
                 .build(k),
         );
     }
@@ -506,7 +514,9 @@ pub(super) fn wallpaper_targets(s: &Settings, k: &Kit) -> El {
                 Button::new("Remove assignment")
                     .disabled(busy || count <= 1)
                     .on_press_tx(move |s: &mut Settings, _| {
-                        s.send(crate::controller::Action::RemoveAssignment(output.clone()))
+                        if intent == s.apply_intent() {
+                            s.send(crate::controller::Action::RemoveAssignment(output.clone()));
+                        }
                     })
                     .build(k),
             );
@@ -525,7 +535,9 @@ pub(super) fn wallpaper_targets(s: &Settings, k: &Kit) -> El {
                     Button::new("Move audio here")
                         .disabled(busy)
                         .on_press_tx(move |s: &mut Settings, _| {
-                            s.send(crate::controller::Action::MoveAudio(output.clone()))
+                            if intent == s.apply_intent() {
+                                s.send(crate::controller::Action::MoveAudio(output.clone()));
+                            }
                         })
                         .build(k),
                 );

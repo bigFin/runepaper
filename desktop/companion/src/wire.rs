@@ -441,18 +441,20 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
     Ok(args)
 }
 
+pub(super) struct PreparedStart {
+    args: Vec<String>,
+    file: tempfile::NamedTempFile,
+}
+
 impl Renderer {
-    pub fn start(
-        bin: &Path,
+    pub(super) fn prepare_start(
         runtime: &Path,
         source: &ConfirmedProfile,
         bytes: &[u8],
-        stop: Arc<AtomicBool>,
-        quiet_current: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<(Self, u8)> {
+    ) -> io::Result<PreparedStart> {
         let args = launch_args(source)?;
         let shader = shader(source).map_err(io::Error::other)?;
-        // The child needs a filename only for startup. Never reopen the provenance path.
+        // The child needs a filename only for startup. Never reopen provenance.
         let mut file = tempfile::Builder::new()
             .suffix(if shader.version() == 2 {
                 ".ptbundle"
@@ -461,6 +463,29 @@ impl Renderer {
             })
             .tempfile_in(runtime)?;
         file.write_all(bytes)?;
+        Ok(PreparedStart { args, file })
+    }
+
+    pub fn start(
+        bin: &Path,
+        runtime: &Path,
+        source: &ConfirmedProfile,
+        bytes: &[u8],
+        stop: Arc<AtomicBool>,
+        quiet_current: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<(Self, u8)> {
+        let prepared = Self::prepare_start(runtime, source, bytes)?;
+        Self::start_prepared(bin, source, prepared, stop, quiet_current)
+    }
+
+    pub(super) fn start_prepared(
+        bin: &Path,
+        source: &ConfirmedProfile,
+        PreparedStart { args, file }: PreparedStart,
+        stop: Arc<AtomicBool>,
+        quiet_current: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<(Self, u8)> {
+        let shader = shader(source).map_err(io::Error::other)?;
         let mut cmd = Command::new(bin);
         cmd.args(args);
         if shader.brightness != papertoy_profile_store::FULL_BRIGHTNESS {

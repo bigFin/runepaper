@@ -257,8 +257,11 @@ def push(d, label, text):
                     return (x0 + (2 * int(tab['left']) + int(tab['width'])) // 4,
                             y0 + (2 * int(tab['top']) + int(tab['height'])) // 4)
 
+    def normalize(word):
+        return word.strip().strip('.,:;|[]()').lower()
+
     def locate():
-        want = text.lower().split()
+        want = [normalize(word) for word in text.split()]
         if want in (['library'], ['settings']) and (tab := locate_tab(want[0])):
             return tab
         for threshold, enlarge in ((False, False), (True, False), (False, True)):
@@ -273,7 +276,7 @@ def push(d, label, text):
                         groups.append([])
                     groups[-1].append(word)
                 for group in groups:
-                    words = [w['text'].strip().strip('.,:;|[]()').lower() for w in group]
+                    words = [normalize(w['text']) for w in group]
                     if words != want and not (enlarge and ''.join(words) == ''.join(want)):
                         continue
                     x1, y1 = int(group[0]['left']), int(group[0]['top'])

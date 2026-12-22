@@ -106,6 +106,7 @@ pub enum Action {
     Pause,
     Resume,
     ResumeFromQuiet,
+    ExitQuietThen(Box<Action>),
     SetQuiet(bool),
     Apply(
         ShaderSource,
@@ -127,6 +128,26 @@ pub enum Action {
     SetScreensaverEnabled(bool),
     StartScreensaverNow(Vec<String>),
     Retry,
+}
+impl Action {
+    pub(crate) fn is_apply_submission(&self) -> bool {
+        self.can_exit_quiet()
+            || matches!(
+                self,
+                Self::MoveAudio(_) | Self::CopyShared | Self::RemoveAssignment(_)
+            )
+    }
+
+    pub(crate) fn can_exit_quiet(&self) -> bool {
+        match self {
+            Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_) => true,
+            Self::PerMonitor(inner) => matches!(
+                **inner,
+                Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_)
+            ),
+            _ => false,
+        }
+    }
 }
 pub struct Job(pub u64, pub Action, pub u64);
 impl Job {
@@ -693,6 +714,7 @@ impl Controller {
                 | Action::ConfirmMicrophone(_)
                 | Action::Resume
                 | Action::ResumeFromQuiet
+                | Action::ExitQuietThen(_)
                 | Action::Retry
         ) && !Self::keeps_monitor_meter(&job.1, owner)
     }
@@ -1226,16 +1248,38 @@ impl Controller {
         self.refresh_quiet();
         self.poll_independent_loss();
         let prompt = self.microphone_prompt.take();
-        let (action, per_monitor) = match action {
-            Action::PerMonitor(action)
-                if matches!(
-                    *action,
-                    Action::Apply(..) | Action::ApplyDrop(_) | Action::ApplyPipes(_)
-                ) =>
-            {
-                (*action, true)
+        let action = match action {
+            Action::ExitQuietThen(inner) => {
+                self.check_apply_policy(Some(quiet_epoch))?;
+                if !inner.can_exit_quiet() {
+                    return Err("Only an explicit wallpaper Apply can exit Quiet mode here.".into());
+                }
+                let gate = self.playback_gate()?;
+                let candidate = self.prepare_apply(&gate, id, *inner, emit)?;
+                let mut quiet_exit = Some(quiet_epoch);
+                let result = self.submit_with_quiet_exit(
+                    &gate,
+                    id,
+                    Submission::Request(candidate),
+                    emit,
+                    &mut quiet_exit,
+                );
+                return result.map_err(|why| {
+                    if quiet_exit.is_some() {
+                        return why;
+                    }
+                    self.refresh_quiet();
+                    if self.quiet() == Quiet::Off {
+                        format!("Quiet mode is now off. {why}")
+                    } else {
+                        format!(
+                            "Quiet mode was turned off for Apply. {} {why}",
+                            self.quiet().status()
+                        )
+                    }
+                });
             }
-            action => (action, false),
+            action => action,
         };
         let stale = quiet_epoch != self.quiet.epoch;
         if self.quiet().blocks_playback() || stale {
@@ -1245,15 +1289,12 @@ impl Controller {
                     self.defer_restore = true;
                     return self.load_draft();
                 }
-                Action::Apply(..)
-                | Action::ApplyPipes(_)
-                | Action::ApplyDrop(_)
-                | Action::RemoveAssignment(_)
-                | Action::MoveAudio(_)
-                | Action::CopyShared
-                | Action::Resume
-                | Action::Retry
-                | Action::ConfirmMicrophone(_) => {
+                _ if action.is_apply_submission()
+                    || matches!(
+                        action,
+                        Action::Resume | Action::Retry | Action::ConfirmMicrophone(_)
+                    ) =>
+                {
                     return Err(match self.quiet() {
                         Quiet::Off => "Quiet mode changed. Start wallpaper again when ready.",
                         Quiet::Unavailable => {
@@ -1315,15 +1356,15 @@ impl Controller {
                 Ok("Paused. Resume uses the saved wallpaper; your draft is unchanged.".into())
             }
             Action::SetQuiet(enabled) => self.set_quiet(enabled),
+            Action::ExitQuietThen(_) => unreachable!("only Apply actions can be wrapped"),
             Action::StartScreensaverNow(_) => {
                 unreachable!("handled without touching wallpaper state")
             }
             Action::Resume | Action::ResumeFromQuiet => {
                 let exit_quiet = matches!(action, Action::ResumeFromQuiet);
-                if exit_quiet && (self.quiet() != Quiet::On || !self.paused || self.saved.is_none())
-                {
+                if exit_quiet && (self.quiet() != Quiet::On || self.saved.is_none()) {
                     return Err(format!(
-                        "{} No paused wallpaper to resume from Quiet mode.",
+                        "{} Cannot resume from Quiet mode.",
                         self.quiet().status()
                     ));
                 }
@@ -1388,19 +1429,36 @@ impl Controller {
                 let gate = self.playback_gate()?;
                 self.edit_assignments(&gate, id, action, emit)
             }
-            Action::PerMonitor(_) => Err("Invalid per-monitor action.".into()),
-            Action::ApplyPipes(profile) | Action::ApplyDrop(profile) => {
+            action if action.can_exit_quiet() => {
                 let gate = self.playback_gate()?;
-                if self.recovery {
-                    return Err("Profile needs recovery. Inspect the file, then Retry.".into());
-                }
+                let candidate = self.prepare_apply(&gate, id, action, emit)?;
+                self.defer_restore = false;
+                self.submit(&gate, id, Submission::Request(candidate), emit)
+            }
+            _ => Err("Invalid per-monitor action.".into()),
+        }
+    }
+
+    fn prepare_apply(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        action: Action,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<Candidate, String> {
+        if self.recovery {
+            return Err("Profile needs recovery. Inspect the file, then Retry.".into());
+        }
+        let (action, per_monitor) = match action {
+            Action::PerMonitor(action) => (*action, true),
+            action => (action, false),
+        };
+        let profile = match action {
+            Action::ApplyPipes(profile) | Action::ApplyDrop(profile) => {
                 // The decoded engine determines the adapter; validation is also
                 // done before stopping the current child on Restore and Retry.
                 profile.validate()?;
-                self.defer_restore = false;
-                self.waiting = None;
-                let candidate = self.apply_candidate(profile, per_monitor, id)?;
-                self.submit(&gate, id, Submission::Request(candidate), emit)
+                profile
             }
             Action::Apply(
                 shader,
@@ -1412,10 +1470,6 @@ impl Controller {
                 overrides,
                 brightness,
             ) => {
-                let gate = self.playback_gate()?;
-                if self.recovery {
-                    return Err("Profile needs recovery. Inspect the file, then Retry.".into());
-                }
                 if matches!(&output, DisplayTarget::Named(name) if !wire::valid_output(name)) {
                     return Err("Expected one literal output name.".into());
                 }
@@ -1448,7 +1502,7 @@ impl Controller {
                             // The current wallpaper may still be recording. Keep
                             // its stop controls live across every snapshot sync.
                             let install = self.save_while_watching(
-                                &gate,
+                                gate,
                                 id,
                                 emit,
                                 true,
@@ -1518,7 +1572,7 @@ impl Controller {
                 if matches!(content, store::PaperToyContent::Bundle { .. }) {
                     audio_controls.bind_audio_channel0 = false;
                 }
-                let profile = ConfirmedProfile {
+                ConfirmedProfile {
                     selected_output: output,
                     render,
                     overrides,
@@ -1531,15 +1585,12 @@ impl Controller {
                             controls: audio_controls,
                         },
                     },
-                };
-                // The gate prepared the directory. Keep Retry draft-only until
-                // an Apply has passed validation.
-                self.defer_restore = false;
-                self.waiting = None;
-                let candidate = self.apply_candidate(profile, per_monitor, id)?;
-                self.submit(&gate, id, Submission::Request(candidate), emit)
+                }
             }
-        }
+            _ => unreachable!("only wallpaper Apply is prepared here"),
+        };
+        self.waiting = None;
+        self.apply_candidate(profile, per_monitor, id)
     }
     fn lost(&mut self, why: impl std::fmt::Display) -> String {
         self.microphone_prompt = None;
@@ -1592,12 +1643,23 @@ impl Controller {
         submission: Submission,
         emit: &mut dyn FnMut(Report),
     ) -> Result<String, String> {
+        self.submit_with_quiet_exit(gate, id, submission, emit, &mut None)
+    }
+
+    fn submit_with_quiet_exit(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        submission: Submission,
+        emit: &mut dyn FnMut(Report),
+        quiet_exit: &mut Option<u64>,
+    ) -> Result<String, String> {
         if match &submission {
             Submission::Request(c) | Submission::Retry(c) | Submission::Confirmed(c) => {
                 c.independent.is_some()
             }
         } {
-            return self.submit_independent(gate, id, submission, emit);
+            return self.submit_independent(gate, id, submission, emit, quiet_exit);
         }
         // A gain change used to be shader-only: even an invalid shader left the
         // confirmed wallpaper running. Keep that guarantee across replacement
@@ -1607,10 +1669,22 @@ impl Controller {
         let was_drop = matches!(self.active.shared(), Some(OwnedRenderer::Drop(_)));
         let mut may_restore = false;
         let mut drop_stop = None;
-        let result = self.submit_once(gate, id, submission, emit, &mut may_restore, &mut drop_stop);
+        let result = self.submit_once(
+            gate,
+            id,
+            submission,
+            emit,
+            &mut may_restore,
+            &mut drop_stop,
+            quiet_exit,
+        );
         // On paths that never reached save settlement, close the slot here.
         // Honor an accepted stop even if validation failed or startup lost its output.
         if let Some(quiet) = drop_stop.and_then(|stop| stop.take(true)) {
+            if quiet_exit.is_some() {
+                // Quiet never exited. Do not publish over a peer's newer policy.
+                return Err("MilkDrop Apply cancelled before exiting Quiet mode.".into());
+            }
             let was_running = self.stop_renderers();
             self.paused |= was_running || (may_restore && self.saved.is_some());
             self.waiting = None;
@@ -1667,12 +1741,46 @@ impl Controller {
         }
         Ok(())
     }
+    fn check_apply_policy(&mut self, quiet_exit: Option<u64>) -> Result<(), String> {
+        let Some(epoch) = quiet_exit else {
+            return self.check_quiet_transaction();
+        };
+        self.refresh_quiet();
+        if self.quiet.epoch != epoch {
+            return Err(format!(
+                "Quiet mode changed. {} Try again.",
+                self.quiet().status()
+            ));
+        }
+        if self.quiet() != Quiet::On {
+            return Err(self.quiet().status().into());
+        }
+        Ok(())
+    }
+
+    fn begin_prepared_apply(&mut self, quiet_exit: &mut Option<u64>) -> Result<(), String> {
+        if quiet_exit.is_some() {
+            if self.stop.load(Ordering::Acquire) {
+                return Err("Quitting; wallpaper not started.".into());
+            }
+            // Check against the original On epoch, then CAS that pinned record.
+            // The ordinary playback checks now observe the Off record we wrote.
+            self.check_apply_policy(*quiet_exit)?;
+            self.set_quiet(false)?;
+            *quiet_exit = None;
+            self.check_quiet_transaction()?;
+            self.defer_restore = false;
+        }
+        Ok(())
+    }
+
     fn check_drop_presets(
         &mut self,
         settings: &store::DropSettings,
         id: u64,
         emit: &mut dyn FnMut(Report),
         stop: &SaveStop,
+        quiet_exit: Option<u64>,
     ) -> Result<(), String> {
         // A kernel metadata lookup may never return. Do not join it on
         // cancellation, or start more such workers while one is stuck.
@@ -1717,7 +1825,7 @@ impl Controller {
             if stop.requested() {
                 break Err("MilkDrop preset check cancelled.".into());
             }
-            if let Err(text) = self.check_quiet_transaction() {
+            if let Err(text) = self.check_apply_policy(quiet_exit) {
                 break Err(text);
             }
             if closing {
@@ -2015,8 +2123,9 @@ impl Controller {
         emit: &mut dyn FnMut(Report),
         may_restore: &mut bool,
         drop_stop: &mut Option<SaveStop>,
+        quiet_exit: &mut Option<u64>,
     ) -> Result<String, String> {
-        self.check_quiet_transaction()?;
+        self.check_apply_policy(*quiet_exit)?;
         let (c, confirmed, explicit_request) = match submission {
             Submission::Request(c) => (c, false, true),
             Submission::Retry(c) => (c, false, false),
@@ -2034,21 +2143,23 @@ impl Controller {
             self.apply_plan(&c, shader)
         });
         // Only an explicit Apply keeping this exact capture stream can reuse consent.
-        if paper
+        let needs_microphone_confirmation = paper
             .as_ref()
             .map(|shader| shader.audio)
             .or_else(|| drop_settings.map(|s| s.audio))
             .is_some_and(AudioMode::uses_microphone)
             && !confirmed
-            && !(explicit_request && plan != ApplyPlan::StartOrReplace)
-        {
+            && !(explicit_request && plan != ApplyPlan::StartOrReplace);
+        if needs_microphone_confirmation && quiet_exit.is_none() {
             self.microphone_prompt = Some((id, c));
             return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
         }
         // Draft-only inspection does not hold this gate. Always inspect the
         // current witness under it again before giving a renderer any input.
         let previous_intent = self.read_witness(gate.directory())?;
-        if previous_intent.is_some() && self.read_checked_profile(previous_intent)? != c.expected {
+        if (previous_intent.is_some() || quiet_exit.is_some())
+            && self.read_checked_profile(previous_intent)? != c.expected
+        {
             return Err(
                 self.needs_inspection("The saved wallpaper changed before starting playback")
             );
@@ -2061,11 +2172,58 @@ impl Controller {
             Some(Intent::new(c.expected.as_ref(), &c.profile).map_err(|e| e.to_string())?)
         };
         let trial = !matches!(plan, ApplyPlan::StartOrReplace | ApplyPlan::Unchanged);
+        let bytes = paper
+            .as_ref()
+            .map(|shader| shader.payload(&self.dir))
+            .transpose()
+            .inspect_err(|_| self.retry = quiet_exit.is_none())?;
+        let prepared_start = if quiet_exit.is_some() && plan == ApplyPlan::StartOrReplace {
+            bytes
+                .as_deref()
+                .map(|bytes| Renderer::prepare_start(&self.runtime, &c.profile, bytes))
+                .transpose()
+                .map_err(|e| format!("Cannot stage wallpaper for startup: {e}"))?
+        } else {
+            None
+        };
+        let native = if paper.is_some() {
+            None
+        } else if let Some(settings) = drop_settings {
+            // Validate arguments even for a pending microphone prompt. Actual
+            // renderer startup still takes the separate consent flag below.
+            crate::drop::args(&c.profile, confirmed || needs_microphone_confirmation)
+                .map_err(|e| e.to_string())?;
+            let bin = self.drop_renderer.clone().ok_or(crate::drop::MISSING)?;
+            if crate::drop::has_external_presets(settings) {
+                let stop = drop_stop.insert(SaveStop::default());
+                self.check_drop_presets(settings, id, emit, stop, *quiet_exit)?;
+            }
+            Some((bin, "MilkDrop"))
+        } else {
+            crate::pipes::args(&c.profile).map_err(|e| e.to_string())?;
+            Some((
+                self.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
+                "3D Pipes",
+            ))
+        };
+        if quiet_exit.is_some() {
+            let stopped = if needs_microphone_confirmation {
+                drop_stop.take().and_then(|stop| stop.take(true)).is_some()
+            } else {
+                drop_stop.as_ref().is_some_and(SaveStop::requested)
+            };
+            if stopped {
+                return Err("MilkDrop Apply cancelled before exiting Quiet mode.".into());
+            }
+        }
+        self.begin_prepared_apply(quiet_exit)?;
+        if needs_microphone_confirmation {
+            self.microphone_prompt = Some((id, c));
+            return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
+        }
         let (title, brightness) = if let Some(shader) = paper {
             let title = name(Path::new(shader.shader_path));
-            let bytes = shader
-                .payload(&self.dir)
-                .inspect_err(|_| self.retry = true)?;
+            let bytes = bytes.expect("prepared PaperToy payload");
             if trial {
                 let params = wire::encode_render_params(
                     shader.brightness,
@@ -2114,14 +2272,26 @@ impl Controller {
                     })
                 });
                 *may_restore |= self.stop_renderers();
-                let started = Renderer::start(
-                    &self.bin,
-                    &self.runtime,
-                    &c.profile,
-                    &bytes,
-                    self.stop.clone(),
-                    &mut self.quiet.guard(&self.dir),
-                );
+                let started = {
+                    let mut guard = self.quiet.guard(&self.dir);
+                    match prepared_start {
+                        Some(prepared) => Renderer::start_prepared(
+                            &self.bin,
+                            &c.profile,
+                            prepared,
+                            self.stop.clone(),
+                            &mut guard,
+                        ),
+                        None => Renderer::start(
+                            &self.bin,
+                            &self.runtime,
+                            &c.profile,
+                            &bytes,
+                            self.stop.clone(),
+                            &mut guard,
+                        ),
+                    }
+                };
                 self.check_quiet_transaction()?;
                 let (r, op) = started.map_err(|e| self.lost(e))?;
                 if matches!(op, wire::WAITING | wire::OUTPUT_LOST) {
@@ -2143,23 +2313,7 @@ impl Controller {
             }
             (title, Some(shader.brightness))
         } else {
-            let (bin, title) = if let Some(settings) = drop_settings {
-                crate::drop::args(&c.profile, confirmed).map_err(|e| e.to_string())?;
-                if crate::drop::has_external_presets(settings) {
-                    let stop = drop_stop.insert(SaveStop::default());
-                    self.check_drop_presets(settings, id, emit, stop)?;
-                }
-                (
-                    self.drop_renderer.clone().ok_or(crate::drop::MISSING)?,
-                    "MilkDrop",
-                )
-            } else {
-                crate::pipes::args(&c.profile).map_err(|e| e.to_string())?;
-                (
-                    self.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
-                    "3D Pipes",
-                )
-            };
+            let (bin, title) = native.expect("prepared native renderer");
             self.check_quiet_transaction()?;
             let check_stop = || {
                 if drop_stop.as_ref().is_some_and(SaveStop::requested) {

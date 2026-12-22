@@ -4,6 +4,7 @@
 use crate::{
     Settings, bundle,
     catalog::Command,
+    controller::Quiet,
     editor,
     settings::{Page, Workspace},
     validator, wire,
@@ -30,6 +31,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(super) fn cancel_apply(&mut self) {
+        if self.pending.as_ref().is_some_and(|job| job.apply.is_some()) {
+            self.cancel_pending();
+        }
+    }
+
     pub(super) fn cancel_pending(&mut self) {
         if let Some(job) = self.pending.take() {
             job.cancelled.store(true, Ordering::Release);
@@ -60,6 +67,7 @@ pub struct Project {
     common: PathBuf,
     name: String,
     format: Format,
+    apply: Option<((Quiet, u64), u64)>,
     cancelled: AtomicBool,
 }
 
@@ -158,10 +166,18 @@ fn close(s: &mut Settings, tx: &mut Tx) {
     tx.scroll_into_view(ACTION);
 }
 
-fn submit(s: &mut Settings, format: Format) {
+fn submit(s: &mut Settings, format: Format, apply: bool) {
     if s.page != Page::Wallpaper || s.workspace != Workspace::Import {
         return;
     }
+    if apply && let Some(reason) = s.import_apply_blocked() {
+        s.common_import.notice = reason.into();
+        return;
+    }
+    let apply = s
+        .apply_intent()
+        .filter(|_| apply)
+        .map(|intent| (intent, s.generation));
     let panel = &mut s.common_import;
     if panel.pending.is_some() {
         return;
@@ -175,6 +191,7 @@ fn submit(s: &mut Settings, format: Format) {
         common: panel.paths[1].text.as_str().into(),
         name: panel.name.text.clone(),
         format,
+        apply,
         cancelled: AtomicBool::new(false),
     });
     if s.validator.as_ref().is_some_and(|tx| {
@@ -201,15 +218,30 @@ pub fn finish(s: &mut Settings, tx: &mut Tx, job: Arc<Project>, result: Result<V
         return;
     }
     panel.pending = None;
-    match result.and_then(|bytes| job.publish(&s.library, &bytes)) {
-        Ok(filename) => {
+    if let Some((intent, generation)) = job.apply {
+        if s.apply_intent() != Some(intent) || s.generation != generation {
+            s.common_import.notice =
+                "Apply canceled. Choose Save & Apply again to continue.".into();
+            return;
+        }
+        if let Some(reason) = s.import_apply_blocked() {
+            s.common_import.notice = reason.into();
+            return;
+        }
+    }
+    match result.and_then(|bytes| Ok((job.publish(&s.library, &bytes)?, blake3::hash(&bytes)))) {
+        Ok((filename, digest)) if job.apply.is_some() => {
+            s.apply_import(s.library.join(filename), digest);
+            s.catalog_command(Command::Open);
+        }
+        Ok((filename, _)) => {
             s.saved_shader_notice = format!("Saved {filename}. Wallpaper unchanged.");
             s.library_search = Default::default();
             close(s, tx);
             s.catalog_command(Command::Open);
         }
         Err(message) => {
-            panel.notice = message;
+            s.common_import.notice = message;
             tx.scroll_into_view("import-diagnostic");
         }
     }
@@ -327,6 +359,8 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             );
         }
     }
+    let intent = s.apply_intent();
+    let apply_blocked = s.import_apply_blocked();
     panel
         .child(label("Project name"))
         .child(
@@ -345,9 +379,8 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .flex_wrap()
                 .child(
                     Button::new("Save as .ptbundle")
-                        .variant(ButtonVariant::Contrast)
                         .disabled(p.pending.is_some())
-                        .on_press(|s: &mut Settings| submit(s, Format::Bundle))
+                        .on_press(|s: &mut Settings| submit(s, Format::Bundle, false))
                         .build(k)
                         .key("Save as .ptbundle")
                         .press_on_return(),
@@ -355,9 +388,22 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .child(
                     Button::new("Save flattened .glsl")
                         .disabled(p.pending.is_some())
-                        .on_press(|s: &mut Settings| submit(s, Format::Flat))
+                        .on_press(|s: &mut Settings| submit(s, Format::Flat, false))
                         .build(k)
                         .key("Save flattened .glsl")
+                        .press_on_return(),
+                )
+                .child(
+                    Button::new(s.save_apply_label())
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(p.pending.is_some() || apply_blocked.is_some())
+                        .on_press(move |s: &mut Settings| {
+                            if s.apply_intent() == intent {
+                                submit(s, Format::Bundle, true);
+                            }
+                        })
+                        .build(k)
+                        .key("Save & Apply")
                         .press_on_return(),
                 )
                 .child(
@@ -368,6 +414,10 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                         .press_on_return(),
                 ),
         )
+        .child(label(
+            "Save & Apply saves a .ptbundle and sets it as your wallpaper.",
+        ))
+        .children(apply_blocked.map(label))
         .children((!p.notice.is_empty()).then(|| {
             label(&p.notice)
                 .key("import-diagnostic")
@@ -450,7 +500,7 @@ if b'missingBuffer' in data:
             let image = root.join("Image.glsl");
             let common = root.join("common.glsl");
             let start = |s: &mut Settings| {
-                submit(s, format);
+                submit(s, format, false);
                 let Request::Project(job) = rx.try_recv().unwrap() else {
                     panic!()
                 };
@@ -522,6 +572,7 @@ if b'missingBuffer' in data:
             common: root.join("common.glsl"),
             name: "Output".into(),
             format: Format::Bundle,
+            apply: None,
             cancelled: AtomicBool::new(false),
         };
         fs::write(&job.image, IMAGE).unwrap();
@@ -552,7 +603,7 @@ if b'missingBuffer' in data:
             s.common_import.paths[1] =
                 TextEdit::new(dir.path().join("common.glsl").to_str().unwrap());
             s.common_import.name = TextEdit::new("Merged");
-            submit(&mut s, Format::Flat);
+            submit(&mut s, Format::Flat, false);
             let Request::Project(job) = rx.try_recv().unwrap() else {
                 panic!()
             };
@@ -568,6 +619,56 @@ if b'missingBuffer' in data:
             assert_eq!(s.common_import.name.text, "Merged");
             assert!(!s.common_import.paths[1].text.is_empty());
         }
+    }
+
+    #[test]
+    fn save_apply_from_quiet_uses_validated_bundle_and_discards_stale_intent() {
+        use crate::controller::{Action, Job, Report, ShaderSource};
+        use papertoy_profile_store::DisplayTarget;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut s = fixture(root);
+        let (validator, requests) = sync_channel(1);
+        let (worker, jobs) = sync_channel(1);
+        s.validator = Some(validator);
+        s.worker = Some(worker);
+        s.generation = 1;
+        s.output = Some(DisplayTarget::All);
+        s.quiet = Quiet::On;
+        let mut tx = Tx::default();
+        open(&mut s, &mut tx);
+        s.common_import.paths[1] = TextEdit::new(root.join("common.glsl").to_str().unwrap());
+        s.common_import.name = TextEdit::new("Combined");
+        let start = |s: &mut Settings| {
+            submit(s, Format::Bundle, true);
+            let Request::Project(job) = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            job
+        };
+        let stale = start(&mut s);
+        let bytes = stale.encode().unwrap();
+        s.report(Report {
+            quiet: Quiet::On,
+            quiet_epoch: 2,
+            quiet_event: true,
+            ..Default::default()
+        });
+        assert!(stale.cancelled.load(Ordering::Acquire));
+        finish(&mut s, &mut tx, stale, Ok(bytes.clone()));
+        let path = root.join("Combined.ptbundle");
+        assert!(!path.exists() && jobs.try_recv().is_err());
+
+        let job = start(&mut s);
+        finish(&mut s, &mut tx, job, Ok(bytes.clone()));
+        let Job(2, Action::ExitQuietThen(inner), 2) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(
+            matches!(*inner, Action::Apply(ShaderSource::Imported(saved, hash), ..) if saved == path && hash == blake3::hash(&bytes))
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

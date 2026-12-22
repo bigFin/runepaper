@@ -2925,11 +2925,394 @@ fn quiet_saves_before_teardown_and_exit_requires_explicit_resume() {
     assert!(
         step(10, Action::ResumeFromQuiet, resumed.quiet_epoch)
             .text
-            .contains("No paused wallpaper")
+            .contains("Cannot resume from Quiet mode")
     );
     assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
     drop(jobs);
     worker.join().unwrap();
+}
+
+#[test]
+fn resume_from_quiet_loads_saved_wallpaper_when_idle_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("config");
+    crate::quiet::set_enabled(&dir, true).unwrap();
+    let saved = seed("'test-output'");
+    let disk = dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, &saved).unwrap();
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+    let r = c.report(1, String::new(), false);
+    assert_eq!(
+        (r.quiet, r.playback, r.has_saved_wallpaper),
+        (Quiet::On, Playback::Idle, true)
+    );
+    assert!(c.work(Job(2, Action::Resume, r.quiet_epoch)).is_err());
+    c.work(Job(3, Action::ResumeFromQuiet, r.quiet_epoch))
+        .unwrap();
+    assert_eq!(
+        c.report(3, String::new(), false).playback,
+        Playback::Running
+    );
+    assert_eq!(c.quiet(), Quiet::Off);
+    assert_eq!(fs::read_to_string(disk).unwrap(), saved);
+}
+
+fn apply_from_quiet(action: Action) -> Action {
+    Action::ExitQuietThen(Box::new(action))
+}
+
+#[test]
+fn explicit_apply_exits_quiet_for_all_wallpaper_engines_and_per_monitor() {
+    use crate::{
+        catalog::Listing,
+        settings::{Settings, Workspace, view},
+    };
+
+    for (engine, workspace, per_monitor, pid) in [
+        ("GLSL", Workspace::Local, false, "pid"),
+        ("Pipes", Workspace::Pipes, false, "native"),
+        ("MilkDrop", Workspace::Drop, false, "drop-pid"),
+        ("Per Monitor", Workspace::Local, true, "pid-DP-1"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = match (workspace, per_monitor) {
+            (Workspace::Pipes, _) => pipes_fixture(root),
+            (Workspace::Drop, _) => drop_fixture(root),
+            (_, true) => multi_fixture(root),
+            _ => quiet_fixture(root),
+        };
+        let (worker, jobs) = mpsc::sync_channel(1);
+        let shader = root.join("new.glsl");
+        fs::write(&shader, "fixture shader").unwrap();
+        let mut ui = Settings {
+            worker: Some(worker),
+            generation: 1,
+            window_open: true,
+            per_monitor,
+            outputs: vec!["DP-1".into()],
+            output: Some(if per_monitor {
+                DisplayTarget::Named("DP-1".into())
+            } else {
+                DisplayTarget::All
+            }),
+            pipes_renderer: c.pipes_renderer.clone(),
+            drop_renderer: c.drop_renderer.clone(),
+            ..Default::default()
+        };
+        c.work(Job(1, Action::SetQuiet(true), 0)).unwrap();
+        let epoch = c.quiet.epoch;
+        ui.report(c.report(1, String::new(), false));
+        ui.refresh(Arc::new(Listing {
+            files: vec![shader],
+            ..Default::default()
+        }));
+        ui.switch_workspace(workspace);
+        let mut rt = rune::Runtime::new(ui, view, (1100., 850.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let label = if per_monitor {
+            "Apply to DP-1 (exit Quiet)"
+        } else {
+            "Apply (exit Quiet)"
+        };
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label) && !node.is_disabled()),
+            "{engine}"
+        );
+        assert!(!root.join(pid).exists());
+        let (x, y) = rt.find("Apply wallpaper").expect("Apply control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        let job = jobs
+            .try_recv()
+            .unwrap_or_else(|_| panic!("{engine}: Apply did not queue"));
+        assert!(matches!(&job, Job(2, Action::ExitQuietThen(_), seen) if *seen == epoch));
+        c.work(job).unwrap_or_else(|why| panic!("{engine}: {why}"));
+        assert!(root.join(pid).exists(), "{engine}");
+        let r = c.report(2, String::new(), false);
+        assert_eq!(
+            (r.quiet, r.playback),
+            (Quiet::Off, Playback::Running),
+            "{engine}"
+        );
+        assert_eq!(r.quiet_epoch, epoch + 1);
+        assert!(!crate::quiet::enabled(&c.dir).unwrap());
+        assert!(store::load(&c.dir).unwrap().is_some());
+    }
+}
+
+#[test]
+fn explicit_apply_exits_quiet_but_still_requires_one_shot_microphone_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    let apply = || audio_apply(root, AudioMode::Microphone, 100);
+    assert!(c.work(Job(1, apply(), 0)).is_err());
+    c.work(Job(2, Action::SetQuiet(true), 0)).unwrap();
+    let epoch = c.quiet.epoch;
+    for action in [
+        apply(),
+        Action::Resume,
+        Action::Retry,
+        Action::ConfirmMicrophone(1),
+    ] {
+        assert!(
+            c.work(Job(3, action, epoch))
+                .unwrap_err()
+                .starts_with("Turn off Quiet")
+        );
+    }
+    assert_eq!(c.quiet(), Quiet::On);
+    assert!(
+        c.work(Job(4, apply_from_quiet(apply()), epoch))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    let r = c.report(4, String::new(), false);
+    assert_eq!(
+        (r.quiet, r.playback, r.running_audio),
+        (Quiet::Off, Playback::Idle, None)
+    );
+    assert_eq!(r.microphone_prompt.unwrap().0, 4);
+    assert!(!root.join("pid").exists() && store::load(&c.dir).unwrap().is_none());
+    c.work(Job(5, Action::ConfirmMicrophone(4), r.quiet_epoch))
+        .unwrap();
+    assert_eq!(paper(&c).audio, AudioMode::Microphone);
+    assert!(
+        c.work(Job(6, Action::ConfirmMicrophone(4), r.quiet_epoch))
+            .unwrap_err()
+            .contains("expired")
+    );
+}
+
+#[test]
+fn explicit_apply_refuses_stale_invalid_and_unavailable_quiet_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    let apply = || apply_from_quiet(audio_apply(root, AudioMode::Off, 100));
+    c.work(Job(1, Action::SetQuiet(true), 0)).unwrap();
+    let epoch = c.quiet.epoch;
+    assert!(
+        c.work(Job(2, apply(), 0))
+            .unwrap_err()
+            .starts_with("Quiet mode changed")
+    );
+    for action in [
+        Action::Resume,
+        Action::ConfirmMicrophone(1),
+        Action::PerMonitor(Box::new(Action::Pause)),
+        apply(),
+    ] {
+        assert!(
+            c.work(Job(3, apply_from_quiet(action), epoch))
+                .unwrap_err()
+                .contains("Only an explicit wallpaper Apply")
+        );
+    }
+    assert_eq!(c.quiet(), Quiet::On);
+    let marker = c.dir.join(crate::quiet::FILENAME);
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    c.refresh_quiet();
+    assert_eq!(c.quiet(), Quiet::Unavailable);
+    for action in [apply(), Action::ResumeFromQuiet] {
+        assert!(
+            c.work(Job(4, action, c.quiet.epoch))
+                .unwrap_err()
+                .contains("unavailable")
+        );
+    }
+    assert_eq!(fs::read(&marker).unwrap(), b"on\n");
+    assert!(!root.join("pid").exists());
+    fs::set_permissions(marker, fs::Permissions::from_mode(0o600)).unwrap();
+    c.refresh_quiet();
+    c.work(Job(5, apply(), c.quiet.epoch)).unwrap();
+    assert_eq!(c.quiet(), Quiet::Off);
+    assert!(root.join("pid").exists());
+}
+
+#[test]
+fn quiet_exit_rejects_monitor_assignment_edits_without_starting_playback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(1, Action::SetQuiet(true), 0)).unwrap();
+    let before = crate::quiet::snapshot(&c.dir).unwrap();
+    let epoch = c.quiet.epoch;
+    for action in [
+        Action::MoveAudio("DP-1".into()),
+        Action::CopyShared,
+        Action::RemoveAssignment("DP-1".into()),
+    ] {
+        let error = c.work(Job(2, apply_from_quiet(action), epoch)).unwrap_err();
+        assert!(
+            error.contains("Only an explicit wallpaper Apply"),
+            "{error}"
+        );
+        assert_eq!(c.quiet(), Quiet::On);
+        assert_eq!(crate::quiet::snapshot(&c.dir).unwrap(), before);
+        assert!(!c.active.is_running() && !root.join("argv").exists());
+    }
+}
+
+#[test]
+fn quiet_apply_preflight_rejects_bad_inputs_without_changing_quiet() {
+    for (case, expected) in [
+        ("missing shader", "Cannot read"),
+        ("changed digest", "Imported shader changed"),
+        ("busy gate", "Another wallpaper transaction"),
+        ("invalid profile", "FPS"),
+        ("invalid monitor profile", "FPS"),
+        ("missing Drop deck", "missing.milk"),
+        ("missing monitor Drop deck", "missing.milk"),
+        ("missing startup directory", "Cannot stage wallpaper"),
+        (
+            "missing monitor startup directory",
+            "Cannot stage wallpaper",
+        ),
+        ("changed profile on disk", "Recovery needed"),
+        ("storage revision exhausted", "revision"),
+        (
+            "disconnected monitor",
+            "Reconnect it and choose Apply again",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = if case.contains("Drop") {
+            drop_fixture(root)
+        } else {
+            multi_fixture(root)
+        };
+        if case == "storage revision exhausted" {
+            private_dir(&c.dir).unwrap();
+            fs::write(
+                c.dir.join(store::PROFILE_FILENAME),
+                seed("'DP-1'").replace("revision = 7", &format!("revision = {}", i64::MAX)),
+            )
+            .unwrap();
+            c.work(Job(1, Action::LoadDraft, 0)).unwrap();
+        }
+        c.work(Job(2, Action::SetQuiet(true), 0)).unwrap();
+        let before = crate::quiet::snapshot(&c.dir).unwrap();
+        let epoch = c.quiet.epoch;
+        let _busy = (case == "busy gate").then(|| c.playback_gate().unwrap());
+        let mut action = audio_apply(root, AudioMode::Off, 100);
+        match case {
+            "missing shader" => fs::remove_file(root.join("music.glsl")).unwrap(),
+            "changed digest" => {
+                let Action::Apply(source, ..) = &mut action else {
+                    unreachable!()
+                };
+                *source =
+                    ShaderSource::Imported(root.join("music.glsl"), blake3::hash(b"old bytes"));
+            }
+            "invalid profile" | "invalid monitor profile" => {
+                let mut p = crate::pipes::fixture();
+                p.render.fps_cap = Some(0);
+                p.selected_output = DisplayTarget::Named("DP-1".into());
+                action = Action::ApplyPipes(p);
+            }
+            "missing Drop deck" | "missing monitor Drop deck" => {
+                let mut p = drop_with_deck_b(&root.join("missing.milk"));
+                p.selected_output = DisplayTarget::Named("DP-1".into());
+                action = Action::ApplyDrop(p);
+            }
+            "missing startup directory" | "missing monitor startup directory" => {
+                c.runtime = root.join("missing")
+            }
+            "changed profile on disk" => {
+                fs::write(c.dir.join(store::PROFILE_FILENAME), seed("'DP-1'")).unwrap()
+            }
+            "disconnected monitor" => c.topology.publish(["DP-2".into()]),
+            _ => (),
+        }
+        if case.contains("monitor") {
+            if let Action::Apply(_, output, ..) = &mut action {
+                *output = DisplayTarget::Named("DP-1".into());
+            }
+            action = Action::PerMonitor(Box::new(action));
+        }
+        let error = c.work(Job(3, apply_from_quiet(action), epoch)).unwrap_err();
+        assert!(error.contains(expected), "{case}: {error}");
+        assert_eq!(c.quiet(), Quiet::On, "{case}");
+        assert_eq!(crate::quiet::snapshot(&c.dir).unwrap(), before, "{case}");
+        assert_eq!(c.quiet.epoch, epoch, "{case}");
+        assert!(
+            !c.active.is_running() && c.microphone_prompt.is_none(),
+            "{case}"
+        );
+        for pid in ["pid", "pid-DP-1", "pid-_shared", "native", "drop-pid"] {
+            assert!(!root.join(pid).exists(), "{case}: must not spawn {pid}");
+        }
+    }
+}
+
+#[test]
+fn quiet_apply_startup_error_reports_quiet_off_without_restoring_it() {
+    for per_monitor in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut c = if per_monitor {
+            multi_fixture(root)
+        } else {
+            drop_fixture(root)
+        };
+        let action = if per_monitor {
+            fs::write(root.join("fail-start-DP-1"), "").unwrap();
+            monitor_apply(root, "DP-1", "source", AudioMode::Off, 100, None)
+        } else {
+            fs::write(root.join("drop-error"), "").unwrap();
+            Action::ApplyDrop(crate::drop::fixture())
+        };
+        c.work(Job(1, Action::SetQuiet(true), 0)).unwrap();
+        let epoch = c.quiet.epoch;
+        let error = c.work(Job(2, apply_from_quiet(action), epoch)).unwrap_err();
+        assert!(error.starts_with("Quiet mode is now off. "), "{error}");
+        assert!(
+            error.contains(if per_monitor { "renderer" } else { "BadPreset" }),
+            "{error}"
+        );
+        assert_eq!(c.quiet(), Quiet::Off);
+        assert!(!crate::quiet::enabled(&c.dir).unwrap());
+        assert!(!c.active.is_running() && store::load(&c.dir).unwrap().is_none());
+        let name = if per_monitor { "pid-DP-1" } else { "drop-pid" };
+        let pid = fs::read_to_string(root.join(name)).unwrap();
+        assert!(!Path::new("/proc").join(pid).exists());
+    }
+}
+
+#[test]
+fn explicit_apply_cannot_publish_over_a_concurrent_off_on_cycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    let apply = || apply_from_quiet(audio_apply(root, AudioMode::Off, 100));
+    c.work(Job(1, Action::SetQuiet(true), 0)).unwrap();
+    let before = crate::quiet::snapshot(&c.dir).unwrap();
+    c.before_quiet_publication = Some(Box::new(move |dir| {
+        crate::quiet::set_enabled(dir, false).unwrap();
+        crate::quiet::set_enabled(dir, true).unwrap();
+        assert_ne!(crate::quiet::snapshot(dir).unwrap(), before);
+    }));
+    let epoch = c.quiet.epoch;
+    assert!(
+        c.work(Job(2, apply(), epoch))
+            .unwrap_err()
+            .contains("Quiet mode changed")
+    );
+    assert_eq!(c.quiet(), Quiet::On);
+    assert!(crate::quiet::enabled(&c.dir).unwrap());
+    assert!(!root.join("pid").exists() && store::load(&c.dir).unwrap().is_none());
+    c.work(Job(3, apply(), c.quiet.epoch)).unwrap();
+    assert_eq!(c.quiet(), Quiet::Off);
+    assert!(root.join("pid").exists());
 }
 
 #[test]

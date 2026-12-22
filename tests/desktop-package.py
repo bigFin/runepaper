@@ -8,6 +8,7 @@ headless Sway, grim, tesseract, wtype, gtk-launch, D-Bus, PipeWire and WirePlumb
 import argparse
 import contextlib
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -580,6 +581,48 @@ PanelWindow {
             F['pixels'](d, 'resumed-saved-wallpaper', F['PEER'], F['COLORS']['Magenta'])
             require(saved.read_bytes() == raw and not streams(),
                     'exiting Quiet rewrote the profile or opened a recorder')
+
+            def quiet_current_wallpaper(label):
+                F['push'](d, label + '-settings', 'App Settings')
+                F['push'](d, label + '-on', 'Turn on Quiet mode')
+                until('Quiet stopped the renderer', lambda: not live(child) and not streams())
+                S['status'](d, label + '-banner', 'Quiet mode is on')
+
+            quiet = saved.parent / 'quiet-mode'
+            quiet_current_wallpaper('quiet-before-apply')
+            F['push'](d, 'wallpaper-before-quiet-apply', 'Wallpaper')
+            F['push'](d, 'select-cyan-in-quiet', 'Cyan')
+            require(quiet.read_text() == 'on\n' and not wallpaper_children(owner) and not streams(),
+                    'selecting a draft in Quiet started playback or exited Quiet')
+            before = quiet.stat()
+            with (saved.parent / '.playback-transaction.lock').open('rb') as gate:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                F['push'](d, 'apply-from-quiet-while-busy', 'Apply (exit Quiet)')
+                S['status'](d, 'apply-from-quiet-busy-status', 'Another wallpaper transaction')
+                require(quiet.read_text() == 'on\n' and os.path.samestat(before, quiet.stat())
+                        and saved.read_bytes() == raw and not wallpaper_children(owner) and not streams(),
+                        'busy Apply changed Quiet, rewrote the profile, or started playback')
+            F['push'](d, 'exit-quiet-and-apply', 'Apply (exit Quiet)')
+            expect_color('apply-from-quiet', 'Cyan')
+            child = renderer(owner, '--no-audio', output=None)
+            pids.append(child)
+            raw = saved.read_bytes()
+            require(quiet.read_text() == 'off\n' and not streams(),
+                    'explicit Apply did not exit Quiet silently')
+
+            quiet_current_wallpaper('quiet-before-restart')
+            quit(owner, child)
+            owner = launch('restart-in-quiet')
+            pids.append(owner)
+            S['status'](d, 'restarted-quiet-banner', 'Quiet mode is on')
+            require(quiet.read_text() == 'on\n' and not wallpaper_children(owner) and not streams(),
+                    'reopening Settings started playback or exited Quiet')
+            F['push'](d, 'exit-quiet-and-resume-from-idle', 'Turn off Quiet mode & Resume')
+            child = renderer(owner, '--no-audio', output=None)
+            pids.append(child)
+            F['pixels'](d, 'resumed-idle-wallpaper', F['PEER'], F['COLORS']['Cyan'])
+            require(quiet.read_text() == 'off\n' and saved.read_bytes() == raw and not streams(),
+                    'resuming the saved wallpaper from Idle rewrote it or opened a recorder')
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])
