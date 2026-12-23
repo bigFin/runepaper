@@ -139,6 +139,10 @@ pub struct DropSettings {
     pub bloom: DropNumber,
     #[serde(default, skip_serializing_if = "DropMirror::is_off")]
     pub mirror: DropMirror,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub vignette: DropNumber,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub chromatic: DropNumber,
 }
 fn zero() -> DropNumber {
     DropNumber(0.0)
@@ -160,6 +164,8 @@ impl Default for DropSettings {
             audio: AudioMode::Off,
             bloom: zero(),
             mirror: DropMirror::Off,
+            vignette: zero(),
+            chromatic: zero(),
         }
     }
 }
@@ -199,6 +205,8 @@ impl DropSettings {
             (self.saturation, 0., 2., "Saturation must be from 0 to 2."),
             (self.brightness, 0., 2., "Brightness must be from 0 to 2."),
             (self.bloom, 0., 1., "Bloom must be from 0 to 1."),
+            (self.vignette, 0., 1., "Vignette must be from 0 to 1."),
+            (self.chromatic, 0., 1., "Chromatic must be from 0 to 1."),
             (
                 self.preset_duration,
                 0.001,

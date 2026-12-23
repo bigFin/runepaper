@@ -120,6 +120,7 @@ pub enum Action {
     ),
     ApplyPipes(ConfirmedProfile),
     ApplyDrop(ConfirmedProfile),
+    ApplyScene(WallpaperProfile),
     PerMonitor(Box<Action>),
     RemoveAssignment(String),
     MoveAudio(String),
@@ -140,7 +141,9 @@ impl Action {
 
     pub(crate) fn can_exit_quiet(&self) -> bool {
         match self {
-            Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_) => true,
+            Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_) | Self::ApplyScene(_) => {
+                true
+            }
             Self::PerMonitor(inner) => matches!(
                 **inner,
                 Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_)
@@ -377,6 +380,7 @@ struct Candidate {
     restore: bool,
     initialize_draft: bool,
     apply_id: Option<u64>,
+    scene: bool,
 }
 // Only a reply to the current prompt may enter the confirmed branch.
 // Neither a parked candidate nor a profile can carry authorization.
@@ -710,6 +714,7 @@ impl Controller {
                 | Action::Apply(..)
                 | Action::ApplyDrop(_)
                 | Action::ApplyPipes(_)
+                | Action::ApplyScene(_)
                 | Action::MoveAudio(_)
                 | Action::ConfirmMicrophone(_)
                 | Action::Resume
@@ -1032,6 +1037,15 @@ impl Controller {
                 .is_some_and(|p| matches!(p.engine, store::Engine::Pipes { .. }))
         {
             Ok(crate::pipes::MISSING.into())
+        } else if saved
+            .as_ref()
+            .and_then(|s| s.profile.single())
+            .is_some_and(|p| {
+                matches!(p.engine, store::Engine::Pipes { .. })
+                    && p.engine.audio_mode().uses_microphone()
+            })
+        {
+            Ok("Saved 3D Pipes wallpaper requests microphone capture. Confirm before starting playback.".into())
         } else if let Some(settings) = saved_drop {
             if settings.audio.uses_microphone() {
                 Ok("Saved MilkDrop wallpaper requests microphone capture. Confirm before starting playback.".into())
@@ -1187,6 +1201,7 @@ impl Controller {
                 restore: true,
                 initialize_draft,
                 apply_id: None,
+                scene: false,
             }),
             emit,
         )
@@ -1218,12 +1233,23 @@ impl Controller {
         if matches!(previous.profile, WallpaperProfile::Independent { .. }) {
             return self.restore_authorized_independent(gate, id, previous.profile, emit);
         }
-        if previous.profile.single().is_some_and(|p| {
-            crate::drop::settings(&p.engine).is_ok_and(|s| s.audio.uses_microphone())
-        }) {
+        if let Some(profile) = previous.profile.single()
+            && profile.engine.audio_mode().uses_microphone()
+            && matches!(
+                profile.engine,
+                store::Engine::Drop { .. } | store::Engine::Pipes { .. }
+            )
+        {
             self.paused = true;
             self.retry = false;
-            return Err("Previous MilkDrop wallpaper uses the microphone. Resume and confirm to start it again.".into());
+            let title = if matches!(profile.engine, store::Engine::Drop { .. }) {
+                "MilkDrop"
+            } else {
+                "3D Pipes"
+            };
+            return Err(format!(
+                "Previous {title} wallpaper uses the microphone. Resume and confirm to start it again."
+            ));
         }
         self.restore_snapshot(gate, id, previous, false, emit)
     }
@@ -1449,6 +1475,46 @@ impl Controller {
         if self.recovery {
             return Err("Profile needs recovery. Inspect the file, then Retry.".into());
         }
+        let action = match action {
+            Action::ApplyScene(wallpaper) => {
+                wallpaper.validate()?;
+                let mut candidate = match wallpaper {
+                    WallpaperProfile::LegacyNamed(profile)
+                        if self.saved.as_ref().is_some_and(SavedProfile::is_v3) =>
+                    {
+                        // Keep a v3 launcher at v3. A legacy literal output
+                        // becomes one assignment, with identical launch inputs.
+                        let DisplayTarget::Named(output) = profile.selected_output else {
+                            unreachable!("validated named profile")
+                        };
+                        self.independent_candidate(
+                            WallpaperProfile::Independent {
+                                assignments: BTreeMap::from([(
+                                    output,
+                                    store::Assignment {
+                                        render: profile.render,
+                                        engine: profile.engine,
+                                    },
+                                )]),
+                                overrides: profile.overrides,
+                            },
+                            false,
+                            Some(id),
+                        )?
+                    }
+                    WallpaperProfile::Shared(profile) | WallpaperProfile::LegacyNamed(profile) => {
+                        self.apply_candidate(profile, false, id)?
+                    }
+                    wallpaper @ WallpaperProfile::Independent { .. } => {
+                        self.independent_candidate(wallpaper, false, Some(id))?
+                    }
+                };
+                candidate.scene = true;
+                self.waiting = None;
+                return Ok(candidate);
+            }
+            action => action,
+        };
         let (action, per_monitor) = match action {
             Action::PerMonitor(action) => (*action, true),
             action => (action, false),
@@ -1507,6 +1573,7 @@ impl Controller {
                                 emit,
                                 true,
                                 None,
+                                false,
                                 move |dir, _| {
                                     store::snapshots::install_bundle(dir, &source)
                                         .map_err(|e| io::Error::other(e).into())
@@ -1678,8 +1745,7 @@ impl Controller {
             &mut drop_stop,
             quiet_exit,
         );
-        // On paths that never reached save settlement, close the slot here.
-        // Honor an accepted stop even if validation failed or startup lost its output.
+        // Close after the last provisional operation, including live rollback.
         if let Some(quiet) = drop_stop.and_then(|stop| stop.take(true)) {
             if quiet_exit.is_some() {
                 // Quiet never exited. Do not publish over a peer's newer policy.
@@ -1856,6 +1922,7 @@ impl Controller {
         emit: &mut dyn FnMut(Report),
         installing_bundle: bool,
         transaction_stop: Option<&SaveStop>,
+        live_rollback: bool,
         write: impl FnOnce(&Path, &PlaybackGate) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<SaveSettlement<T>, String> {
         // Advertise the stop slot before the writer can enter a blocking call.
@@ -1986,7 +2053,9 @@ impl Controller {
         };
         // Check policy and renderer again after observing settlement,
         // including for a replacement that has no FINALIZE exchange.
-        observe(true)?;
+        let needs_rollback = live_rollback
+            && matches!(&result, Ok(Err(e)) if !matches!(e, StoreError::DurabilityUncertain(_)));
+        observe(!needs_rollback)?;
         Ok(SaveSettlement { result, revoked })
     }
 
@@ -2142,14 +2211,14 @@ impl Controller {
         let plan = paper.as_ref().map_or(ApplyPlan::StartOrReplace, |shader| {
             self.apply_plan(&c, shader)
         });
+        let same_drop_stream = !c.restore
+            && quiet_exit.is_none()
+            && matches!(&self.active, ActiveSet::Shared(Some(slot)) if slot.can_update_drop(&c.profile));
         // Only an explicit Apply keeping this exact capture stream can reuse consent.
-        let needs_microphone_confirmation = paper
-            .as_ref()
-            .map(|shader| shader.audio)
-            .or_else(|| drop_settings.map(|s| s.audio))
-            .is_some_and(AudioMode::uses_microphone)
+        let needs_microphone_confirmation = c.profile.engine.audio_mode().uses_microphone()
             && !confirmed
-            && !(explicit_request && plan != ApplyPlan::StartOrReplace);
+            && (c.scene
+                || !(explicit_request && (same_drop_stream || plan != ApplyPlan::StartOrReplace)));
         if needs_microphone_confirmation && quiet_exit.is_none() {
             self.microphone_prompt = Some((id, c));
             return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
@@ -2191,8 +2260,7 @@ impl Controller {
         } else if let Some(settings) = drop_settings {
             // Validate arguments even for a pending microphone prompt. Actual
             // renderer startup still takes the separate consent flag below.
-            crate::drop::args(&c.profile, confirmed || needs_microphone_confirmation)
-                .map_err(|e| e.to_string())?;
+            crate::drop::args(&c.profile, true).map_err(|e| e.to_string())?;
             let bin = self.drop_renderer.clone().ok_or(crate::drop::MISSING)?;
             if crate::drop::has_external_presets(settings) {
                 let stop = drop_stop.insert(SaveStop::default());
@@ -2221,6 +2289,7 @@ impl Controller {
             self.microphone_prompt = Some((id, c));
             return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
         }
+        let mut drop_live = false;
         let (title, brightness) = if let Some(shader) = paper {
             let title = name(Path::new(shader.shader_path));
             let bytes = bytes.expect("prepared PaperToy payload");
@@ -2315,8 +2384,53 @@ impl Controller {
         } else {
             let (bin, title) = native.expect("prepared native renderer");
             self.check_quiet_transaction()?;
+            if !c.restore
+                && matches!(&self.active, ActiveSet::Shared(Some(slot))
+                if matches!(&slot.renderer, OwnedRenderer::Drop(renderer) if renderer.can_update(&slot.applied, &c.profile)))
+            {
+                if self.read_checked_profile(previous_intent)? != c.expected {
+                    return Err(self.needs_inspection("Saved wallpaper changed before live update"));
+                }
+                let stop = drop_stop.get_or_insert_with(SaveStop::default);
+                let mut progress = self.status_report(id, "Updating MilkDrop…".into(), false);
+                progress.save_progress = true;
+                progress.save_stop = Some(stop.clone());
+                emit(progress);
+                if let ActiveSet::Shared(Some(slot)) = &mut self.active
+                    && let OwnedRenderer::Drop(renderer) = &mut slot.renderer
+                {
+                    let mut guard = self.quiet.guard(&self.dir);
+                    drop_live = renderer
+                        .update(&slot.applied, &c.profile, || {
+                            guard()?;
+                            if stop.requested() || self.stop.load(Ordering::Acquire) {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
+                            Ok(())
+                        })
+                        .is_ok();
+                }
+                if !drop_live {
+                    // A partial update is not a confirmed snapshot. Never
+                    // leave that child playing if fallback is no longer legal.
+                    *may_restore = self.stop_renderers();
+                    self.check_quiet_transaction()?;
+                    if self.read_checked_profile(previous_intent)? != c.expected {
+                        return Err(
+                            self.needs_inspection("Saved wallpaper changed before live fallback")
+                        );
+                    }
+                }
+            }
+            let starting_drop = drop_settings.is_some() && drop_stop.is_none();
+            if starting_drop {
+                *drop_stop = Some(SaveStop::default());
+            }
+            let shutdown = self.stop.clone();
             let check_stop = || {
-                if drop_stop.as_ref().is_some_and(SaveStop::requested) {
+                if shutdown.load(Ordering::Acquire)
+                    || drop_stop.as_ref().is_some_and(SaveStop::requested)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "MilkDrop change cancelled",
@@ -2325,52 +2439,70 @@ impl Controller {
                 Ok(())
             };
             check_stop().map_err(|e| e.to_string())?;
-            // Reap the old child first, including any active microphone stream.
-            let stopped_microphone = self
-                .current_audio_owner()
-                .and_then(OwnedRenderer::audio)
-                .is_some_and(AudioMode::uses_microphone);
-            *may_restore = self.stop_renderers();
-            if stopped_microphone {
-                let mut progress =
-                    self.report(id, format!("Microphone stopped. Starting {title}…"), false);
-                // Keep Apply pending, but clear the capture indicator before
-                // waiting for a native renderer that may never report READY.
-                progress.save_progress = true;
-                progress.save_stop = drop_stop.clone();
-                emit(progress);
-            }
-            let started = if drop_settings.is_some() {
-                let mut quiet_guard = self.quiet.guard(&self.dir);
-                crate::drop::DropRenderer::start(
-                    &bin,
-                    &c.profile,
-                    &self.stop,
-                    || {
-                        quiet_guard()?;
-                        check_stop()
-                    },
-                    confirmed,
-                )
-                .map(|r| r.map(OwnedRenderer::Drop))
-            } else {
-                crate::pipes::PipesRenderer::start(
-                    &bin,
-                    &c.profile,
-                    &self.stop,
-                    self.quiet.guard(&self.dir),
-                )
-                .map(|r| r.map(OwnedRenderer::Pipes))
-            };
-            check_stop().map_err(|e| e.to_string())?;
-            self.check_quiet_transaction()?;
-            match started.map_err(|e| self.lost(format!("Cannot start {title}: {e}")))? {
-                Some(r) => self.set_shared_renderer(r, c.profile.clone(), id),
-                None => {
-                    let msg = Self::waiting_message(&c.profile.selected_output);
-                    self.waiting = Some(c);
-                    self.retry = true;
-                    return Ok(msg);
+            if !drop_live {
+                if drop_settings.is_some()
+                    && !confirmed
+                    && c.profile.engine.audio_mode().uses_microphone()
+                {
+                    self.paused = self.saved.is_some();
+                    *may_restore = false;
+                    self.microphone_prompt = Some((id, c));
+                    return Err(
+                        "MilkDrop live update failed. Confirm microphone capture to restart it."
+                            .into(),
+                    );
+                }
+                // Reap the old child first, including any active microphone stream.
+                let stopped_microphone = self
+                    .current_audio_owner()
+                    .and_then(OwnedRenderer::audio)
+                    .is_some_and(AudioMode::uses_microphone);
+                *may_restore |= self.stop_renderers();
+                if stopped_microphone || starting_drop {
+                    let text = if stopped_microphone {
+                        format!("Microphone stopped. Starting {title}…")
+                    } else {
+                        format!("Starting {title}…")
+                    };
+                    let mut progress = self.report(id, text, false);
+                    // Keep Apply interruptible while waiting for READY or legacy rejection.
+                    progress.save_progress = true;
+                    progress.save_stop = drop_stop.clone();
+                    emit(progress);
+                }
+                let started = if drop_settings.is_some() {
+                    let mut quiet_guard = self.quiet.guard(&self.dir);
+                    crate::drop::DropRenderer::start(
+                        &bin,
+                        &c.profile,
+                        &self.stop,
+                        || {
+                            quiet_guard()?;
+                            check_stop()
+                        },
+                        confirmed,
+                    )
+                    .map(|r| r.map(OwnedRenderer::Drop))
+                } else {
+                    crate::pipes::PipesRenderer::start(
+                        &bin,
+                        &c.profile,
+                        &self.stop,
+                        self.quiet.guard(&self.dir),
+                        confirmed,
+                    )
+                    .map(|r| r.map(OwnedRenderer::Pipes))
+                };
+                check_stop().map_err(|e| e.to_string())?;
+                self.check_quiet_transaction()?;
+                match started.map_err(|e| self.lost(format!("Cannot start {title}: {e}")))? {
+                    Some(r) => self.set_shared_renderer(r, c.profile.clone(), id),
+                    None => {
+                        let msg = Self::waiting_message(&c.profile.selected_output);
+                        self.waiting = Some(c);
+                        self.retry = true;
+                        return Ok(msg);
+                    }
                 }
             }
             (title, None)
@@ -2403,8 +2535,18 @@ impl Controller {
             emit,
             false,
             drop_stop.as_ref(),
+            drop_live,
             move |dir, gate| save_attempt(dir, gate, &candidate, intent),
-        )?;
+        );
+        let settlement = match settlement {
+            Ok(value) => value,
+            Err(error) => {
+                if drop_live {
+                    *may_restore |= self.stop_renderers();
+                }
+                return Err(error);
+            }
+        };
         if settlement.revoked.is_some()
             || matches!(
                 &settlement.result,
@@ -2456,6 +2598,28 @@ impl Controller {
             Err(e) => {
                 if trial {
                     self.decide(3, id, wire::ROLLED_BACK)?;
+                } else if drop_live {
+                    let restored = if let ActiveSet::Shared(Some(slot)) = &mut self.active
+                        && let OwnedRenderer::Drop(renderer) = &mut slot.renderer
+                    {
+                        let mut guard = self.quiet.guard(&self.dir);
+                        renderer
+                            .update(&c.profile, &slot.applied, || {
+                                guard()?;
+                                if self.stop.load(Ordering::Acquire)
+                                    || drop_stop.as_ref().is_some_and(SaveStop::requested)
+                                {
+                                    return Err(io::ErrorKind::Interrupted.into());
+                                }
+                                Ok(())
+                            })
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if !restored {
+                        *may_restore |= self.stop_renderers();
+                    }
                 } else if plan == ApplyPlan::StartOrReplace {
                     self.take_renderer();
                 }
@@ -2512,6 +2676,8 @@ impl Controller {
         let microphone_prompt = self.microphone_prompt.as_ref().and_then(|(token, c)| {
             let (audio, name) = if let Ok(s) = crate::drop::settings(&c.profile.engine) {
                 (s.audio, "MilkDrop")
+            } else if let store::Engine::Pipes { audio, .. } = &c.profile.engine {
+                (*audio, "3D Pipes")
             } else {
                 let g = wire::shader(&c.profile).ok()?;
                 (g.audio, g.shader_path)

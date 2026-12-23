@@ -38,6 +38,8 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   **Shadertoy** tab to search and import compatible single-pass and multi-pass
   shaders. Browsing and silent live/still previews run in a Bubblewrap sandbox
   and never interrupt your active wallpaper until you click **Apply wallpaper**.
+- **Community shaders:** Browse 16 original GPL-3.0 shaders offline, including
+  audio-reactive oscilloscope waves, a cobalt nebula, jade vaults, and neon rain.
 - **Spatial render-quality presets & per-display overrides:** Choose **Native**,
   **Balanced (75%)**, **Economy (50%)**, or **Custom** render sizes independently
   of frame rate, globally or per monitor, without changing display modes.
@@ -46,6 +48,11 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   Switching rows keeps each monitor's draft without starting playback. Only one
   monitor captures audio at a time. Applying in **All Displays** replaces the
   separate assignments with one shared wallpaper.
+- **Scenes:** Open **Scenes** in the Wallpaper workspace to save the last
+  confirmed setup, including all monitor assignments. **Load & Apply** recalls
+  it without needing the original GLSL library file. A scene that uses the
+  microphone always asks for fresh permission, and a scene cannot bypass Quiet
+  mode. Native engines and external preset files still need to be available.
 - **Audio-reactive playback:** Choose **Off**, **System playback**,
   **Microphone**, or **System + Microphone** with ephemeral microphone
   authorization, global defaults, strength controls, and per-item overrides.
@@ -64,6 +71,13 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   **Quiet mode** to halt all managed playback, audio capture, and automatic
   previews. Find it in **App Settings**. Turning it off leaves playback paused
   unless you explicitly choose to resume.
+
+**Keyboard shortcuts:** **Ctrl+Enter** applies wallpaper when Apply is available.
+**Ctrl+R** shuffles the visible Local or Community shaders, or makes a new
+MilkDrop DNA Mashup. **Ctrl+P** pauses or resumes wallpaper. **Ctrl+F** focuses
+Local or Community search. **Escape** clears that search or closes Manage
+folders. Editing fields and the GLSL editor keep their own keys, except for
+Escape in shader search.
 
 ## Home Manager
 
@@ -88,9 +102,13 @@ then the environment variable, then `PATH`. An explicitly empty environment
 variable disables `PATH` discovery. In Home Manager, you can set
 `programs.papertoy.pipesPackage` to your chosen `paperpipes` package instead.
 
-Select **3D Pipes** in the **Wallpaper** engine row to see a silent still and
-choose a theme, joints, seed, displays, and FPS cap. If the executable is
-absent, RunePaper hides the option and keeps any saved Pipes wallpaper.
+Select **3D Pipes** in the **Wallpaper** engine row. Choose from eight themes
+and adjust the joints, camera, finish, speed, pipe count, seed, displays, and
+FPS cap. The preview never captures audio. Wallpaper audio is off by default;
+system playback and microphone are separate choices, and microphone capture
+requires confirmation for each start. With per-monitor wallpapers, only one
+display can own audio at a time. If the executable is absent, RunePaper hides
+the option and keeps any saved Pipes wallpaper.
 
 ## Optional MilkDrop wallpapers
 
@@ -103,10 +121,11 @@ independently of `pipesPackage`. Neither engine is required.
 
 Choose **MilkDrop** in the **Wallpaper** engine row to use the bundled starters,
 open a local `.milk` preset or folder, or blend a second preset and adjust the
-effects. The preview uses a synthetic beat in a silent still image.
-**Apply wallpaper** starts playback;
-audio is off by default and microphone capture requires confirmation for each
-start. RunePaper hides the MilkDrop source if paperdrop is unavailable and leaves any saved
+effects, including Vignette and Chromatic in Post-FX. The silent preview uses
+a synthetic beat, never your audio. On a compatible running PaperDrop,
+**Apply wallpaper** can update effects or reroll a DNA Mashup without restarting
+the wallpaper. Audio is off by default, and starting microphone capture requires
+confirmation. RunePaper hides the MilkDrop source if paperdrop is unavailable and leaves any saved
 MilkDrop profile unchanged. **Experimental → External Engines** shows which
 executables RunePaper found and how to configure missing engines.
 

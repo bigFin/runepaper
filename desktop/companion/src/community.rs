@@ -134,6 +134,42 @@ static CATALOG: &[Shader] = &[
         tags: &["aurora", "starfield", "audio reactive"],
         source: include_str!("../community/VelvetAurora.glsl"),
     },
+    Shader {
+        id: "AnalogWaves",
+        title: "Analog Waves",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Turquoise and amber phosphor traces dance across an oscilloscope face.",
+        tags: &["oscilloscope", "ribbons", "audio reactive"],
+        source: include_str!("../community/AnalogWaves.glsl"),
+    },
+    Shader {
+        id: "CosmicNebula",
+        title: "Cosmic Nebula",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Starlight flickers through a cobalt nebula with a breathing amber core.",
+        tags: &["space", "starfield", "audio reactive"],
+        source: include_str!("../community/CosmicNebula.glsl"),
+    },
+    Shader {
+        id: "EmeraldCathedral",
+        title: "Emerald Cathedral",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Tall jade vaults frame shafts of light that pulse through drifting mist.",
+        tags: &["architecture", "everforest", "audio reactive"],
+        source: include_str!("../community/EmeraldCathedral.glsl"),
+    },
+    Shader {
+        id: "CyberRain",
+        title: "Cyber Rain",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Night rain cuts through neon haze as the beat sends ripples down the street.",
+        tags: &["rain", "neon", "audio reactive"],
+        source: include_str!("../community/CyberRain.glsl"),
+    },
 ];
 
 fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
@@ -207,7 +243,22 @@ fn update_filter(s: &mut Settings, tx: &mut Tx) {
     tx.scroll_to_y("community-list", 0.);
 }
 
-fn shuffle(s: &mut Settings, tx: &mut Tx) {
+pub(super) fn clear_search(s: &mut Settings, tx: &mut Tx) -> bool {
+    if s.community.query.text.is_empty() {
+        return false;
+    }
+    s.community.query = TextEdit::default();
+    update_filter(s, tx);
+    tx.focus("community-search", true);
+    true
+}
+
+pub(super) fn shuffle_enabled(s: &Settings) -> bool {
+    let current = s.community.selected.map(|shader| shader.id);
+    visible(s).any(|shader| Some(shader.id) != current)
+}
+
+pub(super) fn shuffle(s: &mut Settings, tx: &mut Tx) {
     let current = s.community.selected.map(|shader| shader.id);
     if let Some(shader) = favorites::shuffle(visible(s), |shader| Some(shader.id) == current) {
         select(s, shader);
@@ -215,7 +266,13 @@ fn shuffle(s: &mut Settings, tx: &mut Tx) {
     }
 }
 
-fn apply(s: &mut Settings) {
+pub(super) fn apply_enabled(s: &Settings) -> bool {
+    s.community.selected.is_some()
+        && s.community.pending.is_none()
+        && s.import_apply_blocked().is_none()
+}
+
+pub(super) fn apply(s: &mut Settings) {
     let Some(shader) = s.community.selected else {
         return;
     };
@@ -299,7 +356,6 @@ fn save(s: &mut Settings, apply: bool) {
 pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
     let b = &s.community;
     let note = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let current = b.selected.map(|shader| shader.id);
     let toolbar = row()
         .items_center()
         .gap(space::S1)
@@ -325,7 +381,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                 .press_on_return(),
         )
         .child(
-            shuffle_button(!visible(s).any(|shader| Some(shader.id) != current))
+            shuffle_button(!shuffle_enabled(s))
                 .on_press_tx(shuffle)
                 .build(k)
                 .key("community-shuffle")
@@ -413,7 +469,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                     .child(
                         Button::new(s.save_apply_label())
                             .variant(ButtonVariant::Contrast)
-                            .disabled(b.pending.is_some() || blocked.is_some())
+                            .disabled(!apply_enabled(s))
                             .on_press(move |s: &mut Settings| {
                                 if s.apply_intent() == intent {
                                     apply(s);
@@ -483,6 +539,10 @@ mod tests {
                 "SacredGeometry",
                 "PrismCaustics",
                 "VelvetAurora",
+                "AnalogWaves",
+                "CosmicNebula",
+                "EmeraldCathedral",
+                "CyberRain",
             ]
         );
         assert_eq!(ids("  RUNEPAPER "), ids(""));

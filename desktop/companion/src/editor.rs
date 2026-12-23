@@ -132,6 +132,11 @@ impl Editor {
             }
         }
     }
+    #[cfg(test)]
+    pub(super) fn source_focused(&self) -> bool {
+        self.source.focused
+    }
+
     pub fn dirty(&self) -> bool {
         !self.name.text.is_empty()
             || self.source.text != self.copy_source.as_deref().unwrap_or(TEMPLATE)

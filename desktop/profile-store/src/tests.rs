@@ -21,6 +21,9 @@ fn independent_fixture() -> WallpaperProfile {
                         theme: PipesTheme::Jade,
                         speed: None,
                         pipe_count: None,
+                        camera: Default::default(),
+                        finish: Default::default(),
+                        audio: Default::default(),
                         joints: PipesJoints::Mixed,
                         seed: Some(u64::MAX),
                     },
@@ -549,6 +552,8 @@ fn modern_audio_round_trips_without_downgrading_or_accepting_inactive_controls()
         (AudioRecipe::PrismBloom, "prism-bloom"),
         (AudioRecipe::BassRipple, "bass-ripple"),
         (AudioRecipe::KaleidoPulse, "kaleido-pulse"),
+        (AudioRecipe::FilmGrain, "film-grain"),
+        (AudioRecipe::RadialBlur, "radial-blur"),
     ] {
         for (style, style_id) in [
             (AudioVisualStyle::Blend, None),
@@ -1065,6 +1070,9 @@ fn pipes(seed: Option<u64>) -> ConfirmedProfile {
             theme: PipesTheme::Jade,
             speed: None,
             pipe_count: None,
+            camera: Default::default(),
+            finish: Default::default(),
+            audio: Default::default(),
             joints: PipesJoints::Mixed,
             seed,
         },
@@ -1351,6 +1359,8 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
         audio: AudioMode::Microphone,
         bloom: 0.0.try_into().unwrap(),
         mirror: DropMirror::Off,
+        vignette: 0.0.try_into().unwrap(),
+        chromatic: 0.0.try_into().unwrap(),
     };
     let profile = ConfirmedProfile {
         engine: Engine::Drop { settings },
@@ -1602,6 +1612,8 @@ fn native_expansions_validate_and_keep_legacy_defaults_absent() {
         PipesTheme::Cyber,
         PipesTheme::Copper,
         PipesTheme::Mono,
+        PipesTheme::Nord,
+        PipesTheme::Sunset,
     ] {
         for (speed, pipe_count, valid) in [
             (0.25, 1, true),
@@ -1617,6 +1629,9 @@ fn native_expansions_validate_and_keep_legacy_defaults_absent() {
                 seed: Some(7),
                 speed: Some(speed.try_into().unwrap()),
                 pipe_count: Some(pipe_count),
+                camera: Default::default(),
+                finish: Default::default(),
+                audio: Default::default(),
             };
             let text = toml::to_string(&engine).unwrap();
             assert_eq!(toml::from_str::<Engine>(&text).unwrap(), engine);
@@ -1629,6 +1644,98 @@ fn native_expansions_validate_and_keep_legacy_defaults_absent() {
             assert_eq!(profile.validate().is_ok(), valid);
         }
     }
+}
+
+#[test]
+fn round_two_drop_fx_default_omission_validation_and_round_trip() {
+    let legacy = toml::to_string(&DropSettings::default()).unwrap();
+    assert!(!legacy.contains("vignette") && !legacy.contains("chromatic"));
+    for field in ["vignette", "chromatic"] {
+        for (value, valid) in [
+            (0.0, true),
+            (0.52, true),
+            (1.0, true),
+            (-0.1, false),
+            (1.1, false),
+        ] {
+            let settings: DropSettings = toml::from_str(&format!("{field} = {value:.2}")).unwrap();
+            assert_eq!(settings.validate().is_ok(), valid);
+            let text = toml::to_string(&settings).unwrap();
+            assert_eq!(text.contains(field), value != 0.0);
+            assert_eq!(toml::from_str::<DropSettings>(&text).unwrap(), settings);
+        }
+    }
+}
+
+#[test]
+fn pipes_style_audio_defaults_round_trip_and_count_as_an_audio_owner() {
+    let legacy = "kind = 'pipes'\ntheme = 'jade'\njoints = 'mixed'\n";
+    let old: Engine = toml::from_str(legacy).unwrap();
+    let text = toml::to_string(&old).unwrap();
+    assert!(
+        ["camera", "finish", "audio"]
+            .iter()
+            .all(|key| !text.contains(key))
+    );
+    for camera in ["static", "orbit", "drift"] {
+        for finish in ["glossy", "matte", "metallic"] {
+            for audio in [
+                "off",
+                "system-playback",
+                "microphone",
+                "system-and-microphone",
+            ] {
+                let engine: Engine = toml::from_str(&format!(
+                    "{legacy}camera = '{camera}'\nfinish = '{finish}'\naudio = '{audio}'"
+                ))
+                .unwrap();
+                assert_eq!(
+                    toml::from_str::<Engine>(&toml::to_string(&engine).unwrap()).unwrap(),
+                    engine
+                );
+                let assignment = Assignment {
+                    render: Default::default(),
+                    engine,
+                };
+                assert_eq!(
+                    assignment.launch("DP-1").validate().is_ok(),
+                    audio != "system-and-microphone"
+                );
+                let mut shared = WallpaperProfile::Independent {
+                    assignments: BTreeMap::from([
+                        ("DP-1".into(), assignment.clone()),
+                        ("DP-2".into(), assignment),
+                    ]),
+                    overrides: Default::default(),
+                };
+                assert_eq!(shared.validate().is_ok(), audio == "off");
+                if let WallpaperProfile::Independent { assignments, .. } = &mut shared {
+                    for a in assignments.values_mut() {
+                        a.engine.disable_audio();
+                    }
+                }
+                assert!(shared.validate().is_ok());
+            }
+        }
+    }
+}
+
+#[test]
+fn round_two_beat_recipe_ids_and_default_strengths() {
+    assert_eq!(
+        (
+            AudioRecipe::FilmGrain.wire_id(),
+            AudioRecipe::FilmGrain.new_recipe_strength()
+        ),
+        (9, Some(55))
+    );
+    assert_eq!(
+        (
+            AudioRecipe::RadialBlur.wire_id(),
+            AudioRecipe::RadialBlur.new_recipe_strength()
+        ),
+        (10, Some(60))
+    );
 }
 
 #[test]

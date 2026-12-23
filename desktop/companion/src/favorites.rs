@@ -17,18 +17,18 @@ const MAX_ENTRIES: usize = 512;
 const MAX_BYTES: usize = 256 * 1024;
 const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(super) struct SaveQueue {
-    writes: Sender<String>,
+pub(super) struct SaveQueue<T = String> {
+    writes: Sender<T>,
     finished: Receiver<()>,
     queued: bool,
 }
 
-pub(super) struct SaveWorker {
-    writes: Receiver<String>,
+pub(super) struct SaveWorker<T> {
+    writes: Receiver<T>,
     finished: Sender<()>,
 }
 
-pub(super) fn save_channel() -> (SaveQueue, SaveWorker) {
+pub(super) fn save_channel<T>() -> (SaveQueue<T>, SaveWorker<T>) {
     let (send, receive) = mpsc::channel();
     let (finished, wait) = mpsc::channel();
     (
@@ -44,34 +44,33 @@ pub(super) fn save_channel() -> (SaveQueue, SaveWorker) {
     )
 }
 
-impl SaveQueue {
-    pub fn send(&mut self, text: String) -> io::Result<()> {
+impl<T> SaveQueue<T> {
+    pub fn send(&mut self, write: T) -> io::Result<()> {
         self.writes
-            .send(text)
-            .map_err(|_| io::Error::other("Favorites worker is unavailable"))?;
+            .send(write)
+            .map_err(|_| io::Error::other("Save worker is unavailable"))?;
         self.queued = true;
         Ok(())
     }
 
-    pub fn flush_on_quit(self) {
-        let Self {
-            writes,
-            finished,
-            queued,
-        } = self;
-        drop(writes);
-        // The UI cannot enqueue writes until it has merged the initial read.
-        // In particular, never wait for a worker blocked opening that file.
-        if queued {
-            let _ = finished.recv_timeout(QUIT_FLUSH_TIMEOUT);
-        }
+    pub fn close(self) -> Option<Receiver<()>> {
+        drop(self.writes);
+        self.queued.then_some(self.finished)
     }
 }
 
-impl SaveWorker {
+pub(super) fn flush_on_quit(completions: impl IntoIterator<Item = Receiver<()>>) {
+    let deadline = std::time::Instant::now() + QUIT_FLUSH_TIMEOUT;
+    for finished in completions {
+        let _ =
+            finished.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
+}
+
+impl<T> SaveWorker<T> {
     pub fn run(
         self,
-        mut save: impl FnMut(&str) -> io::Result<()>,
+        mut save: impl FnMut(&T) -> io::Result<()>,
         mut report: impl FnMut(io::Result<()>),
     ) {
         let Self { writes, finished } = self;

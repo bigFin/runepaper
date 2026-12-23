@@ -41,6 +41,12 @@ pub(super) struct Slot {
     pub generation: u64,
 }
 
+impl Slot {
+    pub(super) fn can_update_drop(&self, profile: &ConfirmedProfile) -> bool {
+        matches!(&self.renderer, OwnedRenderer::Drop(renderer) if renderer.can_update(&self.applied, profile))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Change {
     wallpaper: WallpaperProfile,
@@ -138,6 +144,7 @@ impl Controller {
                 restore: false,
                 initialize_draft: false,
                 apply_id: Some(id),
+                scene: false,
             });
         }
         let DisplayTarget::Named(key) = &profile.selected_output else {
@@ -198,6 +205,7 @@ impl Controller {
             restore,
             initialize_draft: false,
             apply_id,
+            scene: false,
         })
     }
 
@@ -245,7 +253,10 @@ impl Controller {
                         mode: settings.audio,
                         ..Default::default()
                     },
-                    Engine::Pipes { .. } => unreachable!(),
+                    Engine::Pipes { audio, .. } => store::AudioSettings {
+                        mode: *audio,
+                        ..Default::default()
+                    },
                 };
                 owner.disable_audio();
                 match &mut assignments
@@ -264,7 +275,7 @@ impl Controller {
                         }
                     }
                     Engine::Drop { settings } => settings.audio = audio.mode,
-                    Engine::Pipes { .. } => return Err("3D Pipes does not capture audio.".into()),
+                    Engine::Pipes { audio: target, .. } => *target = audio.mode,
                 }
             }
             Action::CopyShared => {
@@ -412,6 +423,7 @@ impl Controller {
                 &profile,
                 &self.stop,
                 guard,
+                confirmed,
             )
             .map_err(|e| e.to_string())?
             .map(OwnedRenderer::Pipes),
@@ -505,9 +517,10 @@ impl Controller {
     ) -> Result<String, String> {
         let from_quiet = quiet_exit.is_some();
         self.check_apply_policy(*quiet_exit)?;
-        let (mut c, confirmed) = match submission {
-            Submission::Request(c) | Submission::Retry(c) => (c, false),
-            Submission::Confirmed(c) => (c, true),
+        let (mut c, confirmed, explicit_request) = match submission {
+            Submission::Request(c) => (c, false, true),
+            Submission::Retry(c) => (c, false, false),
+            Submission::Confirmed(c) => (c, true, false),
         };
         let change = c.independent.take().unwrap();
         let wallpaper = &change.wallpaper;
@@ -538,7 +551,7 @@ impl Controller {
             {
                 continue;
             }
-            let target = change.target.as_ref() == Some(key);
+            let target = c.scene || change.target.as_ref() == Some(key);
             let changed = prior.get(key) != Some(assignment);
             let carry_legacy = self.renderer_matches_saved
                 && matches!(c.expected.as_ref().map(|s| &s.profile),
@@ -554,7 +567,8 @@ impl Controller {
                 .find(|(name, _)| *name == key)
                 .map(|(_, slot)| slot);
             let launch = assignment.launch(key);
-            if slot.is_some_and(|s| s.applied == launch) {
+            let identical = slot.is_some_and(|s| s.applied == launch);
+            if identical && !c.scene {
                 requested.insert(key.clone());
                 continue;
             }
@@ -584,6 +598,15 @@ impl Controller {
                 }
                 continue;
             }
+            if c.scene && assignment.engine.audio_mode().uses_microphone() && !confirmed {
+                // Recall is a new use of this saved capture mode, even when
+                // the identical stream is already running on this output.
+                microphone = Some(launch.clone());
+            }
+            if identical {
+                requested.insert(key.clone());
+                continue;
+            }
             let p = match self.prepare(launch, slot.map(|s| &s.renderer), c.restore) {
                 Ok(plan) => plan,
                 Err(error) if c.restore => {
@@ -593,8 +616,12 @@ impl Controller {
                 Err(error) => return Err(error),
             };
             if assignment.engine.audio_mode().uses_microphone()
+                && !c.scene
                 && p.plan == ApplyPlan::StartOrReplace
                 && !confirmed
+                && !(explicit_request
+                    && !c.restore
+                    && slot.is_some_and(|s| s.can_update_drop(&p.profile)))
             {
                 if from_quiet {
                     microphone = Some(p.profile.clone());
@@ -609,6 +636,12 @@ impl Controller {
             }
             requested.insert(key.clone());
             prepared.push((key.clone(), p));
+        }
+        if !from_quiet && let Some(profile) = microphone.take() {
+            c.profile = profile;
+            c.independent = Some(change);
+            self.microphone_prompt = Some((id, c));
+            return Err("Open Settings to confirm microphone capture for this wallpaper.".into());
         }
         // Start the audio owner last. In particular, replacing a previous
         // owner with a muted renderer must reap its capture before that point.
@@ -662,10 +695,12 @@ impl Controller {
         let mut replaced = BTreeMap::new();
         let mut started = Vec::new();
         let mut trials = BTreeMap::new();
+        let mut drop_trials = BTreeMap::new();
         let mut unchanged = BTreeMap::new();
         let mut waiting_for = None;
         let epoch = self.quiet.epoch;
         let mut stopped_save = false;
+        let mut needs_fresh_consent = false;
         let previous_shared = self.active.shared().is_some();
         let shared_matches = self.renderer_matches_saved
             && matches!(&self.active, ActiveSet::Shared(Some(slot))
@@ -706,6 +741,58 @@ impl Controller {
                         {
                             self.check_drop_presets(settings, id, emit, &stop, None)?;
                         }
+                        if !c.restore
+                            && self.active.named().any(|(name, slot)| {
+                                name == &key && slot.can_update_drop(&p.profile)
+                            })
+                            && self.read_checked_profile(previous_intent)? != c.expected
+                        {
+                            return Err(self
+                                .needs_inspection("Saved assignments changed before live update"));
+                        }
+                        if !c.restore
+                            && let Some(slot) = self.active.named_mut().unwrap().get_mut(&key)
+                            && let OwnedRenderer::Drop(renderer) = &mut slot.renderer
+                            && renderer.can_update(&slot.applied, &p.profile)
+                        {
+                            let mut guard = self.quiet.guard(&self.dir);
+                            let updated = renderer
+                                .update(&slot.applied, &p.profile, || {
+                                    guard()?;
+                                    if stop.requested() || self.stop.load(Ordering::Acquire) {
+                                        return Err(io::ErrorKind::Interrupted.into());
+                                    }
+                                    Ok(())
+                                })
+                                .is_ok();
+                            drop(guard);
+                            if updated {
+                                drop_trials.insert(key, p.profile);
+                                continue;
+                            }
+                            // An error may have followed a successful MASHUP.
+                            // Reap the partially changed child before fallback.
+                            if let Some(old) = self.remove_slot(&key) {
+                                replaced.insert(key.clone(), old);
+                            }
+                            self.check_quiet_transaction()?;
+                            if stop.requested() || self.stop.load(Ordering::Acquire) {
+                                return Err("Wallpaper change cancelled.".into());
+                            }
+                            if self.read_checked_profile(previous_intent)? != c.expected {
+                                return Err(self.needs_inspection(
+                                    "Saved assignments changed before live fallback",
+                                ));
+                            }
+                        }
+                        if !confirmed
+                            && p.profile.engine.audio_mode().uses_microphone()
+                            && matches!(p.profile.engine, Engine::Drop { .. })
+                        {
+                            c.profile = p.profile;
+                            needs_fresh_consent = true;
+                            return Err("MilkDrop live update failed. Confirm microphone capture to restart it.".into());
+                        }
                         if let Some(old) = self.remove_slot(&key) {
                             replaced.insert(key.clone(), old);
                         }
@@ -736,6 +823,7 @@ impl Controller {
                     emit,
                     false,
                     Some(&stop),
+                    !drop_trials.is_empty(),
                     move |dir, gate| {
                         intent.publish(gate.directory())?;
                         store::save_wallpaper(dir, expected.as_ref(), &next)
@@ -786,7 +874,10 @@ impl Controller {
                             slot.applied = profile;
                             slot.generation = id;
                         }
-                        for (key, profile) in unchanged {
+                        for (key, profile) in unchanged
+                            .into_iter()
+                            .chain(std::mem::take(&mut drop_trials))
+                        {
                             if let Some(slot) = self.active.named_mut().unwrap().get_mut(&key) {
                                 slot.applied = profile;
                                 slot.generation = id;
@@ -847,9 +938,40 @@ impl Controller {
                 self.active.named().count()
             ))
         })();
+        self.refresh_quiet();
+        // Keep the stop slot open while reversing live changes. Each wait
+        // checks the same slot; a stop must not wait behind another monitor.
+        if result.is_err() && !stopped_save && self.saved == c.expected && self.quiet.epoch == epoch
+        {
+            while !stop.requested() && !self.stop.load(Ordering::Acquire) {
+                let Some((key, next)) = drop_trials.pop_first() else {
+                    break;
+                };
+                let restored = if let Some(slot) = self.active.named_mut().unwrap().get_mut(&key)
+                    && let OwnedRenderer::Drop(renderer) = &mut slot.renderer
+                {
+                    let mut guard = self.quiet.guard(&self.dir);
+                    renderer
+                        .update(&next, &slot.applied, || {
+                            guard()?;
+                            if stop.requested() || self.stop.load(Ordering::Acquire) {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
+                            Ok(())
+                        })
+                        .is_ok()
+                } else {
+                    false
+                };
+                if !restored {
+                    self.remove_slot(&key);
+                }
+            }
+        }
         if let Some(quiet) = stop.take(true) {
             self.stop_renderers();
             self.paused = true;
+            self.defer_restore = true;
             self.waiting = None;
             return Err(if quiet {
                 self.set_quiet(true).unwrap_or_else(|e| e)
@@ -918,6 +1040,19 @@ impl Controller {
                 self.retry = true;
                 return Ok(message);
             }
+        }
+        // Revocation or an uncertain save must not leave a provisional FX
+        // change running under an older applied snapshot.
+        for key in drop_trials.keys() {
+            self.remove_slot(key);
+        }
+        if needs_fresh_consent
+            && !self.recovery
+            && !self.quiet().blocks_playback()
+            && !self.stop.load(Ordering::Acquire)
+        {
+            c.independent = Some(change);
+            self.microphone_prompt = Some((id, c));
         }
         result
     }

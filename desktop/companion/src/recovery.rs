@@ -238,6 +238,8 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 audio,
                 bloom,
                 mirror,
+                vignette,
+                chromatic,
             } = settings;
             h.update(&[2]);
             match preset {
@@ -308,6 +310,11 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 h.update(&f64::from(*bloom).to_le_bytes());
                 text(&mut h, mirror.as_str());
             }
+            if f64::from(*vignette) != 0. || f64::from(*chromatic) != 0. {
+                h.update(b"drop-post-fx\0");
+                h.update(&f64::from(*vignette).to_le_bytes());
+                h.update(&f64::from(*chromatic).to_le_bytes());
+            }
         }
         Engine::Pipes {
             theme,
@@ -315,6 +322,9 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             seed,
             speed,
             pipe_count,
+            camera,
+            finish,
+            audio,
         } => {
             h.update(&[
                 1,
@@ -325,6 +335,8 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                     PipesTheme::Cyber => 3,
                     PipesTheme::Copper => 4,
                     PipesTheme::Mono => 5,
+                    PipesTheme::Nord => 6,
+                    PipesTheme::Sunset => 7,
                 },
                 match joints {
                     PipesJoints::Classic => 0,
@@ -341,6 +353,28 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 if let Some(speed) = speed {
                     h.update(&f64::from(*speed).to_le_bytes());
                 }
+            }
+            if !camera.is_static() || !finish.is_glossy() || *audio != AudioMode::Off {
+                use papertoy_profile_store::{PipesCamera::*, PipesFinish::*};
+                h.update(b"pipes-style-audio\0");
+                h.update(&[
+                    match camera {
+                        Static => 0,
+                        Orbit => 1,
+                        Drift => 2,
+                    },
+                    match finish {
+                        Glossy => 0,
+                        Matte => 1,
+                        Metallic => 2,
+                    },
+                    match audio {
+                        AudioMode::Off => 0,
+                        AudioMode::SystemPlayback => 1,
+                        AudioMode::Microphone => 2,
+                        AudioMode::SystemAndMicrophone => 3,
+                    },
+                ]);
             }
         }
     }
@@ -487,6 +521,9 @@ mod tests {
                 pipe_count: None,
                 joints: PipesJoints::Mixed,
                 seed: Some(u64::MAX),
+                camera: Default::default(),
+                finish: Default::default(),
+                audio: Default::default(),
             },
             ..bundle.clone()
         };
@@ -497,6 +534,31 @@ mod tests {
             pipes,
         ]
     }
+    #[test]
+    fn round_two_fields_extend_recovery_identity_without_changing_default_bytes() {
+        use papertoy_profile_store::{Engine, PipesCamera, PipesFinish};
+        let drop = crate::drop::fixture();
+        let pipes = crate::pipes::fixture();
+        let mut hashes = std::collections::BTreeSet::new();
+        for (profile, n) in [(&drop, 2), (&pipes, 3)] {
+            assert!(hashes.insert(identity(7, profile).to_string()));
+            for i in 0..n {
+                let mut changed = profile.clone();
+                match &mut changed.engine {
+                    Engine::Drop { settings } if i == 0 => {
+                        settings.vignette = 0.5.try_into().unwrap()
+                    }
+                    Engine::Drop { settings } => settings.chromatic = 0.5.try_into().unwrap(),
+                    Engine::Pipes { camera, .. } if i == 0 => *camera = PipesCamera::Orbit,
+                    Engine::Pipes { finish, .. } if i == 1 => *finish = PipesFinish::Metallic,
+                    Engine::Pipes { audio, .. } => *audio = AudioMode::Microphone,
+                    _ => unreachable!(),
+                }
+                assert!(hashes.insert(identity(7, &changed).to_string()));
+            }
+        }
+    }
+
     #[test]
     fn legacy_hashes_with_and_without_controls() {
         // Captured from the original v1 identity before introducing Engine.
@@ -622,7 +684,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hashes.len(), 252);
+        assert_eq!(hashes.len(), 308);
     }
 
     #[test]
@@ -764,6 +826,9 @@ mod tests {
                 seed: Some(u64::MAX),
                 speed: Some(2.5.try_into().unwrap()),
                 pipe_count: Some(4),
+                camera: Default::default(),
+                finish: Default::default(),
+                audio: Default::default(),
             };
             p.validate().unwrap();
             hashes.push(identity(7, &p).to_string());

@@ -133,6 +133,8 @@ pub enum AudioRecipe {
     PrismBloom,
     BassRipple,
     KaleidoPulse,
+    FilmGrain,
+    RadialBlur,
 }
 impl AudioRecipe {
     pub fn wire_id(self) -> u8 {
@@ -146,12 +148,16 @@ impl AudioRecipe {
             Self::PrismBloom => 6,
             Self::BassRipple => 7,
             Self::KaleidoPulse => 8,
+            Self::FilmGrain => 9,
+            Self::RadialBlur => 10,
         }
     }
     pub fn new_recipe_strength(self) -> Option<u8> {
         match self {
             Self::PrismBloom | Self::BassRipple => Some(65),
             Self::KaleidoPulse => Some(60),
+            Self::FilmGrain => Some(55),
+            Self::RadialBlur => Some(60),
             _ => None,
         }
     }
@@ -351,7 +357,15 @@ impl SavedProfile {
 }
 
 /// A launcher record, as distinct from the specification for one child.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Direct Serde snapshots are for auxiliary stores. The launcher still uses
+// DocumentV2 and the explicit versioned encoders/decoders below.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "policy",
+    content = "snapshot",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
 pub enum WallpaperProfile {
     Shared(ConfirmedProfile),
     Independent {
@@ -407,11 +421,14 @@ pub fn valid_output(s: &str) -> bool {
 }
 
 impl Engine {
+    pub fn uses_audio(&self) -> bool {
+        self.audio_mode() != AudioMode::Off
+    }
     pub fn audio_mode(&self) -> AudioMode {
         match self {
             Self::PaperToy { audio, .. } => audio.mode,
             Self::Drop { settings } => settings.audio,
-            Self::Pipes { .. } => AudioMode::Off,
+            Self::Pipes { audio, .. } => *audio,
         }
     }
 
@@ -419,7 +436,7 @@ impl Engine {
         match self {
             Self::PaperToy { audio, .. } => *audio = AudioSettings::default(),
             Self::Drop { settings } => settings.audio = AudioMode::Off,
-            Self::Pipes { .. } => (),
+            Self::Pipes { audio, .. } => *audio = AudioMode::Off,
         }
     }
 }
@@ -469,7 +486,7 @@ impl WallpaperProfile {
                 }
                 if assignments
                     .values()
-                    .filter(|a| a.engine.audio_mode() != AudioMode::Off)
+                    .filter(|a| a.engine.uses_audio())
                     .count()
                     > 1
                 {
@@ -533,6 +550,12 @@ pub enum Engine {
         speed: Option<DropNumber>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pipe_count: Option<u8>,
+        #[serde(default, skip_serializing_if = "PipesCamera::is_static")]
+        camera: PipesCamera,
+        #[serde(default, skip_serializing_if = "PipesFinish::is_glossy")]
+        finish: PipesFinish,
+        #[serde(default, skip_serializing_if = "AudioMode::is_off")]
+        audio: AudioMode,
     },
 }
 
@@ -605,6 +628,34 @@ pub enum PipesTheme {
     Cyber,
     Copper,
     Mono,
+    Nord,
+    Sunset,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipesCamera {
+    #[default]
+    Static,
+    Orbit,
+    Drift,
+}
+impl PipesCamera {
+    pub fn is_static(&self) -> bool {
+        *self == Self::Static
+    }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipesFinish {
+    #[default]
+    Glossy,
+    Matte,
+    Metallic,
+}
+impl PipesFinish {
+    pub fn is_glossy(&self) -> bool {
+        *self == Self::Glossy
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -710,8 +761,14 @@ impl ConfirmedProfile {
                 }
             }
             Engine::Pipes {
-                speed, pipe_count, ..
+                speed,
+                pipe_count,
+                audio,
+                ..
             } => {
+                if *audio == AudioMode::SystemAndMicrophone {
+                    return Err("3D Pipes supports one audio source at a time.");
+                }
                 if speed.is_some_and(|v| !(0.25..=4.0).contains(&f64::from(v))) {
                     return Err("Pipe speed must be from 0.25 to 4.");
                 }

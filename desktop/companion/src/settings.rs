@@ -8,12 +8,13 @@ use crate::controller::{
 use crate::favorites::{self, Favorites};
 use crate::live_preview::{Document, Frame, Generation, Mode};
 use crate::render_preferences::{Policy, Store, Wallpaper};
+use crate::scenes::Scenes;
 use crate::screensaver::ScreensaverState;
 use crate::updater::{self, Request as UpdateRequest, UpdateState};
 use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{
-    AudioMode, AudioRecipe, AudioSettings, ConfirmedProfile, DisplayTarget, Engine, PipesJoints,
-    PipesTheme, RenderPreferences,
+    AudioMode, AudioRecipe, AudioSettings, ConfirmedProfile, DisplayTarget, Engine, PipesCamera,
+    PipesFinish, PipesJoints, PipesTheme, RenderPreferences,
 };
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
@@ -99,8 +100,9 @@ pub(super) enum AudioEdit {
     Mode,
     Effects,
     DropMode,
+    PipesMode,
 }
-type AudioEdits = [u64; 3];
+type AudioEdits = [u64; 4];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Workspace {
@@ -145,6 +147,9 @@ pub(super) struct PreferenceDraftState {
 pub(super) struct PipesDraft {
     theme: PipesTheme,
     mixed: bool,
+    camera: PipesCamera,
+    finish: PipesFinish,
+    audio: AudioMode,
     seed: rune::TextEdit,
     speed: rune::TextEdit,
     pipe_count: rune::TextEdit,
@@ -179,6 +184,7 @@ pub(super) struct MonitorDraft {
 enum MonitorAudio {
     PaperToy(AudioSettings),
     Drop(AudioMode),
+    Pipes(AudioMode),
 }
 
 pub(super) struct MonitorSubmission {
@@ -198,6 +204,9 @@ impl Default for PipesDraft {
         Self {
             theme: PipesTheme::Classic,
             mixed: false,
+            camera: Default::default(),
+            finish: Default::default(),
+            audio: Default::default(),
             seed: Default::default(),
             speed: Default::default(),
             pipe_count: Default::default(),
@@ -215,6 +224,9 @@ impl PipesDraft {
             seed,
             speed,
             pipe_count,
+            camera,
+            finish,
+            audio,
         } = profile.engine
         else {
             return None;
@@ -225,6 +237,9 @@ impl PipesDraft {
         Some(Self {
             theme,
             mixed: joints == PipesJoints::Mixed,
+            camera,
+            finish,
+            audio,
             seed: field(seed),
             speed: field(speed),
             pipe_count: field(pipe_count),
@@ -289,6 +304,9 @@ impl PipesDraft {
             seed,
             speed,
             pipe_count,
+            camera: self.camera,
+            finish: self.finish,
+            audio: self.audio,
         })
     }
     fn profile(&self) -> Result<ConfirmedProfile, &'static str> {
@@ -343,6 +361,11 @@ pub struct Settings {
     pub(super) favorites: Favorites,
     pub(super) favorites_worker: Option<favorites::SaveQueue>,
     pub(super) favorites_notice: String,
+    pub(super) scenes: Scenes,
+    pub(super) scenes_worker: Option<favorites::SaveQueue<crate::scenes::SceneWrite>>,
+    pub(super) scene_name: rune::TextEdit,
+    pub(super) scenes_open: bool,
+    pub(super) scenes_notice: String,
     pub(super) library_favorites_only: bool,
     pub(super) editor: crate::editor::Editor,
     pub validator: Option<SyncSender<Request>>,
@@ -737,7 +760,7 @@ impl Settings {
         let mut draft = Self::monitor_draft_from(profile, Some(source));
         let generation = self.next_draft_generation();
         draft.source_generation = generation;
-        draft.audio_edits = [generation; 3];
+        draft.audio_edits = [generation; 4];
         self.install_monitor_draft(draft);
     }
 
@@ -757,7 +780,7 @@ impl Settings {
         match self.confirmed_monitor_engine(key)? {
             Engine::PaperToy { audio, .. } => Some(MonitorAudio::PaperToy(*audio)),
             Engine::Drop { settings } => Some(MonitorAudio::Drop(settings.audio)),
-            Engine::Pipes { .. } => None,
+            Engine::Pipes { audio, .. } => Some(MonitorAudio::Pipes(*audio)),
         }
     }
 
@@ -822,7 +845,7 @@ impl Settings {
                 } else {
                     self.monitor_drafts
                         .get(key)
-                        .map_or([0; 3], |draft| draft.audio_edits)
+                        .map_or([0; 4], |draft| draft.audio_edits)
                 };
                 audio.insert(key.clone(), (self.confirmed_monitor_audio(key), edits));
             }
@@ -873,7 +896,7 @@ impl Settings {
                 continue;
             };
             if active.as_ref() == Some(&key) {
-                let [mode, effects, drop_mode] = self.audio_edits;
+                let [mode, effects, drop_mode, pipes_mode] = self.audio_edits;
                 match after {
                     MonitorAudio::PaperToy(a) => {
                         if mode == submitted[AudioEdit::Mode as usize] {
@@ -891,10 +914,15 @@ impl Settings {
                     {
                         self.drop_draft.set_audio(mode)
                     }
+                    MonitorAudio::Pipes(mode)
+                        if pipes_mode == submitted[AudioEdit::PipesMode as usize] =>
+                    {
+                        self.pipes.audio = mode
+                    }
                     _ => (),
                 }
             } else if let Some(draft) = self.monitor_drafts.get_mut(&key) {
-                let [mode, effects, drop_mode] = draft.audio_edits;
+                let [mode, effects, drop_mode, pipes_mode] = draft.audio_edits;
                 match after {
                     MonitorAudio::PaperToy(a) => {
                         if mode == submitted[AudioEdit::Mode as usize] {
@@ -911,6 +939,11 @@ impl Settings {
                         if drop_mode == submitted[AudioEdit::DropMode as usize] =>
                     {
                         draft.drop.set_audio(mode)
+                    }
+                    MonitorAudio::Pipes(mode)
+                        if pipes_mode == submitted[AudioEdit::PipesMode as usize] =>
+                    {
+                        draft.pipes.audio = mode
                     }
                     _ => (),
                 }
@@ -977,7 +1010,9 @@ impl Settings {
         {
             return;
         }
-        if self.workspace == Workspace::Drop || next == Workspace::Drop {
+        if matches!(self.workspace, Workspace::Drop | Workspace::Pipes)
+            || matches!(next, Workspace::Drop | Workspace::Pipes)
+        {
             self.invalidate_microphone_prompt();
         }
         if next == Workspace::Drop {
@@ -987,7 +1022,6 @@ impl Settings {
             }
         }
         if next == Workspace::Pipes {
-            self.invalidate_microphone_prompt();
             self.pipes.touched = true;
             if !self.quiet.blocks_playback() && !self.quiet_starting {
                 self.preview_needs_choice = false;
@@ -1570,6 +1604,67 @@ impl Settings {
         self.favorites_notice = result
             .err()
             .map_or_else(String::new, |e| format!("Could not save Favorites: {e}"));
+    }
+    fn queue_scene(
+        worker: Option<&mut favorites::SaveQueue<crate::scenes::SceneWrite>>,
+        text: String,
+    ) -> std::io::Result<()> {
+        worker
+            .ok_or_else(|| std::io::Error::other("Scenes worker is unavailable"))?
+            .send(crate::scenes::SceneWrite::Snapshot(text))
+    }
+
+    pub(super) fn scenes_loaded(&mut self, loaded: Scenes) {
+        let result = self.scenes.finish_load(loaded).and_then(|merged| {
+            merged.map_or(Ok(()), |text| {
+                Self::queue_scene(self.scenes_worker.as_mut(), text)
+            })
+        });
+        if result.is_err() {
+            self.scenes_saved(result);
+        }
+    }
+
+    pub(super) fn scenes_saved(&mut self, result: std::io::Result<()>) {
+        self.scenes_notice = result
+            .err()
+            .map_or_else(String::new, |error| error.to_string());
+    }
+
+    pub(super) fn save_scene(&mut self) {
+        let Some(wallpaper) = self.saved_wallpaper.clone() else {
+            return;
+        };
+        let result = self
+            .scenes
+            .insert(&self.scene_name.text, wallpaper, |text| {
+                Self::queue_scene(self.scenes_worker.as_mut(), text)
+            });
+        if result.is_ok() {
+            self.scene_name = Default::default();
+        }
+        self.scenes_saved(result);
+    }
+
+    fn scene_apply_enabled(&self) -> bool {
+        self.page == Page::Wallpaper
+            && !self.folders.open
+            && self.apply_intent().is_some()
+            && !self.apply_pending()
+            && self.microphone_prompt.is_none()
+            && !(self.editor.open && self.editor.dirty())
+    }
+
+    fn apply_scene(&mut self, key: &str) {
+        if self.scene_apply_enabled()
+            && let Some(scene) = self.scenes.get(key)
+        {
+            let wallpaper = scene.wallpaper.clone();
+            self.community.cancel_apply();
+            self.shadertoy.pause_validation();
+            self.common_import.cancel_apply();
+            self.send_gui_apply(Action::ApplyScene(wallpaper));
+        }
     }
     fn status(&mut self, value: String) {
         self.set_status(StatusKind::Notice, value);
@@ -2156,6 +2251,20 @@ impl Settings {
                     .preview_draft(self.selected().map(PathBuf::as_path))
                     .is_ok())
     }
+
+    fn wallpaper_apply_enabled(&self) -> bool {
+        self.page == Page::Wallpaper
+            && !self.folders.open
+            && self.microphone_prompt.is_none()
+            && !self.apply_pending()
+            && self.apply_intent().is_some()
+            && match self.workspace {
+                Workspace::Local => self.local_apply_ready(),
+                Workspace::Pipes => self.pipes.profile().is_ok(),
+                Workspace::Drop => self.drop_draft.profile().is_ok(),
+                _ => false,
+            }
+    }
     pub(super) fn effective_render(
         &self,
         defaults: RenderPreferences,
@@ -2587,15 +2696,7 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
             })
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Large)
-            .disabled(
-                s.apply_pending()
-                    || intent.is_none()
-                    || match s.workspace {
-                        Workspace::Drop => s.drop_draft.profile().is_err(),
-                        Workspace::Pipes => s.pipes.profile().is_err(),
-                        _ => !s.local_apply_ready(),
-                    },
-            )
+            .disabled(!s.wallpaper_apply_enabled())
             .on_press_tx(move |s: &mut Settings, tx| {
                 if intent.is_some() && s.apply_intent() == intent {
                     s.apply(tx);
@@ -2671,6 +2772,218 @@ fn library_confirmed_notice(s: &Settings) -> Option<String> {
     ))
 }
 
+pub(super) fn shortcut(s: &mut Settings, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    use rune::Key;
+    if tx.key_repeat() || tx.focus_within("shader-source") {
+        return false;
+    }
+    let wallpaper = s.page == Page::Wallpaper && !s.folders.open;
+    let search = wallpaper
+        .then_some(match s.workspace {
+            Workspace::Local => Some("library-search"),
+            Workspace::Community => Some("community-search"),
+            _ => None,
+        })
+        .flatten();
+
+    if event.key == Key::Escape && event.mods == rune::Mods::default() {
+        // Escape is a deliberate clear action only in the active search;
+        // every other text field (and Rune's IME) keeps its own Escape.
+        if tx.text_focused() && !search.is_some_and(|key| tx.focus_within(key)) {
+            return false;
+        }
+        if s.folders.open {
+            crate::folders::close(s, tx);
+            return true;
+        }
+        return match search {
+            Some("library-search") if !s.library_search.text.is_empty() => {
+                clear_local_search(s, tx);
+                true
+            }
+            Some("community-search") => crate::community::clear_search(s, tx),
+            _ => false,
+        };
+    }
+    let m = event.mods;
+    if tx.text_focused()
+        || !m.ctrl
+        || m.alt
+        || m.shift
+        || m.logo
+        || tx.key_modifier_state().alt_graph()
+        || tx.key_modifier_state().hyper()
+        || tx.key_modifier_state().xkb_meta()
+    {
+        return false;
+    }
+    match event.key {
+        Key::Enter if s.wallpaper_apply_enabled() => s.apply(tx),
+        Key::Enter
+            if wallpaper
+                && s.workspace == Workspace::Community
+                && crate::community::apply_enabled(s) =>
+        {
+            crate::community::apply(s)
+        }
+        Key::Enter
+            if wallpaper
+                && s.workspace == Workspace::Shadertoy
+                && crate::shadertoy::apply_enabled(s) =>
+        {
+            crate::shadertoy::save(s, true)
+        }
+        Key::Enter
+            if wallpaper
+                && s.workspace == Workspace::Import
+                && crate::common_import::apply_enabled(s) =>
+        {
+            crate::common_import::apply(s)
+        }
+        Key::Command('p')
+            if s.playback == Playback::Running
+                && (!s.playback_switch_disabled() || s.save_stop.is_some()) =>
+        {
+            s.send(Action::Pause)
+        }
+        Key::Command('p') if s.playback == Playback::Paused && !s.playback_switch_disabled() => {
+            match s.quiet {
+                Quiet::Off => s.send(Action::Resume),
+                Quiet::On if s.can_resume_from_quiet() => s.send(Action::ResumeFromQuiet),
+                _ => return false,
+            }
+        }
+        Key::Command('f') if search.is_some() => tx.focus(search.unwrap(), true),
+        Key::Command('r') if wallpaper => match s.workspace {
+            Workspace::Local if local_shuffle_enabled(s) => shuffle_local(s, tx),
+            Workspace::Community if crate::community::shuffle_enabled(s) => {
+                crate::community::shuffle(s, tx)
+            }
+            Workspace::Drop if s.drop_draft.is_mashup() => milkdrop::new_mashup(s),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn scenes_bar(s: &Settings, k: &Kit) -> El {
+    let count = s.scenes.entries().len();
+    let header = Button::new(&format!(
+        "{} Scenes · {count}",
+        if s.scenes_open { "▾" } else { "▸" }
+    ))
+    .on_press(|s: &mut Settings| s.scenes_open = !s.scenes_open)
+    .build(k)
+    .key("scenes-toggle")
+    .label("Scenes")
+    .description(format!("{count} saved scenes"))
+    .expanded(s.scenes_open)
+    .press_on_return();
+    let bar = col()
+        .key("scenes-bar")
+        .w_full()
+        .gap(space::S1)
+        .child(row().child(header));
+    if !s.scenes_open {
+        return bar;
+    }
+    let mut list = col().w_full().gap(space::S1);
+    let intent = s.apply_intent();
+    for (key, scene) in s.scenes.entries() {
+        let load = key.clone();
+        let delete = key.clone();
+        let id = blake3::hash(key.as_bytes()).to_hex();
+        let load = Button::new(if s.quiet == Quiet::On {
+            "Load & Apply (exit Quiet)"
+        } else {
+            "Load & Apply"
+        })
+        .disabled(!s.scene_apply_enabled())
+        .on_press(move |s: &mut Settings| {
+            if s.apply_intent() == intent {
+                s.apply_scene(&load);
+            }
+        })
+        .build(k)
+        .key(format!("scene-load:{id}"))
+        .press_on_return()
+        .label(format!(
+            "Load & Apply {}{}",
+            scene.name,
+            if s.quiet == Quiet::On {
+                " (exit Quiet)"
+            } else {
+                ""
+            }
+        ));
+        let delete = Button::new("×")
+            .on_press(move |s: &mut Settings| {
+                let result = s.scenes.remove(&delete, |text| {
+                    Settings::queue_scene(s.scenes_worker.as_mut(), text)
+                });
+                s.scenes_saved(result);
+            })
+            .build(k)
+            .key(format!("scene-delete:{id}"))
+            .press_on_return()
+            .label(format!("Delete scene {}", scene.name));
+        list = list.child(
+            col()
+                .w_full()
+                .gap(space::S1)
+                .child(text(&scene.name).wrap().font(k.ty.ui).color(k.c.text_base))
+                .child(row().flex_wrap().gap(space::S1).child(load).child(delete)),
+        );
+    }
+    bar.child(
+        banner_surface(k)
+            .child(caption(
+                k,
+                if s.saved_wallpaper.is_some() {
+                    "Save the last confirmed wallpaper setup."
+                } else {
+                    "Apply wallpaper once to save your first scene."
+                },
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .gap(space::S1)
+                    .child(
+                        TextInput::new(&s.scene_name)
+                            .label("Scene name")
+                            .placeholder("Scene name…")
+                            .on_edit(|s: &mut Settings| &mut s.scene_name)
+                            .build(k)
+                            .key("scene-name")
+                            .w_full()
+                            .min_w(0.),
+                    )
+                    .child(
+                        row().child(
+                            Button::new("Save Scene")
+                                .disabled(
+                                    s.saved_wallpaper.is_none()
+                                        || s.scene_name.text.trim().is_empty(),
+                                )
+                                .on_press(Settings::save_scene)
+                                .build(k)
+                                .key("save-scene")
+                                .press_on_return(),
+                        ),
+                    ),
+            )
+            .children(
+                (count != 0).then(|| col().max_h(126.).scroll(ScrollSpec::default()).child(list)),
+            )
+            .children(
+                (!s.scenes_notice.is_empty())
+                    .then(|| caption(k, &s.scenes_notice).live_region(LiveRegion::Polite)),
+            ),
+    )
+}
+
 pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     // Rune lays out the entire view in zoomed points, including Kit controls
     // and editable text. Output DPI is already accounted for by the host.
@@ -2711,10 +3024,13 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             )
     } else if s.workspace == Workspace::Import {
         col().scroll(ScrollSpec::default()).child(
-            crate::common_import::view(s, k)
+            col()
                 .w_full()
                 .px(gutter)
-                .py(space::S3),
+                .py(space::S3)
+                .gap(space::S2)
+                .child(scenes_bar(s, k).max_w(520.))
+                .child(crate::common_import::view(s, k)),
         )
     } else if !matches!(
         s.workspace,
@@ -2740,6 +3056,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     (s.pipes_renderer.is_some() || s.drop_renderer.is_some())
                         .then(|| native_sources(s, k)),
                 )
+                .child(scenes_bar(s, k).max_w(520.))
                 .child(if s.workspace == Workspace::Community {
                     crate::community::view(s, k, width >= LIBRARY_SPLIT_WIDTH)
                 } else {
@@ -2761,6 +3078,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .child(
                     if matches!(s.workspace, Workspace::Pipes | Workspace::Drop) {
                         col()
+                            .key("native-library-scroll")
                             .w(296.)
                             .min_w(296.)
                             .min_h(0.)
@@ -2983,6 +3301,7 @@ fn pipes_choice(s: &Settings, k: &Kit) -> El {
 fn pipes_library(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
     let edit = |s: &mut Settings, _: &mut Tx| {
+        s.invalidate_microphone_prompt();
         s.pipes.touched = true;
         s.request_preview();
     };
@@ -2998,9 +3317,12 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         ("Cyber", PipesTheme::Cyber),
         ("Copper", PipesTheme::Copper),
         ("Mono", PipesTheme::Mono),
+        ("Nord", PipesTheme::Nord),
+        ("Sunset", PipesTheme::Sunset),
     ] {
         themes = themes.child(
             crate::displays::choice(k, label, s.pipes.theme == theme, move |s| {
+                s.invalidate_microphone_prompt();
                 s.pipes.touched = true;
                 s.pipes.theme = theme;
                 s.request_preview();
@@ -3008,11 +3330,43 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
             .key(format!("pipes-theme:{label}")),
         );
     }
+    let camera_finish = section_card(k, "Camera & Finish")
+        .child(caption("Camera"))
+        .child(
+            SegmentedControl::new(&["Static", "Orbit", "Drift"], Some(s.pipes.camera as usize))
+                .label("Camera")
+                .fit()
+                .on_pick(move |s: &mut Settings, i, tx| {
+                    s.pipes.camera =
+                        [PipesCamera::Static, PipesCamera::Orbit, PipesCamera::Drift][i];
+                    edit(s, tx);
+                })
+                .build(k),
+        )
+        .child(caption("Finish"))
+        .child(
+            SegmentedControl::new(
+                &["Glossy", "Matte", "Metallic"],
+                Some(s.pipes.finish as usize),
+            )
+            .label("Finish")
+            .fit()
+            .on_pick(move |s: &mut Settings, i, tx| {
+                s.pipes.finish = [
+                    PipesFinish::Glossy,
+                    PipesFinish::Matte,
+                    PipesFinish::Metallic,
+                ][i];
+                edit(s, tx);
+            })
+            .build(k),
+        );
     col()
         .min_w(0.)
         .gap(space::S2)
         .child(library_source(s, k))
         .child(native_sources(s, k))
+        .child(scenes_bar(s, k))
         .child(
             section_card(k, "Appearance")
                 .child(caption("Theme"))
@@ -3023,6 +3377,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                         .label("Joints")
                         .fit()
                         .on_pick(|s: &mut Settings, i, _| {
+                            s.invalidate_microphone_prompt();
                             s.pipes.touched = true;
                             s.pipes.mixed = i == 1;
                             s.request_preview();
@@ -3068,13 +3423,42 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                         .label("Optional seed")
                         .placeholder("Random when blank")
                         .on_edit(|s: &mut Settings| &mut s.pipes.seed)
-                        .on_change(|s: &mut Settings, _| {
-                            s.pipes.touched = true;
-                            s.request_preview();
-                        })
+                        .on_change(edit)
                         .build(k)
                         .key("pipes-seed"),
                 ),
+        )
+        .child(camera_finish)
+        .child(
+            section_card(k, "Audio reactivity")
+                .child(
+                    crate::audio_preferences::MODES[..3].iter().fold(
+                        row()
+                            .gap(space::S1)
+                            .flex_wrap()
+                            .role("group")
+                            .label("Audio reactivity"),
+                        |choices, &(label, mode)| {
+                            choices.child(
+                                crate::displays::choice(
+                                    k,
+                                    label,
+                                    s.pipes.audio == mode,
+                                    move |s| {
+                                        s.mark_audio_edit(AudioEdit::PipesMode);
+                                        s.invalidate_microphone_prompt();
+                                        s.pipes.touched = true;
+                                        s.pipes.audio = mode;
+                                    },
+                                )
+                                .key(format!("pipes-audio:{label}")),
+                            )
+                        },
+                    ),
+                )
+                .child(caption(
+                    "Preview does not use audio devices. Microphone capture requires confirmation.",
+                )),
         )
         .children(s.pipes.engine().err().map(caption))
 }
@@ -3088,6 +3472,7 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
         .role("group")
         .label("Apply to");
     let select = |s: &mut Settings, output| {
+        s.invalidate_microphone_prompt();
         s.pipes.touched = true;
         s.pipes.output = output;
     };
@@ -3154,7 +3539,10 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
                                     .placeholder("1 to 360")
                                     .width(Some(110.))
                                     .on_edit(|s: &mut Settings| &mut s.pipes.rate)
-                                    .on_change(|s: &mut Settings, _| s.pipes.touched = true)
+                                    .on_change(|s: &mut Settings, _| {
+                                        s.invalidate_microphone_prompt();
+                                        s.pipes.touched = true;
+                                    })
                                     .build(k)
                                     .key("pipes-fps-cap"),
                             ),
@@ -3364,6 +3752,16 @@ fn shuffle_local(s: &mut Settings, tx: &mut Tx) {
     }
 }
 
+fn local_shuffle_enabled(s: &Settings) -> bool {
+    visible_local(s).any(|path| s.selected() != Some(path))
+}
+
+fn clear_local_search(s: &mut Settings, tx: &mut Tx) {
+    s.library_search = rune::TextEdit::default();
+    tx.scroll_to_y("shader-list", 0.);
+    tx.focus("library-search", true);
+}
+
 fn library(s: &Settings, k: &Kit, wide: bool) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let query = s.library_search.text.trim();
@@ -3376,6 +3774,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
         .children(
             (s.pipes_renderer.is_some() || s.drop_renderer.is_some()).then(|| native_sources(s, k)),
         )
+        .child(scenes_bar(s, k))
         .child(
             row()
                 .gap(space::S1)
@@ -3392,12 +3791,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
                         .min_w(0.),
                 )
                 .children((!s.library_search.text.is_empty()).then(|| {
-                    compact_button(k, "Clear", |s, tx| {
-                        s.library_search = rune::TextEdit::default();
-                        tx.scroll_to_y("shader-list", 0.);
-                        tx.focus("library-search", true);
-                    })
-                    .key("clear-library-search")
+                    compact_button(k, "Clear", clear_local_search).key("clear-library-search")
                 }))
                 .child(
                     favorites_filter(s.library_favorites_only)
@@ -3410,7 +3804,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
                         .press_on_return(),
                 )
                 .child(
-                    shuffle_button(!visible_local(s).any(|path| s.selected() != Some(path)))
+                    shuffle_button(!local_shuffle_enabled(s))
                         .on_press_tx(shuffle_local)
                         .build(k)
                         .key("local-shuffle")
@@ -4015,7 +4409,10 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
                 .color(k.c.text_base),
         )
         .child(caption(&if pipes {
-            format!("Display: {target} · Silent")
+            format!(
+                "Display: {target} · Draft audio: {}",
+                crate::audio_preferences::label(s.pipes.audio)
+            )
         } else if drop {
             format!(
                 "Display: {target} · Draft audio: {}",
@@ -4118,6 +4515,228 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shortcut_runtime(s: Settings) -> rune::Runtime<Settings> {
+        let mut rt = rune::App::new(rune::AppSpec::new(
+            "RunePaper",
+            (1150., 850.),
+            Settings::default,
+            view,
+        ))
+        .init(move || s)
+        .on_key_capture(shortcut)
+        .headless_runtime((1150., 850.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt
+    }
+
+    fn ctrl(rt: &mut rune::Runtime<Settings>, key: rune::Key) {
+        rt.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.);
+    }
+
+    #[test]
+    fn shortcuts_search_shuffle_and_close_folders_without_stealing_editing_keys() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(4);
+        let mut s = Settings {
+            worker: Some(worker),
+            generation: 1,
+            playback: Playback::Running,
+            output: Some(DisplayTarget::All),
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/amber.glsl".into(), "/jade.glsl".into()],
+            ..Default::default()
+        }));
+        let mut rt = shortcut_runtime(s);
+        let initial = rt.state.selected().cloned();
+        ctrl(&mut rt, rune::Key::Command('r'));
+        assert_ne!(rt.state.selected().cloned(), initial);
+        let shuffled = rt.state.selected().cloned();
+        ctrl(&mut rt, rune::Key::Command('f'));
+        assert!(rt.state.library_search.focused);
+        rt.paste("glsl");
+        rt.frame(0.);
+        assert_eq!(rt.state.library_search.text, "glsl");
+        ctrl(&mut rt, rune::Key::Command('r'));
+        ctrl(&mut rt, rune::Key::Command('p'));
+        ctrl(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.selected().cloned(), shuffled);
+        assert!(jobs.try_recv().is_err());
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.library_search.text.is_empty());
+
+        rt.update(|s, tx| {
+            s.switch_workspace(Workspace::Community);
+            tx.blur();
+        });
+        rt.frame(0.);
+        ctrl(&mut rt, rune::Key::Command('f'));
+        rt.paste("Cyber Rain");
+        rt.frame(0.);
+        assert!(
+            rt.find("community-CyberRain").is_some() && rt.find("community-AnalogWaves").is_none()
+        );
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.find("community-DriftField").is_some());
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.);
+        ctrl(&mut rt, rune::Key::Command('r'));
+        assert!(rt.state.community.preview().is_some());
+        rt.update(|s, tx| {
+            s.switch_workspace(Workspace::Local);
+            manage_folders(s, tx);
+        });
+        rt.frame(0.);
+        assert!(rt.state.folders.open);
+        press(&mut rt, rune::Key::Escape);
+        assert!(!rt.state.folders.open);
+
+        click(&mut rt, "New Shader");
+        rt.update(|_, tx| {
+            tx.focus("shader-source", true);
+            tx.scroll_into_view_in("details-scroll", "shader-source");
+        });
+        rt.frame(0.);
+        assert!(rt.state.editor.source_focused());
+        rt.paste("// preserved editor buffer");
+        rt.frame(0.);
+        assert!(rt.state.editor.dirty());
+        ctrl(&mut rt, rune::Key::Command('f'));
+        ctrl(&mut rt, rune::Key::Command('p'));
+        ctrl(&mut rt, rune::Key::Command('r'));
+        ctrl(&mut rt, rune::Key::Enter);
+        assert!(!rt.state.library_search.focused);
+        assert!(
+            rt.state.editor.source_focused() && rt.state.editor.dirty() && jobs.try_recv().is_err()
+        );
+    }
+
+    #[test]
+    fn shortcuts_respect_apply_gates_and_match_playback_and_mashup_controls() {
+        use papertoy_profile_store::{DropPreset, DropSettings};
+        let (worker, jobs) = std::sync::mpsc::sync_channel(4);
+        let mut s = Settings {
+            worker: Some(worker),
+            generation: 1,
+            playback: Playback::Running,
+            output: Some(DisplayTarget::All),
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/valid.glsl".into()],
+            ..Default::default()
+        }));
+        let mut rt = shortcut_runtime(s);
+        ctrl(&mut rt, rune::Key::Enter);
+        assert!(matches!(jobs.try_recv(), Ok(Job(2, Action::Apply(..), 0))));
+        rt.update(|s, _| {
+            s.status_kind = StatusKind::Notice;
+            s.quiet = Quiet::Unavailable;
+        });
+        rt.frame(0.);
+        ctrl(&mut rt, rune::Key::Enter);
+        assert!(jobs.try_recv().is_err());
+        ctrl(&mut rt, rune::Key::Command('p'));
+        assert!(matches!(jobs.try_recv(), Ok(Job(3, Action::Pause, 0))));
+        rt.update(|s, _| {
+            s.status_kind = StatusKind::Notice;
+            s.quiet = Quiet::Off;
+            s.playback = Playback::Paused;
+            s.switch_page(Page::AppSettings);
+        });
+        rt.frame(0.);
+        ctrl(&mut rt, rune::Key::Enter);
+        assert!(jobs.try_recv().is_err());
+        ctrl(&mut rt, rune::Key::Command('p'));
+        assert!(matches!(jobs.try_recv(), Ok(Job(4, Action::Resume, 0))));
+
+        let mashup = ConfirmedProfile {
+            engine: Engine::Drop {
+                settings: DropSettings {
+                    preset: DropPreset::Mashup {
+                        seed: 17,
+                        dir: None,
+                    },
+                    ..Default::default()
+                },
+            },
+            ..crate::scenes::tests::shader()
+        };
+        rt.update(move |s, _| {
+            s.switch_page(Page::Wallpaper);
+            s.drop_renderer = Some("/fixture/paperdrop".into());
+            s.drop_draft = DropDraft::from_profile(mashup).unwrap();
+            s.switch_workspace(Workspace::Drop);
+        });
+        rt.frame(0.);
+        let before = rt.state.drop_draft.profile().unwrap();
+        ctrl(&mut rt, rune::Key::Command('r'));
+        assert_ne!(rt.state.drop_draft.profile().unwrap(), before);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn scenes_bar_saves_confirmed_snapshot_and_submits_only_the_presented_quiet_intent() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(4);
+        let (scenes_worker, _saves) = favorites::save_channel();
+        let profile: papertoy_profile_store::WallpaperProfile =
+            crate::scenes::tests::shader().into();
+        let mut rt = shortcut_runtime(Settings {
+            worker: Some(worker),
+            scenes_worker: Some(scenes_worker),
+            generation: 1,
+            saved_wallpaper: Some(profile.clone()),
+            brightness: BrightnessDraft(rune::TextEdit::new("37")),
+            ..Default::default()
+        });
+        click(&mut rt, "scenes-toggle");
+        click(&mut rt, "scene-name");
+        assert!(
+            rt.state.scene_name.focused,
+            "Scene name should accept pointer focus"
+        );
+        rt.paste("  Night Shift  ");
+        rt.frame(0.);
+        assert_eq!(rt.state.scene_name.text, "  Night Shift  ");
+        click(&mut rt, "save-scene");
+        assert!(
+            rt.state.scenes_notice.is_empty(),
+            "{}",
+            rt.state.scenes_notice
+        );
+        let id = blake3::hash(b"night shift").to_hex();
+        assert_eq!(
+            rt.state.scenes.get("night shift").unwrap().wallpaper,
+            profile
+        );
+        assert!(jobs.try_recv().is_err());
+        rt.update(|s, _| s.quiet = Quiet::Unavailable);
+        rt.frame(0.);
+        click(&mut rt, &format!("scene-load:{id}"));
+        assert!(jobs.try_recv().is_err());
+        rt.update(|s, _| {
+            s.quiet = Quiet::On;
+            s.quiet_epoch = 7;
+        });
+        rt.frame(0.);
+        click(&mut rt, &format!("scene-load:{id}"));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job(2, Action::ExitQuietThen(action), 7)) if matches!(action.as_ref(), Action::ApplyScene(p) if p == &profile))
+        );
+        click(&mut rt, &format!("scene-delete:{id}"));
+        assert!(rt.state.scenes.get("night shift").is_none());
+    }
 
     fn press(rt: &mut rune::Runtime<Settings>, key: rune::Key) {
         rt.key(rune::KeyEvent {
@@ -4668,6 +5287,9 @@ print('RESTART_QUEUED')
                         seed: Some(7),
                         speed,
                         pipe_count,
+                        camera: Default::default(),
+                        finish: Default::default(),
+                        audio: Default::default(),
                     },
                     ..crate::pipes::fixture()
                 };
@@ -4847,6 +5469,8 @@ print('RESTART_QUEUED')
             rt.pointer_up(x, y);
             rt.frame(0.);
         }
+        rt.update(|_, tx| tx.scroll_into_view_in("native-library-scroll", "pipes-seed"));
+        rt.frame(0.);
         click(&mut rt, "pipes-seed");
         rt.paste(&u64::MAX.to_string());
         rt.frame(0.);

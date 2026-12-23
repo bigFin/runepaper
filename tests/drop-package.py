@@ -63,9 +63,9 @@ def preset_sources(args):
     return {flag: args[args.index(flag) + 1] for flag in flags if flag in args}
 
 
-def confirm_drop(d, owner, file, revision, label, preset=None, deck_b=None, sources=None):
+def confirm_drop(d, owner, file, revision, label, preset=None, deck_b=None, sources=None, *, engine_bin=None):
     def selected_child():
-        child = child_of(owner, d.args.drop, '--status-fd')
+        child = child_of(owner, engine_bin or d.args.drop, '--status-fd')
         if child and preset_sources(child[2]) == (sources or {}):
             return child
     pid, exe, args = until('owned paperdrop wallpaper with selected sources', selected_child)
@@ -97,7 +97,7 @@ def browse_and_mashup(d, cli, extra, bare):
                              stdin=subprocess.DEVNULL, env={**d.env, **extra}, cwd=d.cwd,
                              check=True, timeout=2).stdout.splitlines()
     aurora, lotus = '10-aurora-warp.milk', '07-kaleido-lotus.milk'
-    require(len(listing) == len(set(listing)) == 12 and {aurora, lotus} <= set(listing), str(listing))
+    require(len(listing) == len(set(listing)) == 18 and {aurora, lotus} <= set(listing), str(listing))
     receipt(d, 'external starter catalog', executable=str(d.args.drop), presets=listing)
 
     # Observe the real helper's launch without substituting any PNG or renderer.
@@ -185,7 +185,14 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'new-mashup', 'New Mashup')
         mashup = {'--mashup-seed': '1', **deck_b}
         preview('rerolled-mashup', since, mashup)
-        push(d, 'export-mashup', 'Export .milk')
+        # OCR can merge the two neighboring buttons into one line. Find the
+        # exact two-word label in that row, not its occurrence in status text.
+        def export_button():
+            for line in F['read_ui'](d, 'export-mashup', enlarge=True):
+                for left, right in zip(line, line[1:]):
+                    if (left['text'].casefold(), right['text'].casefold()) == ('export', '.milk'):
+                        return (int(left['left']) + 10, int(left['top']) + 5)
+        F['click'](d, *until('visible Export .milk button', export_button))
         out = profile / 'mashups/mashup-1.milk'
         exported = until('exported mashup is a preset', lambda: out.read_bytes() if out.is_file() else None)
         require(b'[preset00]' in exported and len(exported) > 200, 'empty or invalid .milk export')
@@ -213,6 +220,25 @@ def browse_and_mashup(d, cli, extra, bare):
         fx = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
         require((fx['blend_mode'], fx['mirror'], fx['bloom']) == ('spiral-wipe', 'quad', 0.6), str(fx))
         require(gone(first), 'the old dual-deck renderer survived Apply')
+        launch = child_of(owner.pid, d.args.drop, '--status-fd')
+        require(launch is not None and '--live-control' in launch[2], 'upgraded renderer has no live control')
+        pipes['type_field_below'](d, 'vignette-field', 'Vignette', '0.42')
+        pipes['type_field_below'](d, 'chromatic-field', 'Chromatic', '0.23')
+        preview('vignette and chromatic flags', 0, mashup, {'--vignette': '0.42', '--chromatic': '0.23'})
+        push(d, 'apply-live-fx', 'Apply wallpaper')
+        same = confirm_drop(d, owner.pid, saved, 3, 'live-fx', {'kind': 'mashup', 'seed': '1'}, lotus, mashup)
+        post_fx = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
+        require(same == second and (post_fx['vignette'], post_fx['chromatic']) == (0.42, 0.23),
+                'FX changed PID or did not save the exact values')
+        package['scroll_details'](d, -10)
+        push(d, 'reroll-live-mashup', 'New Mashup')
+        preview('second live mashup seed', 0, {**deck_b, '--mashup-seed': '2'})
+        push(d, 'apply-live-mashup', 'Apply wallpaper')
+        # /proc still shows the original startup seed; the saved seed and
+        # unchanged PID demonstrate that Apply used the live protocol.
+        same = confirm_drop(d, owner.pid, saved, 4, 'live-mashup', {'kind': 'mashup', 'seed': '2'}, lotus, mashup)
+        require(same == second and not gone(second), 'rerolled mashup restarted the child')
+        receipt(d, 'live FX and MASHUP kept the exact renderer PID', pid=second, revisions=[2, 3, 4])
         push(d, 'quit-starter-browser', 'Quit Papertoy Desktop')
         require(owner.wait(timeout=5) == 0 and gone(second), 'Quit left the mashup running')
         assert_current('Quit in the Mashup browser', None)
@@ -238,6 +264,7 @@ def stalled_quit(d, cli, extra, bare):
     stall = d.root / 'stall-paperdrop-preview-now'
     stub = d.root / 'stall-paperdrop-preview'
     old = str(d.args.older_drop or d.args.drop)
+    old_rejected = d.root / 'older-drop-rejected-control'
     reject_live = (f'    os.execv({old!r}, [{old!r}, *args])\n' if d.args.older_drop else '    sys.exit(2)\n')
     stub.write_text(f'#!{sys.executable}\n'
                     'import os, pathlib, signal, sys\n'
@@ -246,7 +273,9 @@ def stalled_quit(d, cli, extra, bare):
                     'if "--preview-live" in args:\n' + reject_live +
                     'if "--status-fd" in args: args += ["--fps", "15"]\n'
                     f'if "--status-fd" in args:\n'
-                    f'    os.execv({str(d.args.drop)!r}, [{str(d.args.drop)!r}, *args])\n'
+                    f'    if "--live-control" in args: pathlib.Path({str(old_rejected)!r}).touch()\n'
+                    + ('    if "--live-control" in args: sys.exit(2)\n' if d.args.older_drop is None else '') +
+                    f'    os.execv({old!r}, [{old!r}, *args])\n'
                     f'if not pathlib.Path({str(stall)!r}).exists():\n'
                     f'    os.execv({old!r}, [{old!r}, *args])\n'
                     'assert "--export-still-png" in args and "--test-beat" in args\n'
@@ -269,7 +298,10 @@ def stalled_quit(d, cli, extra, bare):
         S['status'](d, 'older-cli-starter-list-fallback', 'No starter list available')
         push(d, 'return-to-all-starters-with-older-cli', 'All Starters')
         push(d, 'apply-live-before-stall', 'Apply wallpaper')
-        live = confirm_drop(d, owner.pid, profile / 'launcher.toml', 1, 'concurrent-live')
+        live = confirm_drop(d, owner.pid, profile / 'launcher.toml', 1, 'concurrent-live', engine_bin=Path(old))
+        child = child_of(owner.pid, Path(old), '--status-fd')
+        require(old_rejected.exists() and '--live-control' not in child[2], 'legacy live-control retry was not exercised')
+        receipt(d, 'legacy PaperDrop live-control rejection and launch fallback', engine=old, pid=live)
         quit_at = quit_target(d)
         rect = F['window'](d, owner.pid)['rect']
         # Start the deliberately stalled export only once a live renderer is
@@ -343,6 +375,60 @@ def stalled_mashup_quit(d, cli, extra):
                 controller=owner.pid, child=child, staging=str(staged.parent),
                 elapsed=round(time.monotonic() - clock, 3))
         return [owner.pid, child]
+
+
+def live_capture(d, cli, extra):
+    # Reopen the exact snapshot from the silent FX/mashup journey, changing
+    # only the audio source. Check both port links and the recorder's unique
+    # PipeWire identity across another in-place mashup Apply.
+    profile = d.root / 'live-capture-profile'
+    profile.mkdir(mode=0o700)
+    saved = profile / 'launcher.toml'
+    source = (d.root / 'starter-browser-profile/launcher.toml').read_text()
+    require(source.count('audio = "off"') == 1, 'expected a silent starter snapshot')
+    saved.write_text(source.replace('audio = "off"', 'audio = "system-playback"'))
+    saved.chmod(0o600)
+    base = tomllib.loads(saved.read_text())['revision']
+    monitor = A['A'] + ':monitor'
+    with A['watch'](d, 'drop-live-capture', [monitor]):
+        with d.process('drop-live-capture', cli, '--drop-renderer', d.args.drop, '--profile-dir', profile,
+                       extra=extra, service=False) as app:
+            settings_window(d, app)
+            push(d, 'apply-capture-mashup', 'Apply wallpaper')
+            A['linked'](d, monitor)
+            pid, _, argv = until('capturing MilkDrop', lambda: child_of(app.pid, d.args.drop, '--status-fd'))
+            require('--live-control' in argv and argv[argv.index('--audio-source') + 1] == 'desktop', str(argv))
+            until('capture mashup committed', lambda: tomllib.loads(saved.read_text())['revision'] == base + 1)
+            S['status'](d, 'capture-first-confirmed', 'Confirmed MilkDrop')
+            animated(d, 'capture-before-live-mashup')
+
+            def capture_identity():
+                graph = json.loads(d.run('pw-dump'))
+                nodes = {row['id']: row['info']['props'] for row in graph
+                         if row.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio'}
+                require(len(nodes) == 1, f'wrong capture nodes: {list(nodes)}')
+                id_, props = next(iter(nodes.items()))
+                links = sorted(row['info']['props']['object.serial'] for row in graph
+                               if row.get('info', {}).get('input-node-id') == id_)
+                require(len(links) == 2, f'expected stable stereo links: {links}')
+                return props['object.serial'], links
+
+            before = capture_identity()
+            push(d, 'reroll-capturing-mashup', 'New Mashup')
+            until('new seed in the silent preview', lambda: any(
+                preset_sources(argv).get('--mashup-seed') == '3'
+                for _, _, argv in pipes['headless_previews'](app.pid, d.args.drop)))
+            push(d, 'apply-capturing-live-reroll', 'Apply wallpaper')
+            until('live capturing mashup committed', lambda: tomllib.loads(saved.read_text())['revision'] == base + 2)
+            snap = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
+            require(snap['preset']['seed'] == '3' and snap['audio'] == 'system-playback', str(snap))
+            require(child_of(app.pid, d.args.drop, '--status-fd')[0] == pid and capture_identity() == before,
+                    'live MASHUP restarted the renderer, recorder, or stereo links')
+            animated(d, 'capture-after-live-mashup')
+            receipt(d, 'live MASHUP kept the same PipeWire stream and links', pid=pid, capture=before)
+            push(d, 'quit-live-capture', 'Quit Papertoy Desktop')
+            require(app.wait(timeout=6) == 0 and gone(pid), 'Quit left the capture renderer running')
+    return [app.pid, pid]
 
 
 def exercise(d, stack):
@@ -466,6 +552,7 @@ def exercise(d, stack):
                 receipt(d, label + '-read-only', bytes=len(raw), digest=hashlib.sha256(raw).hexdigest())
         stopped.extend(stalled_quit(d, cli, extra, bare))
         stopped.extend(stalled_mashup_quit(d, cli, extra))
+    stopped.extend(live_capture(d, cli, extra))
     return stopped
 
 

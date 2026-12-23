@@ -11,7 +11,7 @@ pub const MODES: [(&str, AudioMode); 4] = [
     ("Microphone", AudioMode::Microphone),
     ("System + Microphone", AudioMode::SystemAndMicrophone),
 ];
-pub const RECIPES: [(&str, AudioRecipe); 9] = [
+pub const RECIPES: [(&str, AudioRecipe); 11] = [
     ("Shader only", AudioRecipe::ShaderOnly),
     ("Soft Glow", AudioRecipe::SoftGlow),
     ("Pulse Zoom", AudioRecipe::PulseZoom),
@@ -21,6 +21,8 @@ pub const RECIPES: [(&str, AudioRecipe); 9] = [
     ("Prism Bloom", AudioRecipe::PrismBloom),
     ("Bass Ripple", AudioRecipe::BassRipple),
     ("Kaleido Pulse", AudioRecipe::KaleidoPulse),
+    ("Film Grain", AudioRecipe::FilmGrain),
+    ("Radial Blur", AudioRecipe::RadialBlur),
 ];
 pub fn label(mode: AudioMode) -> &'static str {
     MODES.into_iter().find(|(_, m)| *m == mode).unwrap().0

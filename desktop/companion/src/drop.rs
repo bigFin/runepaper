@@ -365,6 +365,11 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     if f64::from(s.bloom) > 0.0 {
         args.extend(["--bloom".into(), s.bloom.to_string()]);
     }
+    for (flag, value) in [("--vignette", s.vignette), ("--chromatic", s.chromatic)] {
+        if f64::from(value) > 0.0 {
+            args.extend([flag.into(), value.to_string()]);
+        }
+    }
     if !s.mirror.is_off() {
         args.extend(["--mirror".into(), s.mirror.as_str().into()]);
     }
@@ -398,26 +403,115 @@ pub fn args(profile: &ConfirmedProfile, microphone_confirmed: bool) -> io::Resul
 pub struct DropRenderer {
     pub native: NativeRenderer,
     pub audio: AudioMode,
+    sequence: u64,
 }
+
+fn fx(s: &DropSettings) -> String {
+    format!(
+        "blend={} weight={} kaleido={} mirror={} bloom={} vignette={} chromatic={} hue={} sat={} bright={} beat={}",
+        blend_name(s.blend_mode),
+        s.blend_weight,
+        s.kaleidoscope,
+        s.mirror.as_str(),
+        s.bloom,
+        s.vignette,
+        s.chromatic,
+        s.hue_shift,
+        s.saturation,
+        s.brightness,
+        s.beat_sensitivity
+    )
+}
+
 impl DropRenderer {
     pub fn start(
         bin: &Path,
         profile: &ConfirmedProfile,
         stop: &AtomicBool,
-        guard: impl FnMut() -> io::Result<()>,
+        mut guard: impl FnMut() -> io::Result<()>,
         microphone_confirmed: bool,
     ) -> io::Result<Option<Self>> {
         let audio = settings(&profile.engine)?.audio;
-        NativeRenderer::start(
-            "MilkDrop",
-            bin,
-            args(profile, microphone_confirmed)?,
-            profile.selected_output.clone(),
-            stop,
-            guard,
-            Duration::from_secs(8),
-        )
-        .map(|r| r.map(|native| Self { native, audio }))
+        let args = args(profile, microphone_confirmed)?;
+        let mut launch = |live| {
+            let mut argv = args.clone();
+            if live {
+                argv.push("--live-control".into());
+            }
+            NativeRenderer::start_mode(
+                "MilkDrop",
+                bin,
+                argv,
+                profile.selected_output.clone(),
+                stop,
+                &mut guard,
+                Duration::from_secs(8),
+                live,
+            )
+        };
+        let native = match launch(true) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => launch(false)?,
+            result => result?,
+        };
+        Ok(native.map(|native| Self {
+            native,
+            audio,
+            sequence: 0,
+        }))
+    }
+
+    pub fn can_update(&self, old: &ConfirmedProfile, new: &ConfirmedProfile) -> bool {
+        if !self.native.has_control()
+            || old.selected_output != new.selected_output
+            || old.render != new.render
+        {
+            return false;
+        }
+        let (Ok(a), Ok(b)) = (settings(&old.engine), settings(&new.engine)) else {
+            return false;
+        };
+        a.audio == b.audio
+            && a.deck_b == b.deck_b
+            && a.deck_b_bundled == b.deck_b_bundled
+            && a.preset_duration == b.preset_duration
+            && (a.preset == b.preset
+                || matches!((&a.preset, &b.preset),
+                (DropPreset::Mashup { dir: a, .. }, DropPreset::Mashup { dir: b, .. }) if a == b))
+    }
+
+    // Callers keep the playback gate and the previous confirmed profile until
+    // the save settles. Any failed reply leaves the running state uncertain.
+    pub fn update(
+        &mut self,
+        old: &ConfirmedProfile,
+        new: &ConfirmedProfile,
+        mut guard: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.can_update(old, new) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let (old, new) = (settings(&old.engine)?, settings(&new.engine)?);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut send = |verb: &str, payload: &str| {
+            self.sequence = self.sequence.wrapping_add(1);
+            let seq = self.sequence;
+            self.native.control(
+                &format!("{verb} {seq} {payload}\n"),
+                seq,
+                deadline,
+                &mut guard,
+            )
+        };
+        if old.preset != new.preset
+            && let DropPreset::Mashup { seed, .. } = new.preset
+        {
+            send("MASHUP", &seed.to_string())?;
+        }
+        let next_fx = fx(new);
+        if fx(old) != next_fx {
+            send("FX", &next_fx)?;
+        }
+        Ok(())
     }
 }
 
@@ -442,7 +536,7 @@ pub fn mock_binary(root: &Path) -> PathBuf {
         .next()
         .unwrap();
     fs::write(&bin, format!("{python}\n{}", r#"
-import os, pathlib, signal, sys, time
+import os, pathlib, select, signal, sys, time
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
 if '--export-still-png' in args:
@@ -461,7 +555,15 @@ if '--export-still-png' in args:
     sys.exit(0)
 assert 'PAPERTOY_MANAGED' not in os.environ
 assert not (root/'pid').exists() or not pathlib.Path('/proc', (root/'pid').read_text()).exists()
+live = '--live-control' in args
 fd = int(args[args.index('--status-fd') + 1]); assert fd >= 3
+if live and (root/'older-drop').exists():
+    if (root/'older-drop-slow-wrapper').exists(): time.sleep(1.05)
+    os.close(fd)
+    (root/'older-drop-rejected').write_text(str(os.getpid()))
+    if (root/'older-drop-eof-delay').exists(): time.sleep(.04)
+    if (root/'older-drop-eof-stall').exists(): signal.pause()
+    sys.exit(2)
 (root/'drop-args').write_text('\n'.join(args))
 (root/'drop-pid').write_text(str(os.getpid()))
 for filename, msg in [('drop-error', b'ERROR BadPreset\n'), ('drop-invalid', b'x'*257), ('drop-wait', b'WAITING_FOR_OUTPUT\n')]:
@@ -473,7 +575,20 @@ if (root/'drop-eof').exists():
     signal.pause()
 if (root/'drop-stall').exists(): signal.pause()
 os.write(fd,b'RE'); time.sleep(.02); os.write(fd,b'ADY\n')
-while not (root/'drop-lose-output').exists(): time.sleep(.01)
+while not (root/'drop-lose-output').exists():
+    if not live:
+        time.sleep(.01)
+        continue
+    if not select.select([sys.stdin], [], [], .01)[0]: continue
+    command = sys.stdin.readline()
+    if not command: break
+    with (root/'drop-control').open('a') as log:
+        log.write(f'{os.getpid()} {command}')
+    verb, seq, _ = command.split(' ', 2)
+    assert verb in ('MASHUP', 'FX')
+    if (root/'drop-control-stall').exists() or (seq != '1' and (root/'drop-control-stall-after-first').exists()): continue
+    reply = f'ERR {seq} Refused\n' if (root/'drop-control-error').exists() else f'OK {seq}\n'
+    os.write(fd, reply.encode())
 os.write(fd,b'WAITING_FOR_OUTPUT\n')
 sys.exit(0)
 "#)).unwrap();
@@ -731,6 +846,60 @@ signal.pause()
         let settings = super::settings(&p.engine).unwrap();
         let err = preflight(settings, &AtomicBool::new(false), |p| fs::metadata(p)).unwrap_err();
         assert!(err.to_string().contains(second.to_str().unwrap()));
+    }
+
+    #[test]
+    fn legacy_live_control_retries_only_after_waiting_for_the_exit_status() {
+        for (slow, cancelled) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let rejected = root.join("older-drop-rejected");
+            fs::write(root.join("older-drop"), "").unwrap();
+            fs::write(root.join("older-drop-eof-delay"), "").unwrap();
+            if slow {
+                fs::write(root.join("older-drop-slow-wrapper"), "").unwrap();
+            }
+            if cancelled {
+                fs::write(root.join("older-drop-eof-stall"), "").unwrap();
+            }
+            let result = DropRenderer::start(
+                &mock_binary(root),
+                &fixture(),
+                &AtomicBool::new(false),
+                || {
+                    if cancelled && rejected.exists() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                },
+                false,
+            );
+            let old_pid = fs::read_to_string(&rejected).unwrap();
+            assert!(
+                !Path::new("/proc").join(old_pid).exists(),
+                "unreaped rejecting wrapper"
+            );
+            if cancelled {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+                assert!(
+                    !root.join("drop-pid").exists(),
+                    "restarted after cancellation"
+                );
+            } else {
+                let renderer = result.unwrap().expect("legacy READY");
+                assert!(!renderer.native.has_control());
+                assert!(
+                    !fs::read_to_string(root.join("drop-args"))
+                        .unwrap()
+                        .contains("--live-control")
+                );
+                assert!(
+                    Path::new("/proc")
+                        .join(renderer.native.pid().to_string())
+                        .exists()
+                );
+            }
+        }
     }
 
     #[test]

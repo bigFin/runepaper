@@ -24,6 +24,17 @@ Vulkan ICD for the companion with `--vulkan-icd`. The app starts with an empty
 command, not an actual user sign-in. `--with-tray` also checks the status
 notifier icon in a private tray.
 
+The desktop fixture saves a Scene, restarts in Quiet mode, and recalls the
+scene through **Load & Apply (exit Quiet)**. It also checks that Ctrl+P pauses
+and resumes playback without modifying the confirmed profile, and that it
+does nothing while entering a scene name.
+
+The Community fixture validates every shader in Mesa and captures silent and
+Test Beat frames at 16:9, 21:9 and 9:21. It holds time constant when comparing
+audio and uses tiles at the larger aspect ratios because the Test Beat CLI
+has a fixed framebuffer. Unmodified silent shaders are also exported into
+native-size ultrawide framebuffers.
+
 To verify optional runtime updates without contacting an update server or
 restarting a live tray, use a mock updater on the same private Sway fixture:
 
@@ -84,7 +95,7 @@ renderer. Pause, Resume, Quiet, and Quit cover both children. Audio, CAS failure
 mixed engines, and connector removal/reconnect also have mock-renderer tests.
 
 To verify the optional external engine, build `paperpipes` independently at
-`2b576dd` or a newer revision with live previews, then pass its launcher to
+`e12e5d5` or a compatible newer revision, then pass its launcher to
 the private Sway fixture:
 
 ```sh
@@ -93,13 +104,13 @@ python3 tests/pipes-package.py --package "$desktop" --renderer "$renderer" \
   --pipes "$pipes/bin/paperpipes" --evidence "$new_pipes_evidence_dir"
 ```
 
-This checks animated previews, theme and motion edits, both wallpaper handoffs,
-child cleanup on Hide, tab switch, and Quit (including a stalled stream), and
-read-only opening when discovery is disabled. Pass `--older-pipes` with a
-pre-stream executable to verify its still fallback.
+This checks animated previews, theme, motion, camera, and finish edits, both
+wallpaper handoffs, microphone consent and capture shutdown, and child cleanup
+on Hide, tab switch, and Quit. Pass `--older-pipes` with a pre-stream executable
+to verify still preview and wallpaper startup with the default settings.
 
-To verify MilkDrop, build paperdrop independently at `14577ae` or a newer
-revision that supports the live preview protocol. The fixture can also check
+To verify MilkDrop, build paperdrop independently at `5e9f1f3` or a compatible
+newer revision that supports preview and live control. The fixture can also check
 handoffs to and from 3D Pipes; omit
 `--pipes` to skip those two handoffs.
 
@@ -112,8 +123,8 @@ python3 tests/drop-package.py --package "$desktop" --renderer "$renderer" \
 
 The fixture observes the private PipeWire graph through preview and silent
 playback. It exercises both bundled decks, a Mashup reroll and `.milk` export,
-the new blend modes, bloom and mirror, and checks the animated preview and saved
-profile. It also checks Quit with a live wallpaper and a deliberately stalled
-still export and verifies that disabling engine discovery doesn't write the
-saved profile. Pass `--older-drop` with a pre-stream executable to verify its
-still fallback.
+and post-FX preview and Apply. It checks that live updates keep the renderer PID
+and that a live Mashup keeps the desktop capture stream and stereo links. It
+also checks Quit with a running wallpaper and a stalled preview, and verifies
+that disabled discovery doesn't write the saved profile. Pass `--older-drop`
+with a pre-stream executable to verify still preview and legacy wallpaper startup.

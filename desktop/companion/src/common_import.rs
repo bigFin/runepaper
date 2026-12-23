@@ -166,6 +166,14 @@ fn close(s: &mut Settings, tx: &mut Tx) {
     tx.scroll_into_view(ACTION);
 }
 
+pub(super) fn apply_enabled(s: &Settings) -> bool {
+    s.common_import.pending.is_none() && s.import_apply_blocked().is_none()
+}
+
+pub(super) fn apply(s: &mut Settings) {
+    submit(s, Format::Bundle, true);
+}
+
 fn submit(s: &mut Settings, format: Format, apply: bool) {
     if s.page != Page::Wallpaper || s.workspace != Workspace::Import {
         return;
@@ -396,10 +404,10 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .child(
                     Button::new(s.save_apply_label())
                         .variant(ButtonVariant::Contrast)
-                        .disabled(p.pending.is_some() || apply_blocked.is_some())
+                        .disabled(!apply_enabled(s))
                         .on_press(move |s: &mut Settings| {
                             if s.apply_intent() == intent {
-                                submit(s, Format::Bundle, true);
+                                apply(s);
                             }
                         })
                         .build(k)

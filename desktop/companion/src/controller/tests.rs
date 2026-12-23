@@ -2964,6 +2964,220 @@ fn apply_from_quiet(action: Action) -> Action {
 }
 
 #[test]
+fn scene_requires_fresh_microphone_consent_even_for_an_identical_running_wallpaper() {
+    for independent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut c = if independent {
+            multi_fixture(root)
+        } else {
+            quiet_fixture(root)
+        };
+        let first = if independent {
+            c.work(Job(
+                1,
+                monitor_apply(root, "DP-2", "silent", AudioMode::Off, 100, None),
+                0,
+            ))
+            .unwrap();
+            monitor_apply(root, "DP-1", "music", AudioMode::Microphone, 67, None)
+        } else {
+            audio_apply(root, AudioMode::Microphone, 67)
+        };
+        assert!(
+            c.work(Job(2, first, 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        c.work(Job(3, Action::ConfirmMicrophone(2), 0)).unwrap();
+        let scene = c.saved.as_ref().unwrap().profile.clone();
+        let launcher = c.dir.join("launcher.toml");
+        let before = fs::read(&launcher).unwrap();
+        fs::remove_file(root.join(if independent {
+            "DP-1.glsl"
+        } else {
+            "music.glsl"
+        }))
+        .unwrap();
+        let action = || Action::ApplyScene(scene.clone());
+        assert!(
+            c.work(Job(4, action(), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        assert_eq!(
+            c.report(4, String::new(), false)
+                .microphone_prompt
+                .unwrap()
+                .0,
+            4
+        );
+        assert_eq!(fs::read(&launcher).unwrap(), before);
+        c.work(Job(5, Action::CancelMicrophone, 0)).unwrap();
+        assert!(
+            c.work(Job(6, Action::ConfirmMicrophone(4), 0))
+                .unwrap_err()
+                .contains("expired")
+        );
+        assert_eq!(fs::read(&launcher).unwrap(), before);
+        assert!(
+            c.work(Job(7, action(), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        c.work(Job(8, Action::ConfirmMicrophone(7), 0)).unwrap();
+        assert_eq!(c.report(8, String::new(), false).confirmed_apply, Some(7));
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, scene);
+        assert!(
+            c.work(Job(9, Action::ConfirmMicrophone(7), 0))
+                .unwrap_err()
+                .contains("expired")
+        );
+    }
+}
+
+#[test]
+fn scene_respects_quiet_cas_unavailable_and_one_shot_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut c = quiet_fixture(root);
+    let mut p = crate::scenes::tests::shader();
+    let store::Engine::PaperToy { audio, .. } = &mut p.engine else {
+        unreachable!()
+    };
+    audio.mode = AudioMode::Microphone;
+    let scene = || Action::ApplyScene(p.clone().into());
+    c.work(Job(1, Action::SetQuiet(true), 0)).unwrap();
+    let epoch = c.quiet.epoch;
+    assert!(
+        c.work(Job(2, scene(), epoch))
+            .unwrap_err()
+            .contains("Turn off Quiet")
+    );
+    assert!(
+        c.work(Job(3, apply_from_quiet(scene()), epoch - 1))
+            .is_err()
+    );
+    assert_eq!(c.quiet(), Quiet::On);
+    let file = c.dir.join(crate::quiet::FILENAME);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    c.refresh_quiet();
+    assert_eq!(c.quiet(), Quiet::Unavailable);
+    assert!(
+        c.work(Job(4, apply_from_quiet(scene()), c.quiet.epoch))
+            .is_err()
+    );
+    assert!(!root.join("pid").exists());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    c.refresh_quiet();
+    assert!(
+        c.work(Job(5, apply_from_quiet(scene()), c.quiet.epoch))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    assert_eq!(c.quiet(), Quiet::Off);
+    assert!(!root.join("pid").exists() && !c.dir.join("launcher.toml").exists());
+    let prompt_epoch = c.quiet.epoch;
+    crate::quiet::set_enabled(&c.dir, true).unwrap();
+    crate::quiet::set_enabled(&c.dir, false).unwrap();
+    assert!(
+        c.work(Job(6, Action::ConfirmMicrophone(5), prompt_epoch))
+            .is_err()
+    );
+    assert!(!root.join("pid").exists() && !c.dir.join("launcher.toml").exists());
+    assert!(
+        c.work(Job(7, scene(), c.quiet.epoch))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    c.work(Job(8, Action::ConfirmMicrophone(7), c.quiet.epoch))
+        .unwrap();
+    assert_eq!(
+        store::load(&c.dir).unwrap().unwrap().profile,
+        WallpaperProfile::from(p)
+    );
+    assert!(root.join("pid").exists());
+}
+
+#[test]
+fn scene_restores_all_monitor_slots_and_rolls_back_a_rejected_trial() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut c = multi_fixture(root);
+    for (id, output) in [(1, "DP-1"), (2, "DP-2")] {
+        c.work(Job(
+            id,
+            monitor_apply(root, output, output, AudioMode::Off, 74, None),
+            0,
+        ))
+        .unwrap();
+    }
+    let scene = c.saved.as_ref().unwrap().profile.clone();
+    c.work(Job(3, Action::Pause, 0)).unwrap();
+    c.topology.publish(["DP-2".into()]);
+    let launcher = c.dir.join("launcher.toml");
+    let before = fs::read(&launcher).unwrap();
+    assert!(
+        c.work(Job(4, Action::ApplyScene(scene.clone()), 0))
+            .unwrap()
+            .contains("DP-1")
+    );
+    assert!(!c.active.is_running());
+    assert_eq!(fs::read(&launcher).unwrap(), before);
+    c.topology.publish(["DP-1".into(), "DP-2".into()]);
+    c.work(Job(5, Action::Retry, 0)).unwrap();
+    let report = c.report(5, String::new(), false);
+    assert_eq!(
+        report.running_outputs,
+        BTreeSet::from(["DP-1".to_owned(), "DP-2".to_owned()])
+    );
+    assert_eq!(report.wallpaper_profile, Some(scene.clone()));
+    let before = fs::read(&launcher).unwrap();
+    let mut rejected = scene.clone();
+    let WallpaperProfile::Independent { assignments, .. } = &mut rejected else {
+        unreachable!()
+    };
+    for (output, source) in [("DP-1", "changed"), ("DP-2", "reject")] {
+        let assignment = assignments.get_mut(output).unwrap();
+        assignment.engine = with_source(&assignment.launch(output), source).engine;
+    }
+    assert!(c.work(Job(6, Action::ApplyScene(rejected), 0)).is_err());
+    assert_eq!(fs::read(&launcher).unwrap(), before);
+    assert_eq!(c.saved.as_ref().unwrap().profile, scene);
+    assert_eq!(c.report(6, String::new(), false).running_outputs.len(), 2);
+}
+
+#[test]
+fn legacy_named_scene_recall_preserves_v3_and_replaces_the_assignment_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut c = multi_fixture(root);
+    c.work(Job(
+        1,
+        monitor_apply(root, "DP-2", "separate", AudioMode::Off, 76, None),
+        0,
+    ))
+    .unwrap();
+    let named = ConfirmedProfile {
+        selected_output: DisplayTarget::Named("DP-1".into()),
+        ..crate::scenes::tests::shader()
+    };
+    c.work(Job(2, Action::ApplyScene(named.clone().into()), 0))
+        .unwrap();
+    let saved = store::load(&c.dir).unwrap().unwrap();
+    assert!(saved.is_v3());
+    let WallpaperProfile::Independent { assignments, .. } = saved.profile else {
+        unreachable!()
+    };
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments["DP-1"].launch("DP-1"), named);
+    assert_eq!(
+        c.report(2, String::new(), false).running_outputs,
+        BTreeSet::from(["DP-1".to_owned()])
+    );
+}
+
+#[test]
 fn explicit_apply_exits_quiet_for_all_wallpaper_engines_and_per_monitor() {
     use crate::{
         catalog::Listing,
@@ -4233,6 +4447,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
             restore: false,
             initialize_draft: false,
             apply_id: Some(2),
+            scene: false,
         },
         SaveSettlement {
             result: Ok(Err(StoreError::DurabilityUncertain(io::Error::other(
@@ -4611,6 +4826,7 @@ fn killed_writer_leaves_exact_lineage_before_and_after_profile_replace() {
             restore: false,
             initialize_draft: false,
             apply_id: None,
+            scene: false,
         };
         let gate = PlaybackGate::acquire(&dir).unwrap();
         let intent = Intent::new(c.expected.as_ref(), &c.profile).unwrap();
@@ -4727,6 +4943,7 @@ fn save_attempt_never_reaches_the_store_if_the_witness_cannot_be_published() {
         restore: false,
         initialize_draft: false,
         apply_id: None,
+        scene: false,
     };
     let gate = PlaybackGate::acquire(dir).unwrap();
     let intent = Intent::new(c.expected.as_ref(), &c.profile).unwrap();
@@ -5891,6 +6108,435 @@ fn drop_fixture(root: &Path) -> Controller {
 
 fn drop_pid(root: &Path) -> PathBuf {
     Path::new("/proc").join(fs::read_to_string(root.join("drop-pid")).unwrap())
+}
+
+#[test]
+fn milkdrop_fx_and_mashup_keep_the_child_in_shared_and_monitor_transactions() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let mut p = crate::drop::fixture();
+        let preset = |seed| store::DropPreset::Mashup { seed, dir: None };
+        let edit = |p: &mut ConfirmedProfile, seed, vignette: f64, chromatic: f64| {
+            let store::Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.preset = preset(seed);
+            settings.vignette = vignette.try_into().unwrap();
+            settings.chromatic = chromatic.try_into().unwrap();
+        };
+        let apply = |p| {
+            if monitor {
+                Action::PerMonitor(Box::new(Action::ApplyDrop(p)))
+            } else {
+                Action::ApplyDrop(p)
+            }
+        };
+        if monitor {
+            p.selected_output = DisplayTarget::Named("DP-1".into());
+        }
+        edit(&mut p, 1, 0., 0.);
+        c.work(Job(1, apply(p.clone()), 0)).unwrap();
+        let pid = drop_pid(root);
+        edit(&mut p, 1, 0.53, 0.11);
+        c.work(Job(2, apply(p.clone()), 0)).unwrap();
+        edit(&mut p, u64::MAX, 0., 0.35);
+        c.work(Job(3, apply(p.clone()), 0)).unwrap();
+        assert_eq!(drop_pid(root), pid);
+        let commands = fs::read_to_string(root.join("drop-control")).unwrap();
+        assert!(
+            commands.contains("FX 1 blend=") && commands.contains("vignette=0.53 chromatic=0.11")
+        );
+        assert!(
+            commands.contains("MASHUP 2 18446744073709551615\n")
+                && commands.contains("vignette=0 chromatic=0.35")
+        );
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().revision, 3);
+        assert!(pid.exists());
+    }
+}
+
+#[test]
+fn milkdrop_live_microphone_reuses_only_the_running_stream() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let mut p = crate::drop::fixture();
+        if monitor {
+            p.selected_output = DisplayTarget::Named("DP-1".into());
+        }
+        let apply = |p| {
+            let action = Action::ApplyDrop(p);
+            if monitor {
+                Action::PerMonitor(Box::new(action))
+            } else {
+                action
+            }
+        };
+        let edit = |p: &mut ConfirmedProfile, amount: f64| {
+            let store::Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.audio = AudioMode::Microphone;
+            settings.vignette = amount.try_into().unwrap();
+        };
+        edit(&mut p, 0.);
+        assert!(
+            c.work(Job(1, apply(p.clone()), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        let pid = drop_pid(root);
+        edit(&mut p, 0.2);
+        c.work(Job(3, apply(p.clone()), 0)).unwrap();
+        assert!(pid.exists() && drop_pid(root) == pid);
+        let prior = fs::read(c.dir.join("launcher.toml")).unwrap();
+        edit(&mut p, 0.4);
+        let reject = root.join("drop-control-error");
+        fs::write(&reject, "").unwrap();
+        assert!(
+            c.work(Job(4, apply(p), 0))
+                .unwrap_err()
+                .contains("Confirm microphone capture")
+        );
+        assert!(!pid.exists() && drop_pid(root) == pid && c.current_audio_owner().is_none());
+        assert_eq!(fs::read(c.dir.join("launcher.toml")).unwrap(), prior);
+        fs::remove_file(reject).unwrap();
+        c.work(Job(5, Action::ConfirmMicrophone(4), 0)).unwrap();
+        assert!(drop_pid(root).exists() && drop_pid(root) != pid);
+    }
+}
+
+#[test]
+fn milkdrop_live_save_failure_reverses_fx_without_restarting() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let mut p = crate::drop::fixture();
+        if monitor {
+            p.selected_output = DisplayTarget::Named("DP-1".into());
+        }
+        let apply = |p| {
+            let action = Action::ApplyDrop(p);
+            if monitor {
+                Action::PerMonitor(Box::new(action))
+            } else {
+                action
+            }
+        };
+        c.work(Job(1, apply(p.clone()), 0)).unwrap();
+        let pid = drop_pid(root);
+        let prior = fs::read(c.dir.join("launcher.toml")).unwrap();
+        let _hook = store::test_hooks::before_next_replace(&c.dir, || {
+            Err(io::Error::other("injected save failure"))
+        });
+        let store::Engine::Drop { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.chromatic = 0.42.try_into().unwrap();
+        assert!(
+            c.work(Job(2, apply(p), 0))
+                .unwrap_err()
+                .contains("injected save failure")
+        );
+        assert_eq!(fs::read(c.dir.join("launcher.toml")).unwrap(), prior);
+        assert!(pid.exists() && drop_pid(root) == pid);
+        let log = fs::read_to_string(root.join("drop-control")).unwrap();
+        let mut lines = log.lines();
+        assert!(lines.next().unwrap().contains("FX 1 ") && log.contains("chromatic=0.42"));
+        assert!(lines.next().unwrap().contains("FX 2 ") && log.contains("chromatic=0 hue="));
+        assert!(lines.next().is_none());
+    }
+}
+
+#[test]
+fn milkdrop_stalled_live_rollback_remains_interruptible_until_capture_stops() {
+    for monitor in [false, true] {
+        for quiet in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut c = multi_fixture(root);
+            c.drop_renderer = Some(crate::drop::mock_binary(root));
+            let mut p = crate::drop::fixture();
+            if monitor {
+                p.selected_output = DisplayTarget::Named("DP-1".into());
+            }
+            let apply = |p| {
+                let action = Action::ApplyDrop(p);
+                if monitor {
+                    Action::PerMonitor(Box::new(action))
+                } else {
+                    action
+                }
+            };
+            let store::Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.audio = AudioMode::Microphone;
+            assert!(c.work(Job(1, apply(p.clone()), 0)).is_err());
+            c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+            let pid = drop_pid(root);
+            let saved = c.dir.join("launcher.toml");
+            let before = fs::read(&saved).unwrap();
+            let _hook = store::test_hooks::before_next_replace(&c.dir, || {
+                Err(io::Error::other("force live rollback"))
+            });
+            let store::Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.chromatic = 0.42.try_into().unwrap();
+            fs::write(root.join("drop-control-stall-after-first"), "").unwrap();
+            let action = apply(p);
+            let (send, reports) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = c.work_reporting(Job(3, action, 0), &mut |r| {
+                    let _ = send.send(r);
+                });
+                (c, result)
+            });
+            let (jobs, inbox) = mpsc::sync_channel(2);
+            let mut ui = crate::settings::Settings {
+                worker: Some(jobs),
+                generation: 3,
+                ..Default::default()
+            };
+            while !ui.status.contains("Saving wallpaper") {
+                ui.report(reports.recv_timeout(Duration::from_secs(2)).unwrap());
+            }
+            let log = root.join("drop-control");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !fs::read_to_string(&log).is_ok_and(|log| {
+                log.lines()
+                    .any(|line| line.contains("FX 2 ") && line.contains("chromatic=0 "))
+            }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "reverse FX never reached the child"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(pid.exists() && ui.live_microphone() == Some(AudioMode::Microphone));
+            let started = Instant::now();
+            ui.send(if quiet {
+                Action::SetQuiet(true)
+            } else {
+                Action::Pause
+            });
+            let (c, result) = worker.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "waited for stalled FX: {result:?}"
+            );
+            assert!(
+                inbox.try_recv().is_err(),
+                "stop fell back to the normal inbox"
+            );
+            assert!(
+                result.is_err() && c.paused && c.current_audio_owner().is_none() && !pid.exists()
+            );
+            assert_eq!(drop_pid(root), pid, "started a replacement");
+            assert_eq!(fs::read(&saved).unwrap(), before);
+            assert_eq!(c.quiet() == Quiet::On, quiet);
+        }
+    }
+}
+
+#[test]
+fn milkdrop_live_save_conflict_preserves_the_peer_revision_and_rolls_back_fx() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let mut p = crate::drop::fixture();
+        if monitor {
+            p.selected_output = DisplayTarget::Named("DP-1".into());
+        }
+        let apply = |p| {
+            let action = Action::ApplyDrop(p);
+            if monitor {
+                Action::PerMonitor(Box::new(action))
+            } else {
+                action
+            }
+        };
+        c.work(Job(1, apply(p.clone()), 0)).unwrap();
+        let pid = drop_pid(root);
+        let before = c.saved.clone().unwrap();
+        let mut peer = before.clone();
+        let profile_dir = c.dir.clone();
+        let store::Engine::Drop { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.vignette = 0.42.try_into().unwrap();
+        let error = c
+            .work_reporting(Job(2, apply(p), 0), &mut |report| {
+                if report.text == "Saving wallpaper…" {
+                    let revision =
+                        store::save_wallpaper(&profile_dir, Some(&before), &before.profile)
+                            .unwrap();
+                    peer.revision = revision;
+                }
+            })
+            .unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        assert_eq!(peer.revision, before.revision + 1);
+        assert_eq!(store::load(&c.dir).unwrap().unwrap(), peer);
+        assert!(pid.exists() && drop_pid(root) == pid);
+        let log = fs::read_to_string(root.join("drop-control")).unwrap();
+        assert!(
+            log.contains("vignette=0.42 chromatic=0") && log.contains("vignette=0 chromatic=0")
+        );
+    }
+}
+
+#[test]
+fn milkdrop_legacy_start_and_live_timeout_fall_back_without_overlapping_children() {
+    for legacy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = drop_fixture(root);
+        fs::write(
+            root.join(if legacy {
+                "older-drop"
+            } else {
+                "drop-control-stall"
+            }),
+            "",
+        )
+        .unwrap();
+        let mut p = crate::drop::fixture();
+        c.work(Job(1, Action::ApplyDrop(p.clone()), 0)).unwrap();
+        let prior = drop_pid(root);
+        if legacy {
+            let rejected = fs::read_to_string(root.join("older-drop-rejected")).unwrap();
+            assert!(!Path::new("/proc").join(rejected).exists());
+            assert!(
+                !fs::read_to_string(root.join("drop-args"))
+                    .unwrap()
+                    .contains("--live-control")
+            );
+        }
+        let store::Engine::Drop { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.vignette = 0.4.try_into().unwrap();
+        c.work(Job(2, Action::ApplyDrop(p.clone()), 0)).unwrap();
+        assert!(drop_pid(root).exists() && !prior.exists());
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, p);
+        assert_eq!(root.join("drop-control").exists(), !legacy);
+    }
+}
+
+#[test]
+fn stalled_milkdrop_live_reply_can_be_revoked_before_fallback_or_save() {
+    for interrupt in ["pause", "quiet", "quit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = drop_fixture(root);
+        let mut p = crate::drop::fixture();
+        c.work(Job(1, Action::ApplyDrop(p.clone()), 0)).unwrap();
+        let prior = drop_pid(root);
+        let old = fs::read(c.dir.join("launcher.toml")).unwrap();
+        fs::write(root.join("drop-control-stall"), "").unwrap();
+        let store::Engine::Drop { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.chromatic = 0.7.try_into().unwrap();
+        let mut delivery = None;
+        let shutdown = c.stop.clone();
+        let started = Instant::now();
+        let result = c.work_reporting(Job(2, Action::ApplyDrop(p), 0), &mut |report| {
+            if let Some(stop) = report.save_stop
+                && delivery.is_none()
+            {
+                let path = root.join("drop-control");
+                let shutdown = shutdown.clone();
+                delivery = Some(std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !fs::read_to_string(&path).is_ok_and(|s| s.contains("FX")) {
+                        assert!(Instant::now() < deadline, "no FX request arrived");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    match interrupt {
+                        "quit" => shutdown.store(true, Ordering::Release),
+                        "pause" | "quiet" => assert!(stop.request(interrupt == "quiet")),
+                        _ => unreachable!(),
+                    }
+                }));
+            }
+        });
+        delivery
+            .expect("interruptible Apply report")
+            .join()
+            .unwrap();
+        assert!(result.is_err() && started.elapsed() < Duration::from_secs(2));
+        assert!(!prior.exists() && !c.active.is_running() && !drop_pid(root).exists());
+        assert_eq!(fs::read(c.dir.join("launcher.toml")).unwrap(), old);
+        assert_eq!(c.quiet() == Quiet::On, interrupt == "quiet");
+    }
+}
+
+#[test]
+fn moving_capture_from_pipes_to_papertoy_requires_fresh_microphone_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.pipes_renderer = Some(crate::pipes::mock_binary(root));
+    let mut p = crate::pipes::fixture();
+    p.selected_output = DisplayTarget::Named("DP-1".into());
+    let store::Engine::Pipes { audio, .. } = &mut p.engine else {
+        unreachable!()
+    };
+    *audio = AudioMode::Microphone;
+    let apply = Action::PerMonitor(Box::new(Action::ApplyPipes(p)));
+    assert!(
+        c.work(Job(1, apply, 0))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    assert!(!root.join("native").exists());
+    assert_eq!(
+        c.report(1, String::new(), false)
+            .microphone_prompt
+            .unwrap()
+            .1,
+        AudioMode::Microphone
+    );
+    c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+    let native = Path::new("/proc").join(fs::read_to_string(root.join("native")).unwrap());
+    assert!(native.exists());
+    assert_eq!(
+        c.current_audio_owner().unwrap().audio(),
+        Some(AudioMode::Microphone)
+    );
+    c.work(Job(
+        3,
+        monitor_apply(root, "DP-2", "two", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    assert!(
+        c.work(Job(4, Action::MoveAudio("DP-2".into()), 0))
+            .unwrap_err()
+            .contains("confirm microphone")
+    );
+    assert!(native.exists());
+    c.work(Job(5, Action::ConfirmMicrophone(4), 0)).unwrap();
+    assert!(!native.exists());
+    assert_eq!(c.current_audio_owner().unwrap().output().label(), "DP-2");
+    assert_eq!(
+        c.current_audio_owner().unwrap().audio(),
+        Some(AudioMode::Microphone)
+    );
+    assert!(c.work(Job(6, Action::ConfirmMicrophone(4), 0)).is_err());
 }
 
 #[test]

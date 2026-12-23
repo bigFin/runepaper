@@ -225,7 +225,7 @@ impl ContentId {
     }
 }
 
-/// A native wallpaper has no managed PaperToy socket or audio stream.
+/// Native wallpapers use the status pipe instead of a managed PaperToy socket.
 pub enum OwnedRenderer {
     PaperToy(Renderer),
     Pipes(crate::pipes::PipesRenderer),
@@ -247,7 +247,7 @@ impl OwnedRenderer {
     pub fn audio(&self) -> Option<store::AudioMode> {
         match self {
             Self::PaperToy(r) => Some(r.audio),
-            Self::Pipes(_) => None,
+            Self::Pipes(r) => Some(r.1),
             Self::Drop(r) => Some(r.audio),
         }
     }
@@ -414,6 +414,8 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
             AudioRecipe::PrismBloom => Some("prism-bloom"),
             AudioRecipe::BassRipple => Some("bass-ripple"),
             AudioRecipe::KaleidoPulse => Some("kaleido-pulse"),
+            AudioRecipe::FilmGrain => Some("film-grain"),
+            AudioRecipe::RadialBlur => Some("radial-blur"),
         };
         if let Some(recipe) = recipe {
             args.extend(["--audio-recipe".into(), recipe.into()]);
@@ -1229,6 +1231,8 @@ while h := sys.stdin.buffer.read(16):
             PrismBloom,
             BassRipple,
             KaleidoPulse,
+            FilmGrain,
+            RadialBlur,
         ]
         .into_iter()
         .enumerate()
@@ -1320,6 +1324,8 @@ while h := sys.stdin.buffer.read(16):
                 (AudioRecipe::PrismBloom, "prism-bloom"),
                 (AudioRecipe::BassRipple, "bass-ripple"),
                 (AudioRecipe::KaleidoPulse, "kaleido-pulse"),
+                (AudioRecipe::FilmGrain, "film-grain"),
+                (AudioRecipe::RadialBlur, "radial-blur"),
             ] {
                 for (visual_style, style_id) in [
                     (AudioVisualStyle::Pulse, "pulse"),

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Launch-only native adapter. The child owns no settings or audio resources.
-use papertoy_profile_store::{ConfirmedProfile, DisplayTarget, Engine, PipesJoints, PipesTheme};
+//! Native adapter; previews use style arguments without capture flags.
+use papertoy_profile_store::{
+    AudioMode, ConfirmedProfile, DisplayTarget, Engine, PipesCamera, PipesFinish, PipesJoints,
+    PipesTheme,
+};
 use std::{
     ffi::OsStr,
     io,
@@ -18,6 +21,9 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         seed,
         speed,
         pipe_count,
+        camera,
+        finish,
+        ..
     } = engine
     else {
         return Err(io::Error::other("Expected 3D Pipes"));
@@ -31,6 +37,8 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
             PipesTheme::Cyber => "cyber",
             PipesTheme::Copper => "copper",
             PipesTheme::Mono => "mono",
+            PipesTheme::Nord => "nord",
+            PipesTheme::Sunset => "sunset",
         }
         .into(),
         "--joints".into(),
@@ -49,6 +57,16 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     if let Some(count) = pipe_count {
         args.extend(["--pipe-count".into(), count.to_string()]);
     }
+    match camera {
+        PipesCamera::Static => (),
+        PipesCamera::Orbit => args.extend(["--camera".into(), "orbit".into()]),
+        PipesCamera::Drift => args.extend(["--camera".into(), "drift".into()]),
+    }
+    match finish {
+        PipesFinish::Glossy => (),
+        PipesFinish::Matte => args.extend(["--finish".into(), "matte".into()]),
+        PipesFinish::Metallic => args.extend(["--finish".into(), "metallic".into()]),
+    }
     Ok(args)
 }
 pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
@@ -62,6 +80,14 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
     }
     if let Some(fps) = profile.render.fps_cap {
         args.extend(["--frame-rate".into(), fps.to_string()]);
+    }
+    if profile.engine.audio_mode() != AudioMode::Off {
+        let source = if profile.engine.audio_mode() == AudioMode::Microphone {
+            "mic"
+        } else {
+            "desktop"
+        };
+        args.extend(["--audio".into(), "--audio-source".into(), source.into()]);
     }
     Ok(args)
 }
@@ -78,14 +104,18 @@ pub fn discover(
 
 use crate::native::NativeRenderer;
 pub use crate::native::{Status, protect_child};
-pub struct PipesRenderer(NativeRenderer);
+pub struct PipesRenderer(NativeRenderer, pub AudioMode);
 impl PipesRenderer {
     pub fn start(
         bin: &Path,
         profile: &ConfirmedProfile,
         stop: &AtomicBool,
         guard: impl FnMut() -> io::Result<()>,
+        microphone_confirmed: bool,
     ) -> io::Result<Option<Self>> {
+        if profile.engine.audio_mode().uses_microphone() && !microphone_confirmed {
+            return Err(io::Error::other("Microphone needs a new confirmation"));
+        }
         Self::start_with_timeout(bin, profile, stop, guard, Duration::from_secs(8))
     }
 
@@ -105,7 +135,7 @@ impl PipesRenderer {
             guard,
             timeout,
         )
-        .map(|renderer| renderer.map(Self))
+        .map(|renderer| renderer.map(|r| Self(r, profile.engine.audio_mode())))
     }
 
     pub fn output(&self) -> &DisplayTarget {
@@ -126,6 +156,9 @@ pub fn fixture() -> ConfirmedProfile {
             pipe_count: None,
             joints: PipesJoints::Mixed,
             seed: Some(u64::MAX),
+            camera: Default::default(),
+            finish: Default::default(),
+            audio: Default::default(),
         },
         render: papertoy_profile_store::RenderPreferences {
             fps_cap: Some(25),
@@ -158,6 +191,9 @@ fn literal_arguments_and_capabilities() {
         pipe_count: None,
         joints: PipesJoints::Classic,
         seed: None,
+        camera: Default::default(),
+        finish: Default::default(),
+        audio: Default::default(),
     };
     p.render.fps_cap = None;
     assert_eq!(
@@ -312,9 +348,10 @@ mod tests {
     fn split_ready_and_later_waiting_even_if_child_exits() {
         let dir = tempfile::tempdir().unwrap();
         let bin = mock_binary(dir.path());
-        let mut r = PipesRenderer::start(&bin, &fixture(), &AtomicBool::new(false), || Ok(()))
-            .unwrap()
-            .unwrap();
+        let mut r =
+            PipesRenderer::start(&bin, &fixture(), &AtomicBool::new(false), || Ok(()), false)
+                .unwrap()
+                .unwrap();
         let pid = r.0.pid();
         assert_eq!(r.event().unwrap(), None);
         fs::write(dir.path().join("lose-output"), "").unwrap();
@@ -369,13 +406,19 @@ mod tests {
         let root = dir.path();
         let bin = mock_binary(root);
         fs::write(root.join("stall"), "").unwrap();
-        let result = PipesRenderer::start(&bin, &fixture(), &AtomicBool::new(false), || {
-            if fs::read_to_string(root.join("native")).is_ok_and(|s| !s.is_empty()) {
-                Err(io::Error::other("Quiet mode changed"))
-            } else {
-                Ok(())
-            }
-        });
+        let result = PipesRenderer::start(
+            &bin,
+            &fixture(),
+            &AtomicBool::new(false),
+            || {
+                if fs::read_to_string(root.join("native")).is_ok_and(|s| !s.is_empty()) {
+                    Err(io::Error::other("Quiet mode changed"))
+                } else {
+                    Ok(())
+                }
+            },
+            false,
+        );
         assert!(matches!(result, Err(e) if e.to_string() == "Quiet mode changed"));
         let pid = fs::read_to_string(root.join("native")).unwrap();
         assert!(!Path::new("/proc").join(pid).exists());

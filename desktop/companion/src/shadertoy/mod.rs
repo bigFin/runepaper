@@ -261,7 +261,16 @@ fn select(s: &mut Settings, card: Arc<compat::Card>) {
     b.selected = Some(card);
     s.request_preview();
 }
-fn save(s: &mut Settings, apply: bool) {
+pub(super) fn apply_enabled(s: &Settings) -> bool {
+    s.shadertoy
+        .selected
+        .as_ref()
+        .is_some_and(|card| card.artifact.is_some())
+        && s.shadertoy.validated.is_some()
+        && s.import_apply_blocked().is_none()
+}
+
+pub(super) fn save(s: &mut Settings, apply: bool) {
     if s.page != Page::Wallpaper || s.workspace != Workspace::Shadertoy {
         return;
     }
@@ -462,7 +471,7 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                     .child(
                         Button::new(s.save_apply_label())
                             .variant(ButtonVariant::Neutral)
-                            .disabled(b.validated.is_none() || s.import_apply_blocked().is_some())
+                            .disabled(!apply_enabled(s))
                             .on_press(move |s: &mut Settings| {
                                 if s.apply_intent() == intent {
                                     save(s, true);

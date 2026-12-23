@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import shutil
@@ -56,9 +57,9 @@ def reap():
     require(not descendants(os.getpid()), 'orphaned fixture descendants')
 
 
-def scroll_details(d, steps):
+def scroll_details(d, steps, *, sidebar=False):
     rect = F['window'](d)['rect']
-    x = rect['x'] + rect['width'] * 2 // 3
+    x = rect['x'] + (min(150, rect['width'] // 3) if sidebar else rect['width'] * 2 // 3)
     y = rect['y'] + rect['height'] // 2
     ms = lambda: int(time.monotonic() * 1000) & 0xffffffff
     F['wire'](d, 5, 1, ms(), x, y, 1920, 800)  # private virtual pointer
@@ -69,6 +70,32 @@ def scroll_details(d, steps):
     F['wire'](d, 5, 7, ms(), 0, (steps * 15 * 256) & 0xffffffff, steps & 0xffffffff)
     F['wire'](d, 5, 4)
     receipt(d, 'scroll wallpaper details', steps=steps, pointer=[x, y])
+
+
+def click_scene_widget(d, label, words):
+    # Unlike ordinary buttons, the Scenes disclosure also has a count and a
+    # glyph. Find the words on their own line segment rather than matching an
+    # exact OCR rendering of the glyphs.
+    def locate():
+        for enlarge in (False, True):
+            for line in F['read_ui'](d, label, enlarge=enlarge):
+                line = [(word, re.sub(r'^\W+|\W+$', '', word['text']).lower()) for word in line]
+                line = [(word, text) for word, text in line if text]
+                text = [text for _, text in line]
+                for i in range(len(text) - len(words) + 1):
+                    if text[i:i + len(words)] == words:
+                        a, b = line[i][0], line[i + len(words) - 1][0]
+                        return ((int(a['left']) + int(b['left']) + int(b['width'])) // 2,
+                                int(a['top']) + int(a['height']) // 2)
+    x, y = until('Scenes control ' + ' '.join(words), locate)
+    F['click'](d, x, y)
+    receipt(d, label, control=words, click=[x, y])
+
+
+def ctrl_key(d, key):
+    # Let the client receive the virtual keyboard's keymap and modifier event
+    # before wtype sends the key or destroys the virtual device.
+    d.run('wtype', '-M', 'ctrl', '-s', '150', '-k', key, '-s', '150', '-m', 'ctrl')
 
 
 def test(d, stack, profile):
@@ -623,6 +650,52 @@ PanelWindow {
             F['pixels'](d, 'resumed-idle-wallpaper', F['PEER'], F['COLORS']['Cyan'])
             require(quiet.read_text() == 'off\n' and saved.read_bytes() == raw and not streams(),
                     'resuming the saved wallpaper from Idle rewrote it or opened a recorder')
+
+            # Save a real confirmed scene, keep editor shortcuts out of the
+            # scene name field, and recall it after a complete app restart.
+            F['push'](d, 'wallpaper-before-scene', 'Wallpaper')
+            click_scene_widget(d, 'open-scenes', ['scenes'])
+            click_scene_widget(d, 'focus-scene-name', ['scene', 'name'])
+            d.run('wtype', '-s', '150', '-d', '55', 'Night Shift', '-s', '150')
+            ctrl_key(d, 'p')
+            F['push'](d, 'save-scene', 'Save Scene')
+            scene_file = saved.with_name('scenes.toml')
+            def saved_scene():
+                if scene_file.is_file():
+                    scenes = tomllib.loads(scene_file.read_text())['scenes']
+                    return scenes[0] if len(scenes) == 1 else None
+            scene = until('scene persisted', saved_scene)
+            prior = tomllib.loads(raw.decode())
+            require(scene['name'] == 'Night Shift', f"wrong scene name: {scene['name']!r}")
+            require(scene_file.stat().st_mode & 0o777 == 0o600, 'Scenes file is not private')
+            require(saved.read_bytes() == raw and wallpaper_children(owner) == [child],
+                    'scene save rewrote launcher or Ctrl+P interrupted playback while typing')
+            (d.logs / 'scenes.toml').write_bytes(scene_file.read_bytes())
+            quiet_current_wallpaper('quiet-before-scene-recall')
+            quit(owner, child)
+            owner = launch('restart-with-scene')
+            pids.append(owner)
+            S['status'](d, 'scene-restart-quiet-banner', 'Quiet mode is on')
+            require(quiet.read_text() == 'on\n' and not wallpaper_children(owner) and saved.read_bytes() == raw,
+                    'reopening a saved scene started playback, exited Quiet, or rewrote launcher')
+            click_scene_widget(d, 'reopen-scenes', ['scenes'])
+            click_scene_widget(d, 'recall-scene', ['load', 'apply', 'exit', 'quiet'])
+            expect_color('scene-recall', 'Cyan')
+            child = renderer(owner, '--no-audio', output=None)
+            pids.append(child)
+            raw = saved.read_bytes()
+            prior['revision'] += 1
+            require(tomllib.loads(raw.decode()) == prior and quiet.read_text() == 'off\n' and not streams(),
+                    'scene recall did not use the exact saved snapshot')
+            ctrl_key(d, 'p')
+            until('Ctrl+P reaps the renderer', lambda: not live(child))
+            S['status'](d, 'scene-keyboard-pause', 'Resume wallpaper')
+            ctrl_key(d, 'p')
+            child = renderer(owner, '--no-audio', output=None)
+            pids.append(child)
+            require(saved.read_bytes() == raw, 'keyboard pause/resume rewrote the launcher')
+            receipt(d, 'scene save/reopen/recall and Ctrl+P', revision=prior['revision'],
+                    private=True, launcher_sha256=hashlib.sha256(raw).hexdigest())
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])
@@ -651,6 +724,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='pp-') as tmp, contextlib.ExitStack() as stack:
         stack.callback(reap)
         d = F['Desktop'](Path(tmp), logs, a)
+        # Keep CPU Mesa from starving OCR and virtual input in parallel builds.
+        if a.egl_vendor or a.vulkan_icd:
+            d.env['LP_NUM_THREADS'] = '2'
         pids = test(d, stack, Path(tmp) / 'profile')
     F['SHARED']['checkpoint']()
     require(not any(map(live, pids)) and not Path(tmp).exists(), 'fixture teardown incomplete')

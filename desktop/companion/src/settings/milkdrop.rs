@@ -53,6 +53,8 @@ pub(crate) struct DropDraft {
     saturation: rune::TextEdit,
     brightness: rune::TextEdit,
     bloom: rune::TextEdit,
+    vignette: rune::TextEdit,
+    chromatic: rune::TextEdit,
     mirror: usize,
     duration: rune::TextEdit,
     beat: rune::TextEdit,
@@ -69,6 +71,10 @@ impl Default for DropDraft {
 }
 
 impl DropDraft {
+    pub(super) fn is_mashup(&self) -> bool {
+        self.preset == PresetMode::Mashup
+    }
+
     pub(crate) fn with_output(output: Option<DisplayTarget>) -> Self {
         Self::from_profile(ConfirmedProfile {
             selected_output: output.unwrap_or(DisplayTarget::All),
@@ -136,6 +142,8 @@ impl DropDraft {
             saturation: number(settings.saturation),
             brightness: number(settings.brightness),
             bloom: number(settings.bloom),
+            vignette: number(settings.vignette),
+            chromatic: number(settings.chromatic),
             mirror: MIRRORS.iter().position(|&mode| mode == settings.mirror)?,
             duration: number(settings.preset_duration),
             beat: number(settings.beat_sensitivity),
@@ -220,6 +228,8 @@ impl DropDraft {
             saturation: number(&self.saturation, "saturation")?,
             brightness: number(&self.brightness, "brightness")?,
             bloom: number(&self.bloom, "bloom")?,
+            vignette: number(&self.vignette, "vignette")?,
+            chromatic: number(&self.chromatic, "chromatic")?,
             mirror: MIRRORS[self.mirror],
             preset_duration: number(&self.duration, "preset duration")?,
             beat_sensitivity: number(&self.beat, "beat sensitivity")?,
@@ -284,6 +294,7 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
         .gap(space::S2)
         .child(library_source(s, k))
         .child(native_sources(s, k))
+        .child(scenes_bar(s, k))
         .child(deck_a_card(s, k))
         .child(deck_b_card(s, k))
         .child(
@@ -467,7 +478,7 @@ fn deck_b_card(s: &Settings, k: &Kit) -> El {
         .children(controls)
 }
 
-fn new_mashup(s: &mut Settings) {
+pub(super) fn new_mashup(s: &mut Settings) {
     s.drop_draft.reroll();
     edited(s, true);
 }
@@ -1092,6 +1103,30 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                         "0 to 1",
                         "drop-bloom",
                         |s| &mut s.drop_draft.bloom,
+                        true,
+                    )
+                    .w(128.),
+                )
+                .child(
+                    field(
+                        k,
+                        &d.vignette,
+                        "Vignette (0–1)",
+                        "0 to 1",
+                        "drop-vignette",
+                        |s| &mut s.drop_draft.vignette,
+                        true,
+                    )
+                    .w(128.),
+                )
+                .child(
+                    field(
+                        k,
+                        &d.chromatic,
+                        "Chromatic (0–1)",
+                        "0 to 1",
+                        "drop-chromatic",
+                        |s| &mut s.drop_draft.chromatic,
                         true,
                     )
                     .w(128.),

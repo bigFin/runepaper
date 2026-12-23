@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -97,7 +98,7 @@ def legacy_preview(d, cli, extra, bare):
         stub.chmod(0o700)
         renderer = stub
     profile = d.root / 'older-pipes-profile'
-    with d.process('older-pipes-settings', cli, '--pipes-renderer', renderer, '--profile-dir', profile,
+    with d.process('older-pipes-settings', cli, '--pipes-renderer', renderer, '--profile-dir', profile, '--output', F['PEER'],
                    extra=extra, service=False) as owner:
         F['window'](d, owner.pid)
         push(d, 'select-pipes-for-older-cli', '3D Pipes')
@@ -106,9 +107,16 @@ def legacy_preview(d, cli, extra, bare):
                 'legacy fallback wrote a profile or bypassed the legacy renderer')
         receipt(d, 'legacy Pipes PNG fallback', engine=str(old), controller=owner.pid)
         F['pixels'](d, 'older-pipes-preview-kept-wallpaper', F['PEER'], bare)
+        push(d, 'apply-older-pipes-defaults', 'Apply wallpaper')
+        pid, _, argv = until('owned legacy Pipes wallpaper', lambda: next(
+            (child for child in engine_children(owner.pid, old) if '--status-fd' in child[2]), None))
+        require(not {'--camera', '--finish', '--audio', '--audio-source'}.intersection(argv), str(argv))
+        S['status'](d, 'older-pipes-confirmed', 'Confirmed 3D Pipes')
+        animation(d, 'legacy-defaults-wallpaper-frames')
+        receipt(d, 'legacy Pipes wallpaper omitted new default flags', pid=pid, argv=argv)
         push(d, 'quit-older-pipes', 'Quit Papertoy Desktop')
         require(owner.wait(timeout=5) == 0, 'older Pipes fixture did not quit')
-        return [owner.pid]
+        return [owner.pid, pid]
 
 
 def animation(d, label):
@@ -165,8 +173,73 @@ def quit_stalled_preview(d, cli, extra, mode):
         return [owner.pid, child]
 
 
+def microphone_resume(d, stack, cli, extra, saved):
+    A = package['A']
+    A['private_audio'](d, stack, virtual_sources=True)
+    profile = d.root / 'pipes-microphone-profile'
+    profile.mkdir(mode=0o700)
+    snapshot = profile / 'launcher.toml'
+    previous = saved.read_text()
+    require(previous.count('kind = "pipes"') == 1, 'expected a confirmed Pipes snapshot')
+    snapshot.write_text(previous.replace('kind = "pipes"', 'kind = "pipes"\naudio = "microphone"'))
+    snapshot.chmod(0o600)
+    raw = snapshot.read_bytes()
+
+    def streams():
+        return [n['id'] for n in json.loads(d.run('pw-dump'))
+                if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
+
+    with d.process('pipes-microphone', cli, '--pipes-renderer', d.args.pipes,
+                   '--profile-dir', profile, extra=extra, service=False) as owner:
+        F['window'](d, owner.pid)
+        find_pipes = pipe_child(d, owner.pid)
+        with A['watch'](d, 'pipes-mic-awaiting-consent', silent=True):
+            pid, _, argv = until('saved microphone draft previews silently', pipe_child(d, owner.pid, '--preview-live'))
+            require(not {'--audio', '--audio-source', '--status-fd'}.intersection(argv), str(argv))
+            S['status'](d, 'pipes-saved-mic-notice', 'requests microphone capture')
+            require(not find_pipes() and not streams(), 'restoring Settings opened a microphone')
+            package['scroll_details'](d, 14, sidebar=True)
+            push(d, 'pipes-draft-system', 'System playback')
+            push(d, 'pipes-draft-mic', 'Microphone')
+            push(d, 'pipes-mic-apply', 'Apply wallpaper')
+            S['status'](d, 'pipes-mic-prompt', 'Allow microphone capture for this wallpaper')
+            require(not find_pipes() and not streams() and snapshot.read_bytes() == raw,
+                    'Resume started capture or saved before consent')
+
+        def confirm():
+            for line in F['read_ui'](d, 'pipes-mic-confirm', enlarge=True):
+                words = [word['text'].strip().casefold() for word in line]
+                if words[:2] == ['cancel', 'confirm'] and words[-1:] == ['apply']:
+                    first, last = line[1], line[-1]
+                    return ((int(first['left']) + int(last['left']) + int(last['width'])) // 2,
+                            int(first['top']) + int(first['height']) // 2)
+
+        with A['watch'](d, 'pipes-mic-one-shot', [A['MIC'] + ':capture']):
+            F['click'](d, *until('rendered Pipes microphone confirmation', confirm))
+            child, _, argv = until('consented Pipes wallpaper', find_pipes)
+            require('--audio' in argv and argv[argv.index('--audio-source') + 1] == 'mic', str(argv))
+            A['linked'](d, A['MIC'] + ':capture')
+            require(len(streams()) == 1, 'expected exactly one microphone stream')
+            S['status'](d, 'pipes-mic-running', 'Confirmed 3D Pipes')
+            confirmed = snapshot.read_bytes()
+            expected = tomllib.loads(raw.decode())
+            expected['revision'] += 1
+            require(tomllib.loads(confirmed.decode()) == expected, 'Apply changed the saved microphone intent')
+            animation(d, 'pipes-mic-wallpaper-frames')
+            push(d, 'pipes-mic-stop', 'Stop microphone & pause wallpaper')
+            until('Pipes microphone stopped', lambda: not find_pipes() and not streams())
+            push(d, 'pipes-mic-resume-again', 'Resume wallpaper')
+            S['status'](d, 'pipes-mic-fresh-prompt', 'Allow microphone capture for this wallpaper')
+            require(not find_pipes() and not streams() and snapshot.read_bytes() == confirmed,
+                    'Pause/Resume reused microphone consent or rewrote the profile')
+            push(d, 'pipes-mic-quit', 'Quit Papertoy Desktop')
+            require(owner.wait(timeout=6) == 0, 'could not quit with pending Pipes consent')
+        return [owner.pid, pid, child]
+
+
 def test(d, stack):
     F['start'](d, stack)
+    d.env['LP_NUM_THREADS'] = '2'
     extra = F['renderer_env'](d)
     if d.args.vulkan_icd:
         extra['VK_DRIVER_FILES'] = str(d.args.vulkan_icd)
@@ -204,23 +277,34 @@ def test(d, stack):
             return row
 
         active_preview('Classic animated preview', lambda: themed('classic'))
+        for theme in ('Jade', 'Cyber', 'Mono'):
+            push(d, 'theme-' + theme.lower(), theme)
+            active_preview(theme + ' animated preview', lambda: themed(theme.lower()))
         push(d, 'theme-everforest', 'Everforest')
         ever = active_preview('Everforest animated preview', lambda: themed('everforest'))
         preview_animation(d, 'everforest-live-preview')
         push(d, 'theme-copper', 'Copper')
         copper = active_preview('Copper animated preview', lambda: themed('copper'))
+        push(d, 'theme-nord', 'Nord')
+        nord = active_preview('Nord animated preview', lambda: themed('nord'))
+        preview_animation(d, 'nord-live-preview')
+        push(d, 'theme-sunset', 'Sunset')
+        sunset = active_preview('Sunset animated preview', lambda: themed('sunset'))
         push(d, 'joints-mixed', 'Mixed')
         type_field_below(d, 'pipes-speed', 'Speed', '1.5')
         type_field_below(d, 'pipes-count', 'Pipes (1', '4')
         type_field_below(d, 'pipes-seed', 'Seed', '7')
+        package['scroll_details'](d, 9, sidebar=True)
+        push(d, 'camera-orbit', 'Orbit')
+        push(d, 'finish-metallic', 'Metallic')
         def motion_preview():
             found = preview()
-            if found and all(k in found[2] and found[2][found[2].index(k) + 1] == v for k, v in
-                             [('--speed', '1.5'), ('--pipe-count', '4'), ('--seed', '7')]):
+            if found and '--audio' not in found[2] and all(k in found[2] and found[2][found[2].index(k) + 1] == v for k, v in
+                             [('--camera', 'orbit'), ('--finish', 'metallic'), ('--speed', '1.5'), ('--pipe-count', '4'), ('--seed', '7')]):
                 return found
         motion = active_preview('live preview with all motion options', motion_preview)
         receipt(d, 'live preview motion options', pid=motion[0], argv=motion[2])
-        preview_animation(d, 'copper-live-preview')
+        preview_animation(d, 'sunset-orbit-metallic-live-preview')
         assert_active_preview(d, 'before applying Pipes', owner.pid, d.args.pipes, motion[0], seen)
         require(not find_pipes() and not saved.exists(), 'preview started live playback or saved a profile')
         F['pixels'](d, 'still-did-not-start-wallpaper', F['PEER'], bare)
@@ -229,21 +313,23 @@ def test(d, stack):
             push(d, label, 'Apply wallpaper')
             pid, exe, args = until('owned external paperpipes wallpaper', find_pipes)
             receipt(d, label + '-child', pid=pid, exe=str(exe), argv=args)
-            require(args[args.index('--theme') + 1] == 'copper' and args[args.index('--joints') + 1] == 'mixed'
+            require(args[args.index('--theme') + 1] == 'sunset' and args[args.index('--joints') + 1] == 'mixed'
                     and args[args.index('--output') + 1] == F['PEER'] and '--export-still-png' not in args,
                     f'wrong live wallpaper flags: {args}')
             require(all(args[args.index(k)+1] == v for k, v in
-                        [('--speed', '1.5'), ('--pipe-count', '4'), ('--seed', '7')]), str(args))
+                        [('--camera', 'orbit'), ('--finish', 'metallic'), ('--speed', '1.5'), ('--pipe-count', '4'), ('--seed', '7')]), str(args))
             animation(d, label + '-frames')
             S['status'](d, label + '-saved', 'Confirmed 3D Pipes')
             p = tomllib.loads(saved.read_text())
             e = p['last_confirmed']['engine']
-            require(e['kind'] == 'pipes' and e['theme'] == 'copper' and e['joints'] == 'mixed', str(p))
+            require(e['kind'] == 'pipes' and e['theme'] == 'sunset' and e['joints'] == 'mixed'
+                    and (e['camera'], e['finish']) == ('orbit', 'metallic') and 'audio' not in e, str(p))
             require((e['speed'], e['pipe_count'], e['seed']) == (1.5, 4, '7'), str(e))
             return pid
 
         first = apply_pipes('pipes-from-idle')
-        stopped = [first, ever[0], copper[0], motion[0]]
+        stopped = [first, ever[0], copper[0], nord[0], sunset[0], motion[0]]
+        package['scroll_details'](d, -8, sidebar=True)
         def reaped(label, child):
             until(f'reaped preview after {label}', lambda: not Path('/proc', str(child)).exists())
             assert_active_preview(d, label, owner.pid, d.args.pipes, None, seen)
@@ -276,7 +362,7 @@ def test(d, stack):
         push(d, 'quiet-pipes', 'Turn on Quiet mode')
         until('Quiet reaped Pipes wallpaper', lambda: not Path('/proc', str(first)).exists())
         push(d, 'return-to-pipes-in-quiet', 'Wallpaper')
-        S['status'](d, 'quiet-no-pipes-preview', 'Automatic previews are stopped for Quiet mode')
+        S['status'](d, 'quiet-no-pipes-preview', 'Quiet mode is on')
         assert_active_preview(d, 'Quiet', owner.pid, d.args.pipes, None, seen)
         require(saved.read_bytes() == before, 'Quiet wrote profile')
         push(d, 'resume-pipes-from-quiet', 'Turn off Quiet mode & Resume')
@@ -325,7 +411,8 @@ def test(d, stack):
     return ([owner.pid, paper, second, missing.pid, *stopped, *seen]
             + legacy_preview(d, cli, extra, bare)
             + quit_stalled_preview(d, cli, extra, 'png')
-            + quit_stalled_preview(d, cli, extra, 'live'))
+            + quit_stalled_preview(d, cli, extra, 'live')
+            + microphone_resume(d, stack, cli, extra, saved))
 
 
 def main():

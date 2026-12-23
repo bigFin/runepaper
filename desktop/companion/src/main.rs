@@ -26,6 +26,7 @@ mod preference_store;
 mod quiet;
 mod recovery;
 mod render_preferences;
+mod scenes;
 mod screensaver;
 mod screensaver_settings;
 mod session;
@@ -162,9 +163,24 @@ fn quit(s: &mut Settings) {
     s.validator.take();
     s.emblem.take();
     s.tray.take();
-    if let Some(favorites) = s.favorites_worker.take() {
-        favorites.flush_on_quit();
+    let mut scenes = s.scenes_worker.take();
+    if let Some(queue) = &mut scenes
+        && let Some(edits) = s.scenes.pending_on_quit()
+        && let Err(error) = queue.send(edits)
+    {
+        eprintln!("Papertoy: Could not queue pending Scenes on Quit: {error}");
     }
+    // Close both senders before waiting on their shared flush deadline.
+    favorites::flush_on_quit(
+        [
+            s.favorites_worker
+                .take()
+                .and_then(favorites::SaveQueue::close),
+            scenes.and_then(favorites::SaveQueue::close),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     if s.pipes_renderer.is_some()
         || s.drop_renderer.is_some()
         || s.meter_renderer.is_some()
@@ -340,6 +356,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = sync_channel(2);
     let (favorites_tx, favorites_rx) = favorites::save_channel();
     let favorites_dir = profile_dir.clone();
+    let (scenes_tx, scenes_rx) = favorites::save_channel();
+    let scenes_dir = profile_dir.clone();
     let app = App::new(AppSpec {
         min_size: Some((540., 350.)),
         fonts: rune_theme_opencode::FONTS,
@@ -360,6 +378,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut settings = Settings {
             favorites: favorites::Favorites::loading(),
             favorites_worker: Some(favorites_tx),
+            scenes: scenes::Scenes::loading(),
+            scenes_worker: Some(scenes_tx),
             profile_dir,
             pipes_renderer,
             pipes,
@@ -425,6 +445,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     })
     .keep_running()
     .release_gpu_when_closed()
+    .on_key_capture(settings::shortcut)
     .on_visibility(|s, visible, tx| {
         s.set_meter_window_visible(visible);
         s.set_native_preview_visible(visible);
@@ -475,6 +496,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         app.handle().update(move |s, _| {
             s.favorites_loaded(favorites::Favorites::default());
             s.favorites_saved(Err(error));
+        });
+    }
+    let scenes_ui = app.handle();
+    let scenes_stop = stop.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("papertoy-scenes".into())
+        .spawn(move || {
+            scenes::run_worker(
+                &scenes_dir,
+                scenes_rx,
+                || scenes::Scenes::load(&scenes_dir),
+                |loaded| {
+                    if !scenes_stop.load(Ordering::Acquire) {
+                        let loaded = loaded.clone();
+                        scenes_ui.update(move |s, _| s.scenes_loaded(loaded));
+                    }
+                },
+                |result| {
+                    if !scenes_stop.load(Ordering::Acquire) {
+                        scenes_ui.update(move |s, _| s.scenes_saved(result));
+                    } else if let Err(error) = result {
+                        eprintln!("Papertoy: Could not flush Scenes on Quit: {error}");
+                    }
+                },
+            );
+        })
+    {
+        app.handle().update(move |s, _| {
+            s.scenes_loaded(scenes::Scenes::default());
+            s.scenes_saved(Err(error));
         });
     }
     let live = start_live_preview(
@@ -711,6 +762,138 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn quit_drains_latest_scene_save_and_bounds_a_blocked_scene_read() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile");
+        let (queue, blocked_read) = favorites::save_channel();
+        let mut s = Settings {
+            scenes: scenes::Scenes::loading(),
+            scenes_worker: Some(queue),
+            scene_name: rune::TextEdit::new("First"),
+            saved_wallpaper: Some(scenes::tests::shader().into()),
+            ..Default::default()
+        };
+        s.save_scene();
+        let start = Instant::now();
+        quit(&mut s);
+        assert!(
+            (Duration::from_millis(240)..Duration::from_millis(450)).contains(&start.elapsed())
+        );
+        drop(blocked_read);
+
+        let (queue, saves) = favorites::save_channel();
+        let mut s = Settings {
+            profile_dir: path.clone(),
+            scenes_worker: Some(queue),
+            saved_wallpaper: Some(scenes::tests::shader().into()),
+            ..Default::default()
+        };
+        let stop = s.stop.clone();
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            scenes::run_worker(
+                &path,
+                saves,
+                || scenes::Scenes::load(&path),
+                |_| {},
+                |result| result.unwrap(),
+            );
+        });
+        for name in ["First", "Last"] {
+            s.scene_name = rune::TextEdit::new(name);
+            s.save_scene();
+        }
+        quit(&mut s);
+        let loaded = scenes::Scenes::load(&s.profile_dir);
+        assert_eq!(loaded.entries().len(), 2);
+        assert!(loaded.get("last").is_some());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn quit_merges_pending_scene_edits_when_the_read_finishes_within_the_deadline() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile");
+        let snapshot = scenes::tests::shader().into();
+        scenes::Scenes::default()
+            .insert("Existing", snapshot, |text| {
+                scenes::Scenes::save(&path, &text)
+            })
+            .unwrap();
+        let (queue, saves) = favorites::save_channel();
+        let mut s = Settings {
+            profile_dir: path.clone(),
+            scenes: scenes::Scenes::loading(),
+            scenes_worker: Some(queue),
+            saved_wallpaper: Some(scenes::tests::shader().into()),
+            scene_name: rune::TextEdit::new("Early"),
+            ..Default::default()
+        };
+        let stop = s.stop.clone();
+        let (reading, entered) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            scenes::run_worker(
+                &path,
+                saves,
+                || {
+                    reading.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !stop.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    scenes::Scenes::load(&path)
+                },
+                |_| {},
+                |result| result.unwrap(),
+            );
+        });
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        s.save_scene();
+        assert!(scenes::Scenes::load(&s.profile_dir).get("early").is_none());
+        quit(&mut s);
+        // Read before joining: Quit itself must wait for the merged write.
+        let saved = scenes::Scenes::load(&s.profile_dir);
+        assert_eq!(saved.entries().len(), 2);
+        assert_eq!(
+            saved.get("early").unwrap().wallpaper,
+            scenes::tests::shader()
+        );
+        assert!(saved.get("existing").is_some());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn quit_uses_one_250ms_deadline_for_stalled_scene_and_favorite_writes() {
+        use std::time::{Duration, Instant};
+        let (favorites, blocked_favorites) = favorites::save_channel();
+        let (scenes, blocked_scenes) = favorites::save_channel();
+        let mut s = Settings {
+            favorites_worker: Some(favorites),
+            scenes_worker: Some(scenes),
+            scene_name: rune::TextEdit::new("Queued"),
+            saved_wallpaper: Some(scenes::tests::shader().into()),
+            ..Default::default()
+        };
+        s.toggle_favorite(favorites::community("queued"));
+        s.save_scene();
+        let start = Instant::now();
+        quit(&mut s);
+        let elapsed = start.elapsed();
+        drop((blocked_favorites, blocked_scenes));
+        assert!(
+            (Duration::from_millis(240)..Duration::from_millis(450)).contains(&elapsed),
+            "Quit took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn star_then_immediate_quit_persists_latest_favorites_on_reopen() {
