@@ -40,14 +40,17 @@ python3 tests/video-export.py --package "$desktop" --evidence "$new_video_eviden
 
 This fixture renders a one-second synthetic WAV through the packaged UI on
 private Sway, checks that wallpaper playback is unchanged and no audio capture
-stream opens, and probes and decodes the H.264/AAC MP4. It accepts the software
+stream opens, and probes and decodes the H.264/AAC MP4 with the watermark off
+and on. The GLSL run checks decoded bottom-right pixels and saves a 1080p frame
+plus a pair of close-ups to compare the animated emblem. It accepts the software
 EGL and Vulkan flags used by `desktop-package.py`. FFmpeg is optional at runtime
 and is not part of the RunePaper build. Add `--silent` to test the default
 10-second H.264 export without an audio track. Use `--source pipes --pipes
 "$pipes/bin/paperpipes"` or `--source drop --drop "$paperdrop/bin/paperdrop"`
 to export that engine's edited draft without applying it to the wallpaper.
-The Pipes WAV run also stalls the encoder to check that Cancel and Quit reap
-both offline processes, remove the partial file, and keep the previous MP4.
+The Pipes WAV run also stalls the encoder with the watermark off and on to
+check that Cancel and Quit reap both offline processes, join the compositor
+thread when enabled, remove the partial file, and keep the previous MP4.
 
 The Community fixture validates every shader in Mesa and captures silent and
 Test Beat frames at 16:9, 21:9 and 9:21. It holds time constant when comparing

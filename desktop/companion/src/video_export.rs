@@ -1,24 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Explicit offline export. This worker neither owns nor commands wallpaper playback.
-use crate::{bundle, controller, native, settings::Settings, wire};
+use crate::{bundle, controller, native, settings::Settings, watermark::Watermark, wire};
 use papertoy_profile_store::{AudioControls, AudioRecipe};
 use rune::{El, LiveRegion, TextEdit, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, Kit, SegmentedControl, TextInput};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -100,6 +101,7 @@ pub(super) struct Request {
     fps: u8,
     sound: Sound,
     brightness: u8,
+    watermark: bool,
     dest: PathBuf,
     default_dest: bool,
     pub cancelled: Arc<AtomicBool>,
@@ -112,6 +114,7 @@ pub struct Studio {
     output: TextEdit,
     preset: usize,
     rate: usize,
+    watermark: bool,
     expanded: bool,
     checked: bool,
     sender: Option<SyncSender<Request>>,
@@ -128,6 +131,7 @@ impl Default for Studio {
             output: TextEdit::default(),
             preset: 0,
             rate: 0,
+            watermark: false,
             expanded: false,
             checked: false,
             sender: None,
@@ -261,6 +265,7 @@ fn request(s: &Settings) -> Result<Request, String> {
         fps: RATES[studio.rate],
         sound,
         brightness,
+        watermark: studio.watermark,
         dest,
         default_dest,
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -430,10 +435,55 @@ fn command(bin: &Path, wav: Option<&File>) -> Command {
 struct Pipeline {
     renderer: Option<Child>,
     encoder: Option<Child>,
+    compositor: Option<Compositor>,
+}
+
+impl Pipeline {
+    fn poll(&mut self, renderer_label: &str) -> io::Result<bool> {
+        if self
+            .compositor
+            .as_ref()
+            .is_some_and(|c| c.worker.is_finished())
+        {
+            self.compositor.take().unwrap().join()?;
+        }
+        for (label, child) in [
+            (renderer_label, &mut self.renderer),
+            ("ffmpeg", &mut self.encoder),
+        ] {
+            if let Some(process) = child
+                && let Some(status) = process.try_wait().map_err(|e| stage(label, e))?
+            {
+                if !status.success() {
+                    return Err(stage(label, status));
+                }
+                *child = None;
+                if label == "ffmpeg"
+                    && let Some(compositor) = self.compositor.take()
+                {
+                    // Normally ffmpeg sees EOF only after the compositor has
+                    // finished. A successful but premature ffmpeg exit must
+                    // not leave the compositor waiting for a stalled renderer.
+                    compositor.stop.store(true, Ordering::Release);
+                    compositor.join().map_err(|error| {
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            io::Error::other("ffmpeg exited before the watermarked stream ended.")
+                        } else {
+                            error
+                        }
+                    })?;
+                }
+            }
+        }
+        Ok(self.renderer.is_none() && self.encoder.is_none() && self.compositor.is_none())
+    }
 }
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        if let Some(compositor) = &self.compositor {
+            compositor.stop.store(true, Ordering::Release);
+        }
         // Signal both before waiting on either, even if one never reads its pipe.
         for child in [&mut self.renderer, &mut self.encoder]
             .into_iter()
@@ -446,6 +496,123 @@ impl Drop for Pipeline {
             .flatten()
         {
             let _ = child.wait();
+        }
+        if let Some(compositor) = self.compositor.take() {
+            let _ = compositor.join();
+        }
+    }
+}
+
+struct Compositor {
+    stop: Arc<AtomicBool>,
+    worker: JoinHandle<io::Result<()>>,
+}
+
+impl Compositor {
+    fn start(mut source: ChildStdout, mut dest: ChildStdin, r: &Request) -> io::Result<Self> {
+        let (width, height) = r.size.split_once('x').expect("video preset WxH");
+        let (width, height): (usize, usize) = (width.parse().unwrap(), height.parse().unwrap());
+        let fps = r.fps;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("video-watermark".into())
+            .spawn(move || {
+                let source_fd = source.as_raw_fd();
+                let dest_fd = dest.as_raw_fd();
+                nonblocking(source_fd)?;
+                nonblocking(dest_fd)?;
+                let mut watermark = Watermark::new(width, height);
+                let mut frame = vec![0; width * height * 4];
+                let mut frame_idx = 0;
+                loop {
+                    let mut filled = 0;
+                    while filled < frame.len() {
+                        let count = transfer(source_fd, libc::POLLIN, &stopping, || {
+                            source.read(&mut frame[filled..])
+                        })?;
+                        if count == 0 {
+                            return match (frame_idx, filled) {
+                                (_, 1..) => Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "Renderer produced a truncated RGBA frame.",
+                                )),
+                                (0, 0) => Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "Renderer produced no RGBA frames.",
+                                )),
+                                _ => Ok(()),
+                            };
+                        }
+                        filled += count;
+                    }
+                    watermark.composite(&mut frame, frame_idx, fps);
+                    let mut written = 0;
+                    while written < frame.len() {
+                        let count = transfer(dest_fd, libc::POLLOUT, &stopping, || {
+                            dest.write(&frame[written..])
+                        })?;
+                        if count == 0 {
+                            return Err(io::ErrorKind::WriteZero.into());
+                        }
+                        written += count;
+                    }
+                    frame_idx += 1;
+                }
+            })?;
+        Ok(Self { stop, worker })
+    }
+
+    fn join(self) -> io::Result<()> {
+        match self.worker.join() {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+                Err(stage("ffmpeg closed the watermarked input pipe", error))
+            }
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("Video watermark compositor panicked.")),
+        }
+    }
+}
+
+fn nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: each descriptor is owned by a live child pipe in the compositor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags == -1 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn transfer(
+    fd: std::os::fd::RawFd,
+    events: libc::c_short,
+    stop: &AtomicBool,
+    mut operation: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match operation() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut ready = libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                };
+                // SAFETY: ready points to one valid pollfd. The small timeout
+                // bounds shutdown even if a process inherited a pipe end.
+                if unsafe { libc::poll(&mut ready, 1, 25) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+            result => return result,
         }
     }
 }
@@ -522,31 +689,34 @@ pub(super) fn run(
     let frames = child.stdout.take().expect("piped stdout");
     pipeline.renderer = Some(child);
     check_stop(r, stop)?;
-    pipeline.encoder = Some(
-        command(ffmpeg, wav.as_ref())
-            .args(encoder_args(r, wav_path.as_deref(), temp.path()))
-            .stdin(frames)
-            .stdout(Stdio::null())
+    let mut encoder = command(ffmpeg, wav.as_ref());
+    encoder
+        .args(encoder_args(r, wav_path.as_deref(), temp.path()))
+        .stdout(Stdio::null());
+    let start_encoder = move |input| {
+        // Drop the command immediately after spawn, including any pipe end
+        // held in its configuration on the unchecked direct path.
+        let mut encoder = encoder;
+        encoder
+            .stdin(input)
             .spawn()
-            .map_err(|e| stage("Cannot start ffmpeg", e))?,
-    );
+            .map_err(|e| stage("Cannot start ffmpeg", e))
+    };
+    if r.watermark {
+        let mut child = start_encoder(Stdio::piped())?;
+        let input = child.stdin.take().expect("piped stdin");
+        pipeline.encoder = Some(child);
+        pipeline.compositor = Some(
+            Compositor::start(frames, input, r)
+                .map_err(|e| stage("Cannot start watermark compositor", e))?,
+        );
+    } else {
+        pipeline.encoder = Some(start_encoder(frames.into())?);
+    }
 
     loop {
         check_stop(r, stop)?;
-        let mut done = true;
-        for (label, child) in [
-            (label, &mut pipeline.renderer),
-            ("ffmpeg", &mut pipeline.encoder),
-        ] {
-            if let Some(process) = child {
-                match process.try_wait().map_err(|e| stage(label, e))? {
-                    Some(status) if status.success() => *child = None,
-                    Some(status) => return Err(stage(label, status)),
-                    None => done = false,
-                }
-            }
-        }
-        if done {
+        if pipeline.poll(label)? {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -627,6 +797,9 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
         .child(label("Frames per second"))
         .child(SegmentedControl::new(&["30", "60"], Some(studio.rate)).label("Video frames per second").fit()
             .on_pick(|s: &mut Settings, i, _| s.video_export.rate = i).build(k))
+        .child(Checkbox::new(studio.watermark).label("Animated RunePaper watermark").disabled(busy)
+            .on_toggle(|s: &mut Settings| s.video_export.watermark = !s.video_export.watermark)
+            .build(k).key("video-watermark"))
         .children(studio.wav.text.trim().is_empty().then(|| TextInput::new(&studio.duration)
             .label("Silent duration in seconds (1–600)").width(Some(120.))
             .on_edit(|s: &mut Settings| &mut s.video_export.duration).build(k).key("video-duration")))
@@ -672,6 +845,7 @@ mod tests {
             fps: 30,
             sound: Sound::Silent(10),
             brightness: 87,
+            watermark: false,
             dest: dir.join("movie.mp4"),
             default_dest: false,
             cancelled: Arc::default(),
@@ -1157,11 +1331,97 @@ mod tests {
     }
 
     #[test]
-    fn cancel_and_quit_kill_and_reap_both_stalled_children() {
-        for quit in [false, true] {
+    fn watermark_rejects_a_truncated_trailing_frame_and_preserves_the_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut r = fixture(root);
+        r.watermark = true;
+        fs::write(&r.dest, b"previous output").unwrap();
+        let renderer = mock(
+            root,
+            "renderer",
+            "sys.stdout.buffer.write(b'\\xff' * (1920 * 1080 * 4 + 17))",
+        );
+        let encoder = mock(
+            root,
+            "encoder",
+            "assert len(sys.stdin.buffer.read()) == 1920 * 1080 * 4\npathlib.Path(sys.argv[-1]).write_bytes(b'partial')",
+        );
+        let err = run(&renderer, &encoder, &r, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("truncated RGBA frame"), "{err}");
+        assert_eq!(fs::read(&r.dest).unwrap(), b"previous output");
+        no_temp(root);
+    }
+
+    #[test]
+    fn watermark_stops_and_reaps_a_stalled_renderer_when_encoder_exits_early() {
+        for (exit, sending_frame) in [(0, false), (7, false), (0, true), (7, true)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            let r = fixture(root);
+            let mut r = fixture(root);
+            r.watermark = true;
+            let dest = r.dest.clone();
+            let send = if sending_frame {
+                "sys.stdout.buffer.write(b'\\xff' * (1920 * 1080 * 4))"
+            } else {
+                "pass"
+            };
+            let recv = if sending_frame {
+                "assert os.read(0, 1)"
+            } else {
+                "pass"
+            };
+            let renderer = mock(
+                root,
+                "renderer",
+                &format!(
+                    "(root / 'renderer-pid').write_text(str(os.getpid()))\n{send}\nwhile True: time.sleep(1)"
+                ),
+            );
+            let encoder = mock(
+                root,
+                "encoder",
+                &format!(
+                    "while not (root / 'renderer-pid').exists(): time.sleep(.01)\n(root / 'encoder-pid').write_text(str(os.getpid()))\n{recv}\npathlib.Path(sys.argv[-1]).write_bytes(b'partial')\nsys.exit({exit})"
+                ),
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stop);
+            let worker = thread::spawn(move || run(&renderer, &encoder, &r, &worker_stop));
+            let began = Instant::now();
+            while !worker.is_finished() && began.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::Release);
+            let error = worker.join().unwrap().unwrap_err().to_string();
+            assert!(
+                (sending_frame && error.contains("ffmpeg closed the watermarked input pipe"))
+                    || error.contains(if exit == 0 {
+                        "ffmpeg exited before"
+                    } else {
+                        "ffmpeg: exit status: 7"
+                    }),
+                "{error}"
+            );
+            for pid in [
+                ready(&root.join("renderer-pid")),
+                ready(&root.join("encoder-pid")),
+            ] {
+                assert!(!Path::new("/proc").join(pid).exists());
+            }
+            assert!(!dest.exists());
+            no_temp(root);
+        }
+    }
+
+    #[test]
+    fn cancel_and_quit_kill_and_reap_both_stalled_children() {
+        for (watermark, quit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut r = fixture(root);
+            r.watermark = watermark;
             let dest = r.dest.clone();
             let mut s = Settings::default();
             s.video_export.pending = Some(r.cancelled.clone());

@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const EMBLEM_SIZE: usize = 80;
-const LOOP_DURATION_SECS: f64 = 18.0;
+pub(crate) const LOOP_DURATION_SECS: f64 = 18.0;
 const FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 FPS
 const RESTING_PHASE: f64 = 12.0 / (90.0 * 6.0);
 
@@ -234,7 +234,7 @@ struct FaceCloud {
     vert_is_dup: [bool; 5],
 }
 
-struct Geometry {
+pub(crate) struct Geometry {
     outer_pts: Vec<[f64; 3]>,
     inner_pts: Vec<[f64; 3]>,
     pent_morphs: Vec<PentMorph>,
@@ -242,8 +242,27 @@ struct Geometry {
     face_clouds: Vec<FaceCloud>,
 }
 
+// (is_jade, dz, sx, sy, r, depth_t, op_mul, insertion order)
+type Dot = (bool, f64, f64, f64, f64, f64, f64, usize);
+
+pub(crate) struct FrameScratch {
+    dots: Vec<Dot>,
+    fb: Vec<[f64; 4]>,
+}
+
+impl FrameScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            // The largest act emits at most 12*5*4 face dots, 30*3
+            // bridge dots and 80 inner shell dots (vertices + edge samples).
+            dots: Vec::with_capacity(420),
+            fb: vec![[0.0; 4]; EMBLEM_SIZE * EMBLEM_SIZE],
+        }
+    }
+}
+
 impl Geometry {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (verts, edges) = build_dodecahedron();
         let faces = build_pentagon_faces(&verts);
         let outer_pts = sample_edge_points(&verts, &edges, 4, 1.0);
@@ -261,7 +280,19 @@ impl Geometry {
 
     /// Render one 80x80 transparent straight-alpha RGBA frame of the 7-act seamless
     /// choreography loop (phase in [0, 1)).
-    fn render_frame(&self, phase: f64, dark: bool) -> Vec<u8> {
+    pub(crate) fn render_frame(&self, phase: f64, dark: bool) -> Vec<u8> {
+        let mut rgba = vec![0; EMBLEM_SIZE * EMBLEM_SIZE * 4];
+        self.render_into(phase, dark, &mut FrameScratch::new(), &mut rgba);
+        rgba
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        phase: f64,
+        dark: bool,
+        scratch: &mut FrameScratch,
+        rgba: &mut [u8],
+    ) {
         let size = EMBLEM_SIZE as f64;
         let half = size * 0.5;
         let theta = std::f64::consts::TAU * 6.0 * phase;
@@ -296,18 +327,19 @@ impl Geometry {
         let scale_to_px = size / 400.0;
         const DOT_BOOST: f64 = 1.16;
 
-        // (is_jade, dz, sx, sy, r, depth_t, op_mul)
-        let mut dots: Vec<(bool, f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(420);
-        let mut push_dot = |is_jade: bool, p: [f64; 3], base_r: f64, depth_scale: f64, op_mul: f64| {
-            let dz = (cam_z - p[2]).max(0.8);
-            let sx = half + focal * p[0] / dz;
-            let sy = half - focal * p[1] / dz;
-            let d_near = cam_z - 1.08 * depth_scale;
-            let d_far = cam_z + 1.08 * depth_scale;
-            let depth_t = ((dz - d_near) / (d_far - d_near).max(0.2)).clamp(0.0, 1.0);
-            let r = base_r * DOT_BOOST * scale_to_px * (cam_z / dz).powf(1.55);
-            dots.push((is_jade, dz, sx, sy, r, depth_t, op_mul));
-        };
+        let FrameScratch { dots, fb } = scratch;
+        dots.clear();
+        let mut push_dot =
+            |is_jade: bool, p: [f64; 3], base_r: f64, depth_scale: f64, op_mul: f64| {
+                let dz = (cam_z - p[2]).max(0.8);
+                let sx = half + focal * p[0] / dz;
+                let sy = half - focal * p[1] / dz;
+                let d_near = cam_z - 1.08 * depth_scale;
+                let d_far = cam_z + 1.08 * depth_scale;
+                let depth_t = ((dz - d_near) / (d_far - d_near).max(0.2)).clamp(0.0, 1.0);
+                let r = base_r * DOT_BOOST * scale_to_px * (cam_z / dz).powf(1.55);
+                dots.push((is_jade, dz, sx, sy, r, depth_t, op_mul, dots.len()));
+            };
 
         if m_bucky > 1e-4 {
             // Act 2: Dodecahedron -> C60 Buckyball 36-deg iris unzip + Hoberman breathe -> zip back.
@@ -409,7 +441,13 @@ impl Geometry {
             let r_white = lerp(4.65, 3.00, swap);
             let r_jade = lerp(3.00, 4.65, swap);
             for &p in &self.outer_pts {
-                push_dot(false, spin_outer(v_mul(p, s_white)), r_white, s_white.max(0.56), 1.0);
+                push_dot(
+                    false,
+                    spin_outer(v_mul(p, s_white)),
+                    r_white,
+                    s_white.max(0.56),
+                    1.0,
+                );
             }
             for &p in &self.inner_pts {
                 push_dot(
@@ -510,7 +548,13 @@ impl Geometry {
             for &p in &self.inner_pts {
                 let q = spin_inner(p);
                 let q = [q[0] * core_xy, q[1] * core_xy, q[2] * z_scale];
-                push_dot(true, q, lerp(3.00, 3.45, crush), lerp(0.56, 0.60, crush), 1.0);
+                push_dot(
+                    true,
+                    q,
+                    lerp(3.00, 3.45, crush),
+                    lerp(0.56, 0.60, crush),
+                    1.0,
+                );
             }
         } else {
             // Acts 1 & 8: Classic Counter-Spin.
@@ -522,11 +566,11 @@ impl Geometry {
             }
         }
 
-        // Painter's sort: farthest first.
-        dots.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Preserve the original stable painter order without sort scratch allocations.
+        dots.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.7.cmp(&b.7)));
 
         // Porter-Duff source-over accumulation in premultiplied RGBA over pure transparency.
-        let mut fb = vec![[0.0_f64; 4]; EMBLEM_SIZE * EMBLEM_SIZE];
+        fb.fill([0.0; 4]);
         let (outer_near, outer_far, jade_near, jade_far) = if dark {
             (
                 [255.0, 255.0, 255.0],
@@ -543,7 +587,7 @@ impl Geometry {
             )
         };
 
-        for &(is_jade, _, cx, cy, r, depth_t, op_mul) in &dots {
+        for &(is_jade, _, cx, cy, r, depth_t, op_mul, _) in dots.iter() {
             let (col, base_op) = if is_jade {
                 (
                     lerp_rgb(jade_near, jade_far, depth_t),
@@ -582,7 +626,7 @@ impl Geometry {
         }
 
         // Convert premultiplied accumulator to straight-alpha RGBA8 for Rune Pixels.
-        let mut rgba = vec![0u8; EMBLEM_SIZE * EMBLEM_SIZE * 4];
+        rgba.fill(0);
         for (i, px) in fb.iter().enumerate() {
             let a = px[3].clamp(0.0, 1.0);
             let a_u8 = (a * 255.0).round() as u8;
@@ -594,7 +638,6 @@ impl Geometry {
                 rgba[off + 3] = a_u8;
             }
         }
-        rgba
     }
 }
 
@@ -864,7 +907,11 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     let t = t.clamp(0.0, 1.0);
-    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+    ]
 }
 
 fn smoothstep(t: f64) -> f64 {
@@ -976,12 +1023,7 @@ mod tests {
                 assert_eq!(rgba.len(), EMBLEM_SIZE * EMBLEM_SIZE * 4);
                 // Entire 1px perimeter must stay transparent (no opaque tile, no edge clipping).
                 for i in 0..EMBLEM_SIZE {
-                    for &(x, y) in &[
-                        (i, 0),
-                        (i, EMBLEM_SIZE - 1),
-                        (0, i),
-                        (EMBLEM_SIZE - 1, i),
-                    ] {
+                    for &(x, y) in &[(i, 0), (i, EMBLEM_SIZE - 1), (0, i), (EMBLEM_SIZE - 1, i)] {
                         let a = rgba[(y * EMBLEM_SIZE + x) * 4 + 3];
                         assert_eq!(
                             a, 0,
@@ -1009,7 +1051,10 @@ mod tests {
                     "dark={dark} act at phase {phase} missing Osaka Jade dots"
                 );
                 if let Some(last) = prev.as_ref() {
-                    assert_ne!(last, &rgba, "dark={dark} act at phase {phase} matched previous frame");
+                    assert_ne!(
+                        last, &rgba,
+                        "dark={dark} act at phase {phase} matched previous frame"
+                    );
                 }
                 prev = Some(rgba);
             }

@@ -40,6 +40,7 @@ mod tray;
 mod updater;
 mod validator;
 mod video_export;
+mod watermark;
 mod wire;
 
 use rune::{App, AppSpec};
