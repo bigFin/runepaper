@@ -376,62 +376,78 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
     };
     args.splice(at..at, audio.iter().copied().map(String::from));
     if shader.audio != AudioMode::Off {
-        use store::{AudioRecipe, AudioVisualStyle};
-        let c = shader.audio_controls;
-        if c.time_reactive {
-            args.extend([
-                "--audio-time-reactive".into(),
-                "--audio-time-strength".into(),
-                strength(c.time_strength_percent),
-            ]);
-        }
-        if c.visual_reactive {
-            args.extend([
-                "--audio-visual-reactive".into(),
-                "--audio-visual-strength".into(),
-                strength(c.visual_strength_percent),
-            ]);
-            let style = match c.visual_style {
-                AudioVisualStyle::Blend => None,
-                AudioVisualStyle::Pulse => Some("pulse"),
-                AudioVisualStyle::Drift => Some("drift"),
-                AudioVisualStyle::Strobe => Some("strobe"),
-                AudioVisualStyle::Heat => Some("heat"),
-                AudioVisualStyle::Aurora => Some("aurora"),
-                AudioVisualStyle::Liquid => Some("liquid"),
-            };
-            if let Some(style) = style {
-                args.extend(["--audio-visual-style".into(), style.into()]);
-            }
-        }
-        let recipe = match shader.recipe {
-            AudioRecipe::ShaderOnly => None,
-            AudioRecipe::SoftGlow => Some("soft-glow"),
-            AudioRecipe::PulseZoom => Some("pulse-zoom"),
-            AudioRecipe::HeatShift => Some("heat-shift"),
-            AudioRecipe::ImpactFlash => Some("impact-flash"),
-            AudioRecipe::ShockRing => Some("shock-ring"),
-            AudioRecipe::PrismBloom => Some("prism-bloom"),
-            AudioRecipe::BassRipple => Some("bass-ripple"),
-            AudioRecipe::KaleidoPulse => Some("kaleido-pulse"),
-            AudioRecipe::FilmGrain => Some("film-grain"),
-            AudioRecipe::RadialBlur => Some("radial-blur"),
-        };
-        if let Some(recipe) = recipe {
-            args.extend(["--audio-recipe".into(), recipe.into()]);
-            // PaperToy's Soft Glow default is 0.70; the other defaults vary.
-            if shader.recipe != AudioRecipe::SoftGlow || c.recipe_strength_percent != 70 {
-                args.extend([
-                    "--audio-recipe-strength".into(),
-                    strength(c.recipe_strength_percent.into()),
-                ]);
-            }
-        }
-        if c.bind_audio_channel0 && shader.version() == 1 {
-            args.extend(["--channel".into(), "0=audio".into()]);
-        }
+        append_audio_effect_args(
+            &mut args,
+            shader.recipe,
+            shader.audio_controls,
+            shader.version() == 2,
+        );
     }
     Ok(args)
+}
+
+/// Shared effect and channel flags, deliberately separate from live capture flags.
+pub(super) fn append_audio_effect_args(
+    args: &mut Vec<String>,
+    recipe: store::AudioRecipe,
+    c: store::AudioControls,
+    bundle: bool,
+) {
+    use store::{AudioRecipe, AudioVisualStyle};
+    if c.time_reactive {
+        args.extend([
+            "--audio-time-reactive".into(),
+            "--audio-time-strength".into(),
+            strength(c.time_strength_percent),
+        ]);
+    }
+    if c.visual_reactive {
+        args.extend([
+            "--audio-visual-reactive".into(),
+            "--audio-visual-strength".into(),
+            strength(c.visual_strength_percent),
+        ]);
+        let style = match c.visual_style {
+            AudioVisualStyle::Blend => None,
+            AudioVisualStyle::Pulse => Some("pulse"),
+            AudioVisualStyle::Drift => Some("drift"),
+            AudioVisualStyle::Strobe => Some("strobe"),
+            AudioVisualStyle::Heat => Some("heat"),
+            AudioVisualStyle::Aurora => Some("aurora"),
+            AudioVisualStyle::Liquid => Some("liquid"),
+            AudioVisualStyle::Prism => Some("prism"),
+            AudioVisualStyle::Vortex => Some("vortex"),
+        };
+        if let Some(style) = style {
+            args.extend(["--audio-visual-style".into(), style.into()]);
+        }
+    }
+    let recipe_id = match recipe {
+        AudioRecipe::ShaderOnly => None,
+        AudioRecipe::SoftGlow => Some("soft-glow"),
+        AudioRecipe::PulseZoom => Some("pulse-zoom"),
+        AudioRecipe::HeatShift => Some("heat-shift"),
+        AudioRecipe::ImpactFlash => Some("impact-flash"),
+        AudioRecipe::ShockRing => Some("shock-ring"),
+        AudioRecipe::PrismBloom => Some("prism-bloom"),
+        AudioRecipe::BassRipple => Some("bass-ripple"),
+        AudioRecipe::KaleidoPulse => Some("kaleido-pulse"),
+        AudioRecipe::FilmGrain => Some("film-grain"),
+        AudioRecipe::RadialBlur => Some("radial-blur"),
+    };
+    if let Some(recipe_id) = recipe_id {
+        args.extend(["--audio-recipe".into(), recipe_id.into()]);
+        // PaperToy's Soft Glow default is 0.70; the other defaults vary.
+        if recipe != AudioRecipe::SoftGlow || c.recipe_strength_percent != 70 {
+            args.extend([
+                "--audio-recipe-strength".into(),
+                strength(c.recipe_strength_percent.into()),
+            ]);
+        }
+    }
+    if c.bind_audio_channel0 && !bundle {
+        args.extend(["--channel".into(), "0=audio".into()]);
+    }
 }
 
 pub(super) struct PreparedStart {
@@ -1237,9 +1253,11 @@ while h := sys.stdin.buffer.read(16):
         .into_iter()
         .enumerate()
         {
-            for (style, visual_style) in [Blend, Pulse, Drift, Strobe, Heat, Aurora, Liquid]
-                .into_iter()
-                .enumerate()
+            for (style, visual_style) in [
+                Blend, Pulse, Drift, Strobe, Heat, Aurora, Liquid, Prism, Vortex,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 for flags in 0..4 {
                     let controls = store::AudioControls {
@@ -1334,6 +1352,8 @@ while h := sys.stdin.buffer.read(16):
                     (AudioVisualStyle::Heat, "heat"),
                     (AudioVisualStyle::Aurora, "aurora"),
                     (AudioVisualStyle::Liquid, "liquid"),
+                    (AudioVisualStyle::Prism, "prism"),
+                    (AudioVisualStyle::Vortex, "vortex"),
                 ] {
                     for mode in [AudioMode::Off, AudioMode::SystemPlayback] {
                         for visual_reactive in [false, true] {

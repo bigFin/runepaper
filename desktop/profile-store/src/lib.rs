@@ -187,6 +187,8 @@ pub enum AudioVisualStyle {
     Heat,
     Aurora,
     Liquid,
+    Prism,
+    Vortex,
 }
 
 impl AudioVisualStyle {
@@ -199,6 +201,8 @@ impl AudioVisualStyle {
             Self::Heat => 4,
             Self::Aurora => 5,
             Self::Liquid => 6,
+            Self::Prism => 7,
+            Self::Vortex => 8,
         }
     }
     fn is_blend(&self) -> bool {
@@ -662,6 +666,46 @@ impl PipesFinish {
 pub enum PipesJoints {
     Classic,
     Mixed,
+    Teapot,
+}
+
+#[cfg(test)]
+#[test]
+fn round_three_enums_preserve_wire_order_and_round_trip_toml() {
+    use AudioVisualStyle::*;
+    let styles = [
+        Blend, Pulse, Drift, Strobe, Heat, Aurora, Liquid, Prism, Vortex,
+    ];
+    for (id, style) in styles.into_iter().enumerate() {
+        let controls = AudioControls {
+            visual_reactive: true,
+            visual_style: style,
+            ..Default::default()
+        };
+        let text = toml::to_string(&controls).unwrap();
+        assert_eq!(toml::from_str::<AudioControls>(&text).unwrap(), controls);
+        assert_eq!(style.wire_id(), id as u8);
+        if style == Prism || style == Vortex {
+            assert!(text.contains(if style == Prism {
+                "\"prism\""
+            } else {
+                "\"vortex\""
+            }));
+        }
+    }
+    #[derive(Serialize, Deserialize)]
+    struct Joints {
+        joints: PipesJoints,
+    }
+    for (joints, name) in [
+        (PipesJoints::Classic, "classic"),
+        (PipesJoints::Mixed, "mixed"),
+        (PipesJoints::Teapot, "teapot"),
+    ] {
+        let text = format!("joints = \"{name}\"\n");
+        assert_eq!(toml::from_str::<Joints>(&text).unwrap().joints, joints);
+        assert_eq!(toml::to_string(&Joints { joints }).unwrap(), text);
+    }
 }
 
 impl From<ProfileV1> for ConfirmedProfile {

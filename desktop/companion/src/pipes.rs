@@ -4,15 +4,49 @@ use papertoy_profile_store::{
     AudioMode, ConfirmedProfile, DisplayTarget, Engine, PipesCamera, PipesFinish, PipesJoints,
     PipesTheme,
 };
+#[cfg(test)]
+use std::process::Command;
 use std::{
     ffi::OsStr,
     io,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::Duration,
+    time::{Duration, Instant},
 };
-#[cfg(test)]
-use std::{process::Command, time::Instant};
+
+fn theme_name(theme: PipesTheme) -> &'static str {
+    match theme {
+        PipesTheme::Classic => "classic",
+        PipesTheme::Jade => "jade",
+        PipesTheme::Everforest => "everforest",
+        PipesTheme::Cyber => "cyber",
+        PipesTheme::Copper => "copper",
+        PipesTheme::Mono => "mono",
+        PipesTheme::Nord => "nord",
+        PipesTheme::Sunset => "sunset",
+    }
+}
+fn joints_name(joints: PipesJoints) -> &'static str {
+    match joints {
+        PipesJoints::Classic => "classic",
+        PipesJoints::Mixed => "mixed",
+        PipesJoints::Teapot => "teapot",
+    }
+}
+fn camera_name(camera: PipesCamera) -> &'static str {
+    match camera {
+        PipesCamera::Static => "static",
+        PipesCamera::Orbit => "orbit",
+        PipesCamera::Drift => "drift",
+    }
+}
+fn finish_name(finish: PipesFinish) -> &'static str {
+    match finish {
+        PipesFinish::Glossy => "glossy",
+        PipesFinish::Matte => "matte",
+        PipesFinish::Metallic => "metallic",
+    }
+}
 
 pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     let Engine::Pipes {
@@ -30,23 +64,9 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     };
     let mut args = vec![
         "--theme".into(),
-        match theme {
-            PipesTheme::Classic => "classic",
-            PipesTheme::Jade => "jade",
-            PipesTheme::Everforest => "everforest",
-            PipesTheme::Cyber => "cyber",
-            PipesTheme::Copper => "copper",
-            PipesTheme::Mono => "mono",
-            PipesTheme::Nord => "nord",
-            PipesTheme::Sunset => "sunset",
-        }
-        .into(),
+        theme_name(*theme).into(),
         "--joints".into(),
-        match joints {
-            PipesJoints::Classic => "classic",
-            PipesJoints::Mixed => "mixed",
-        }
-        .into(),
+        joints_name(*joints).into(),
     ];
     if let Some(seed) = seed {
         args.extend(["--seed".into(), seed.to_string()]);
@@ -57,15 +77,11 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     if let Some(count) = pipe_count {
         args.extend(["--pipe-count".into(), count.to_string()]);
     }
-    match camera {
-        PipesCamera::Static => (),
-        PipesCamera::Orbit => args.extend(["--camera".into(), "orbit".into()]),
-        PipesCamera::Drift => args.extend(["--camera".into(), "drift".into()]),
+    if *camera != PipesCamera::Static {
+        args.extend(["--camera".into(), camera_name(*camera).into()]);
     }
-    match finish {
-        PipesFinish::Glossy => (),
-        PipesFinish::Matte => args.extend(["--finish".into(), "matte".into()]),
-        PipesFinish::Metallic => args.extend(["--finish".into(), "metallic".into()]),
+    if *finish != PipesFinish::Glossy {
+        args.extend(["--finish".into(), finish_name(*finish).into()]);
     }
     Ok(args)
 }
@@ -104,7 +120,7 @@ pub fn discover(
 
 use crate::native::NativeRenderer;
 pub use crate::native::{Status, protect_child};
-pub struct PipesRenderer(NativeRenderer, pub AudioMode);
+pub struct PipesRenderer(NativeRenderer, pub AudioMode, u64);
 impl PipesRenderer {
     pub fn start(
         bin: &Path,
@@ -126,7 +142,7 @@ impl PipesRenderer {
         guard: impl FnMut() -> io::Result<()>,
         timeout: Duration,
     ) -> io::Result<Option<Self>> {
-        NativeRenderer::start(
+        NativeRenderer::start_compatible(
             "3D Pipes",
             bin,
             args(profile)?,
@@ -135,7 +151,54 @@ impl PipesRenderer {
             guard,
             timeout,
         )
-        .map(|renderer| renderer.map(|r| Self(r, profile.engine.audio_mode())))
+        .map(|renderer| renderer.map(|r| Self(r, profile.engine.audio_mode(), 0)))
+    }
+
+    pub fn can_update(&self, old: &ConfirmedProfile, new: &ConfirmedProfile) -> bool {
+        self.0.has_control()
+            && old.selected_output == new.selected_output
+            && old.render.fps_cap == new.render.fps_cap
+            && matches!((&old.engine, &new.engine),
+                (Engine::Pipes { seed: a, audio: x, .. }, Engine::Pipes { seed: b, audio: y, .. }) if a == b && x == y)
+    }
+
+    pub fn update(
+        &mut self,
+        old: &ConfirmedProfile,
+        new: &ConfirmedProfile,
+        guard: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.can_update(old, new) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if old.engine == new.engine {
+            return Ok(());
+        }
+        let Engine::Pipes {
+            theme,
+            joints,
+            camera,
+            finish,
+            speed,
+            pipe_count,
+            ..
+        } = &new.engine
+        else {
+            unreachable!()
+        };
+        self.2 = self.2.wrapping_add(1);
+        let seq = self.2;
+        let speed = speed.map_or_else(|| "1".into(), |v| v.to_string());
+        let pipes = pipe_count.unwrap_or(1);
+        let cmd = format!(
+            "STYLE {seq} theme={} joints={} camera={} finish={} speed={speed} pipes={pipes}\n",
+            theme_name(*theme),
+            joints_name(*joints),
+            camera_name(*camera),
+            finish_name(*finish)
+        );
+        self.0
+            .control(&cmd, seq, Instant::now() + Duration::from_secs(2), guard)
     }
 
     pub fn output(&self) -> &DisplayTarget {
@@ -224,7 +287,7 @@ pub fn mock_binary(root: &Path) -> std::path::PathBuf {
         &bin,
         format!(
             r#"{shebang}
-import os, sys, time, signal, pathlib
+import os, sys, time, signal, pathlib, select
 root=pathlib.Path(__file__).parent
 if '--export-still-png' in sys.argv:
     if (root/'stall-preview').exists():
@@ -237,6 +300,12 @@ if '--export-still-png' in sys.argv:
 fd=int(sys.argv[sys.argv.index('--status-fd')+1])
 assert 'PAPERTOY_MANAGED' not in os.environ
 assert not (root/'pid').exists() or not pathlib.Path('/proc', (root/'pid').read_text()).exists(), 'overlapping wallpaper children'
+live='--live-control' in sys.argv
+if live and (root/'older-pipes').exists():
+    os.close(fd)
+    (root/'older-pipes-rejected').write_text(str(os.getpid()))
+    time.sleep(.04)
+    sys.exit(2)
 (root/'native-args').write_text(' '.join(sys.argv[1:]))
 if (root/'ignore-term').exists(): signal.signal(signal.SIGTERM, signal.SIG_IGN)
 (root/'native').write_text(str(os.getpid()))
@@ -248,7 +317,19 @@ else:
     os.write(fd,b'REA')
     time.sleep(.15)
     os.write(fd,b'DY\n')
-    while not (root/'lose-output').exists(): time.sleep(.01)
+    while not (root/'lose-output').exists():
+        if not live:
+            time.sleep(.01)
+            continue
+        if not select.select([sys.stdin], [], [], .01)[0]: continue
+        command = sys.stdin.readline()
+        if not command: sys.exit(0)
+        verb, seq, _ = command.split(' ', 2)
+        assert verb == 'STYLE'
+        with (root/'pipes-control').open('a') as log:
+            log.write(f'{{os.getpid()}} {{command}}')
+        if seq != '1' and (root/'pipes-stall-rollback').exists(): continue
+        os.write(fd, f'OK {{seq}}\n'.encode())
     os.write(fd,b'WAITING_FOR_OUTPUT\n')
     sys.exit(0)
 signal.pause()
@@ -422,5 +503,25 @@ mod tests {
         assert!(matches!(result, Err(e) if e.to_string() == "Quiet mode changed"));
         let pid = fs::read_to_string(root.join("native")).unwrap();
         assert!(!Path::new("/proc").join(pid).exists());
+    }
+
+    #[test]
+    fn legacy_exit_two_after_status_eof_reaps_probe_and_starts_without_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = mock_binary(root);
+        fs::write(root.join("older-pipes"), "").unwrap();
+        let profile = fixture();
+        let child = PipesRenderer::start(&bin, &profile, &AtomicBool::new(false), || Ok(()), false)
+            .unwrap()
+            .unwrap();
+        let rejected = fs::read_to_string(root.join("older-pipes-rejected")).unwrap();
+        assert!(!Path::new("/proc").join(rejected).exists());
+        assert!(
+            !fs::read_to_string(root.join("native-args"))
+                .unwrap()
+                .contains("--live-control")
+        );
+        assert!(!child.can_update(&profile, &profile));
     }
 }

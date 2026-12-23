@@ -27,7 +27,27 @@ notifier icon in a private tray.
 The desktop fixture saves a Scene, restarts in Quiet mode, and recalls the
 scene through **Load & Apply (exit Quiet)**. It also checks that Ctrl+P pauses
 and resumes playback without modifying the confirmed profile, and that it
-does nothing while entering a scene name.
+does nothing while entering a scene name. With `--with-tray`, it also exercises
+the exported tray menu while Settings is hidden, including Quiet and the
+one-shot microphone prompt.
+
+To verify the Experimental video studio, install `ffmpeg` with `libx264`
+and `ffprobe` on PATH and run:
+
+```sh
+python3 tests/video-export.py --package "$desktop" --evidence "$new_video_evidence_dir"
+```
+
+This fixture renders a one-second synthetic WAV through the packaged UI on
+private Sway, checks that wallpaper playback is unchanged and no audio capture
+stream opens, and probes and decodes the H.264/AAC MP4. It accepts the software
+EGL and Vulkan flags used by `desktop-package.py`. FFmpeg is optional at runtime
+and is not part of the RunePaper build. Add `--silent` to test the default
+10-second H.264 export without an audio track. Use `--source pipes --pipes
+"$pipes/bin/paperpipes"` or `--source drop --drop "$paperdrop/bin/paperdrop"`
+to export that engine's edited draft without applying it to the wallpaper.
+The Pipes WAV run also stalls the encoder to check that Cancel and Quit reap
+both offline processes, remove the partial file, and keep the previous MP4.
 
 The Community fixture validates every shader in Mesa and captures silent and
 Test Beat frames at 16:9, 21:9 and 9:21. It holds time constant when comparing
@@ -95,7 +115,7 @@ renderer. Pause, Resume, Quiet, and Quit cover both children. Audio, CAS failure
 mixed engines, and connector removal/reconnect also have mock-renderer tests.
 
 To verify the optional external engine, build `paperpipes` independently at
-`e12e5d5` or a compatible newer revision, then pass its launcher to
+`d5ef1c4` or a compatible newer revision, then pass its launcher to
 the private Sway fixture:
 
 ```sh
@@ -104,13 +124,15 @@ python3 tests/pipes-package.py --package "$desktop" --renderer "$renderer" \
   --pipes "$pipes/bin/paperpipes" --evidence "$new_pipes_evidence_dir"
 ```
 
-This checks animated previews, theme, motion, camera, and finish edits, both
-wallpaper handoffs, microphone consent and capture shutdown, and child cleanup
+This checks animated previews, theme, motion, camera, and finish edits, live
+Teapot/Mixed changes, both wallpaper handoffs, microphone consent, capture
+continuity and shutdown, and child cleanup
 on Hide, tab switch, and Quit. Pass `--older-pipes` with a pre-stream executable
 to verify still preview and wallpaper startup with the default settings.
 
-To verify MilkDrop, build paperdrop independently at `5e9f1f3` or a compatible
-newer revision that supports preview and live control. The fixture can also check
+To verify MilkDrop, build PaperDrop independently at `3b58870` or a compatible
+newer revision with the 24-starter catalog, offline export, and the `PRESET`
+and `DECK_B` live commands. The fixture can also check
 handoffs to and from 3D Pipes; omit
 `--pipes` to skip those two handoffs.
 
@@ -122,9 +144,10 @@ python3 tests/drop-package.py --package "$desktop" --renderer "$renderer" \
 ```
 
 The fixture observes the private PipeWire graph through preview and silent
-playback. It exercises both bundled decks, a Mashup reroll and `.milk` export,
+playback. It exercises both bundled decks and their live updates, a Mashup reroll and `.milk` export,
 and post-FX preview and Apply. It checks that live updates keep the renderer PID
-and that a live Mashup keeps the desktop capture stream and stereo links. It
+and that live Deck A, Deck B, and Mashup edits keep the desktop capture stream
+and stereo links. It
 also checks Quit with a running wallpaper and a stalled preview, and verifies
 that disabled discovery doesn't write the saved profile. Pass `--older-drop`
 with a pre-stream executable to verify still preview and legacy wallpaper startup.

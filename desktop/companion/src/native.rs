@@ -103,6 +103,7 @@ pub enum Status {
 enum StatusLine {
     Playback(Status),
     Ack(u64),
+    Rejected(u64, String),
 }
 
 pub struct NativeRenderer {
@@ -113,6 +114,35 @@ pub struct NativeRenderer {
     pub output: DisplayTarget,
 }
 impl NativeRenderer {
+    pub fn start_compatible(
+        label: &'static str,
+        bin: &Path,
+        args: Vec<String>,
+        output: DisplayTarget,
+        stop: &AtomicBool,
+        mut guard: impl FnMut() -> io::Result<()>,
+        timeout: Duration,
+    ) -> io::Result<Option<Self>> {
+        let mut live = args.clone();
+        live.push("--live-control".into());
+        match Self::start_mode(
+            label,
+            bin,
+            live,
+            output.clone(),
+            stop,
+            &mut guard,
+            timeout,
+            true,
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                Self::start_mode(label, bin, args, output, stop, guard, timeout, false)
+            }
+            result => result,
+        }
+    }
+
+    #[cfg(test)]
     pub fn start(
         label: &'static str,
         bin: &Path,
@@ -177,7 +207,7 @@ impl NativeRenderer {
             check()?;
             let event = match r.event() {
                 Err(e) if live && e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // Legacy PaperDrop rejects the flag with exit 2. Closing
+                    // Legacy engines reject the flag with exit 2. Closing
                     // the status fd does not mean the child is waitable yet.
                     let exit_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
                     loop {
@@ -219,7 +249,7 @@ impl NativeRenderer {
         match self.read_status()? {
             Some(StatusLine::Playback(event)) => Ok(Some(event)),
             None => Ok(None),
-            Some(StatusLine::Ack(_)) => Err(io::Error::other("Unexpected renderer control reply")),
+            Some(_) => Err(io::Error::other("Unexpected renderer control reply")),
         }
     }
 
@@ -234,12 +264,13 @@ impl NativeRenderer {
         deadline: Instant,
         mut guard: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
+        let label = self.label;
         let check = |guard: &mut dyn FnMut() -> io::Result<()>| {
             guard()?;
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "MilkDrop live control timed out",
+                    format!("{label} live control timed out"),
                 ));
             }
             Ok(())
@@ -267,8 +298,17 @@ impl NativeRenderer {
             check(&mut guard)?;
             match self.read_status()? {
                 Some(StatusLine::Ack(reply)) if reply == seq => return Ok(()),
+                Some(StatusLine::Rejected(reply, reason)) if reply == seq => {
+                    return Err(io::Error::other(format!(
+                        "{label} rejected live control: {reason}"
+                    )));
+                }
                 Some(StatusLine::Playback(Status::Ready)) => (),
-                Some(_) => return Err(io::Error::other("Unexpected MilkDrop control status")),
+                Some(_) => {
+                    return Err(io::Error::other(format!(
+                        "Unexpected {label} control status"
+                    )));
+                }
                 None => std::thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -321,8 +361,24 @@ impl NativeRenderer {
                         let seq = std::str::from_utf8(&line[3..line.len() - 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| io::Error::other("Invalid MilkDrop control sequence"))?;
+                            .ok_or_else(|| io::Error::other("Invalid renderer control sequence"))?;
                         Ok(Some(StatusLine::Ack(seq)))
+                    }
+                    line if line.starts_with(b"ERR ")
+                        && line.ends_with(b"\n")
+                        && exited.is_none() =>
+                    {
+                        let (seq, reason) = std::str::from_utf8(&line[4..line.len() - 1])
+                            .ok()
+                            .and_then(|text| text.split_once(' '))
+                            .filter(|(_, reason)| {
+                                !reason.is_empty() && !reason.chars().any(char::is_control)
+                            })
+                            .and_then(|(seq, reason)| Some((seq.parse().ok()?, reason.to_owned())))
+                            .ok_or_else(|| {
+                                io::Error::other("Invalid renderer control rejection")
+                            })?;
+                        Ok(Some(StatusLine::Rejected(seq, reason)))
                     }
                     line if line.starts_with(b"ERROR ") && line.ends_with(b"\n") => {
                         let reason =

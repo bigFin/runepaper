@@ -92,12 +92,41 @@ def confirm_drop(d, owner, file, revision, label, preset=None, deck_b=None, sour
     return pid
 
 
+def choose_deck_b(d, label, value):
+    # With both catalogs open, Deck B can be below the fold. Use its own
+    # Off/Starter/File row, not another Off button (audio or kaleidoscope).
+    def locate():
+        rect = F['window'](d)['rect']
+        words = [word for line in F['read_ui'](d, label, enlarge=True) for word in line
+                 if rect['x'] < int(word['left']) < rect['x'] + rect['width'] // 3]
+        for word in words:
+            if word['text'].casefold() != value.casefold():
+                continue
+            y = int(word['top'])
+            row = {w['text'].casefold() for w in words if abs(int(w['top']) - y) < 9}
+            if {'off', 'starter', 'file'} <= row:
+                return (int(word['left']) + int(word['width']) // 2, y + int(word['height']) // 2)
+
+    for scrolled in range(0, 18, 2):
+        if scrolled:
+            package['scroll_details'](d, 2, sidebar=True)
+            time.sleep(.25)
+        point = locate()
+        if point:
+            break
+    require(point is not None, 'could not find Deck B mode row in the sidebar')
+    F['click'](d, *point)
+    receipt(d, label, control=f'Deck B: {value}', click=point)
+    if scrolled:
+        package['scroll_details'](d, -scrolled, sidebar=True)
+
+
 def browse_and_mashup(d, cli, extra, bare):
     listing = subprocess.run([d.args.drop, '--list-bundled-presets'], text=True, capture_output=True,
                              stdin=subprocess.DEVNULL, env={**d.env, **extra}, cwd=d.cwd,
                              check=True, timeout=2).stdout.splitlines()
     aurora, lotus = '10-aurora-warp.milk', '07-kaleido-lotus.milk'
-    require(len(listing) == len(set(listing)) == 18 and {aurora, lotus} <= set(listing), str(listing))
+    require(len(listing) == len(set(listing)) == 24 and {aurora, lotus, '19-everforest-canopy.milk'} <= set(listing), str(listing))
     receipt(d, 'external starter catalog', executable=str(d.args.drop), presets=listing)
 
     # Observe the real helper's launch without substituting any PNG or renderer.
@@ -176,6 +205,19 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'apply-two-bundled-decks', 'Apply wallpaper')
         first = confirm_drop(d, owner.pid, saved, 1, 'two-bundled-decks',
                              {'kind': 'bundled-preset', 'name': aurora}, lotus, dual)
+        push(d, 'select-everforest-live', 'Everforest Pulse')
+        push(d, 'apply-deck-a-everforest', 'Apply wallpaper')
+        named = {'kind': 'bundled-preset', 'name': '01-everforest-pulse.milk'}
+        require(confirm_drop(d, owner.pid, saved, 2, 'live-deck-a', named, lotus, dual) == first,
+                'PRESET restarted the renderer')
+        choose_deck_b(d, 'disable-deck-b-live', 'Off')
+        push(d, 'apply-deck-b-off', 'Apply wallpaper')
+        require(confirm_drop(d, owner.pid, saved, 3, 'live-deck-b-off', named, None, dual) == first,
+                'DECK_B off restarted the renderer')
+        choose_deck_b(d, 'enable-deck-b-live', 'Starter')
+        push(d, 'apply-deck-b-restored', 'Apply wallpaper')
+        require(confirm_drop(d, owner.pid, saved, 4, 'live-deck-b-restored', named, lotus, dual) == first,
+                'DECK_B starter restarted the renderer')
         prior = saved.read_bytes()
 
         since = len(entries())
@@ -215,7 +257,7 @@ def browse_and_mashup(d, cli, extra, bare):
         require(saved.read_bytes() == prior and not gone(first),
                 'reroll changed the confirmed wallpaper before Apply')
         push(d, 'apply-rerolled-mashup', 'Apply wallpaper')
-        second = confirm_drop(d, owner.pid, saved, 2, 'rerolled-mashup',
+        second = confirm_drop(d, owner.pid, saved, 5, 'rerolled-mashup',
                               {'kind': 'mashup', 'seed': '1'}, lotus, mashup)
         fx = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
         require((fx['blend_mode'], fx['mirror'], fx['bloom']) == ('spiral-wipe', 'quad', 0.6), str(fx))
@@ -226,7 +268,7 @@ def browse_and_mashup(d, cli, extra, bare):
         pipes['type_field_below'](d, 'chromatic-field', 'Chromatic', '0.23')
         preview('vignette and chromatic flags', 0, mashup, {'--vignette': '0.42', '--chromatic': '0.23'})
         push(d, 'apply-live-fx', 'Apply wallpaper')
-        same = confirm_drop(d, owner.pid, saved, 3, 'live-fx', {'kind': 'mashup', 'seed': '1'}, lotus, mashup)
+        same = confirm_drop(d, owner.pid, saved, 6, 'live-fx', {'kind': 'mashup', 'seed': '1'}, lotus, mashup)
         post_fx = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
         require(same == second and (post_fx['vignette'], post_fx['chromatic']) == (0.42, 0.23),
                 'FX changed PID or did not save the exact values')
@@ -236,9 +278,9 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'apply-live-mashup', 'Apply wallpaper')
         # /proc still shows the original startup seed; the saved seed and
         # unchanged PID demonstrate that Apply used the live protocol.
-        same = confirm_drop(d, owner.pid, saved, 4, 'live-mashup', {'kind': 'mashup', 'seed': '2'}, lotus, mashup)
+        same = confirm_drop(d, owner.pid, saved, 7, 'live-mashup', {'kind': 'mashup', 'seed': '2'}, lotus, mashup)
         require(same == second and not gone(second), 'rerolled mashup restarted the child')
-        receipt(d, 'live FX and MASHUP kept the exact renderer PID', pid=second, revisions=[2, 3, 4])
+        receipt(d, 'live FX and MASHUP kept the exact renderer PID', pid=second, revisions=[5, 6, 7])
         push(d, 'quit-starter-browser', 'Quit Papertoy Desktop')
         require(owner.wait(timeout=5) == 0 and gone(second), 'Quit left the mashup running')
         assert_current('Quit in the Mashup browser', None)
@@ -377,30 +419,30 @@ def stalled_mashup_quit(d, cli, extra):
         return [owner.pid, child]
 
 
-def live_capture(d, cli, extra):
-    # Reopen the exact snapshot from the silent FX/mashup journey, changing
-    # only the audio source. Check both port links and the recorder's unique
-    # PipeWire identity across another in-place mashup Apply.
-    profile = d.root / 'live-capture-profile'
+def live_capture(d, cli, extra, *, decks=False):
+    # Reopen the exact snapshot from the silent journey, changing only the
+    # audio source. Verify that the recorder and both port links survive Apply.
+    label = 'drop-decks-capture' if decks else 'drop-mashup-capture'
+    profile = d.root / (label + '-profile')
     profile.mkdir(mode=0o700)
     saved = profile / 'launcher.toml'
-    source = (d.root / 'starter-browser-profile/launcher.toml').read_text()
+    source = (d.logs / ('live-deck-b-restored.toml' if decks else 'live-mashup.toml')).read_text()
     require(source.count('audio = "off"') == 1, 'expected a silent starter snapshot')
     saved.write_text(source.replace('audio = "off"', 'audio = "system-playback"'))
     saved.chmod(0o600)
     base = tomllib.loads(saved.read_text())['revision']
     monitor = A['A'] + ':monitor'
-    with A['watch'](d, 'drop-live-capture', [monitor]):
-        with d.process('drop-live-capture', cli, '--drop-renderer', d.args.drop, '--profile-dir', profile,
+    with A['watch'](d, label, [monitor]):
+        with d.process(label, cli, '--drop-renderer', d.args.drop, '--profile-dir', profile,
                        extra=extra, service=False) as app:
             settings_window(d, app)
-            push(d, 'apply-capture-mashup', 'Apply wallpaper')
+            push(d, label + '-apply', 'Apply wallpaper')
             A['linked'](d, monitor)
             pid, _, argv = until('capturing MilkDrop', lambda: child_of(app.pid, d.args.drop, '--status-fd'))
             require('--live-control' in argv and argv[argv.index('--audio-source') + 1] == 'desktop', str(argv))
-            until('capture mashup committed', lambda: tomllib.loads(saved.read_text())['revision'] == base + 1)
-            S['status'](d, 'capture-first-confirmed', 'Confirmed MilkDrop')
-            animated(d, 'capture-before-live-mashup')
+            until('capture wallpaper committed', lambda: tomllib.loads(saved.read_text())['revision'] == base + 1)
+            S['status'](d, label + '-first-confirmed', 'Confirmed MilkDrop')
+            animated(d, label + '-before')
 
             def capture_identity():
                 graph = json.loads(d.run('pw-dump'))
@@ -414,6 +456,26 @@ def live_capture(d, cli, extra):
                 return props['object.serial'], links
 
             before = capture_identity()
+            if decks:
+                push(d, 'capture-pick-aurora', 'Aurora Warp')
+                push(d, 'capture-apply-deck-a', 'Apply wallpaper')
+                until('live capturing Deck A committed', lambda: tomllib.loads(saved.read_text())['revision'] == base + 2)
+                snap = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
+                require(snap['preset']['name'] == '10-aurora-warp.milk' and snap['audio'] == 'system-playback', str(snap))
+                require(child_of(app.pid, d.args.drop, '--status-fd')[0] == pid and capture_identity() == before,
+                        'PRESET replaced the renderer, recorder, or stereo links')
+                choose_deck_b(d, 'capture-disable-deck-b', 'Off')
+                push(d, 'capture-apply-deck-b', 'Apply wallpaper')
+                until('live capturing Deck B committed', lambda: tomllib.loads(saved.read_text())['revision'] == base + 3)
+                snap = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
+                require('deck_b_bundled' not in snap and snap['audio'] == 'system-playback', str(snap))
+                require(child_of(app.pid, d.args.drop, '--status-fd')[0] == pid and capture_identity() == before,
+                        'DECK_B replaced the renderer, recorder, or stereo links')
+                animated(d, label + '-after')
+                receipt(d, 'PRESET and DECK_B kept the same PipeWire stream and links', pid=pid, capture=before)
+                push(d, label + '-quit', 'Quit Papertoy Desktop')
+                require(app.wait(timeout=6) == 0 and gone(pid), 'Quit left the capture renderer running')
+                return [app.pid, pid]
             push(d, 'reroll-capturing-mashup', 'New Mashup')
             until('new seed in the silent preview', lambda: any(
                 preset_sources(argv).get('--mashup-seed') == '3'
@@ -553,6 +615,7 @@ def exercise(d, stack):
         stopped.extend(stalled_quit(d, cli, extra, bare))
         stopped.extend(stalled_mashup_quit(d, cli, extra))
     stopped.extend(live_capture(d, cli, extra))
+    stopped.extend(live_capture(d, cli, extra, decks=True))
     return stopped
 
 

@@ -37,6 +37,7 @@ mod shadertoy;
 mod tray;
 mod updater;
 mod validator;
+mod video_export;
 mod wire;
 
 use rune::{App, AppSpec};
@@ -51,7 +52,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--updater PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--updater PATH] [--validator PATH] [--ffmpeg PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -74,6 +75,7 @@ enum Launch {
 #[derive(Debug)]
 struct Options {
     renderer: PathBuf,
+    ffmpeg: Option<PathBuf>,
     pipes_renderer: Option<PathBuf>,
     drop_renderer: Option<PathBuf>,
     updater: Option<PathBuf>,
@@ -88,6 +90,7 @@ fn parse_options(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<Option<Options>, Box<dyn std::error::Error>> {
     let mut renderer = PathBuf::from("papertoy");
+    let mut ffmpeg = None;
     let mut validator = None;
     let mut pipes_renderer = None;
     let mut drop_renderer = None;
@@ -119,6 +122,7 @@ fn parse_options(
             .ok_or_else(|| format!("Missing value for {key:?}"))?;
         match key.to_str() {
             Some("--renderer") => renderer = value.into(),
+            Some("--ffmpeg") => ffmpeg = Some(value.into()),
             Some("--pipes-renderer" | "--pipes-engine") => pipes_renderer = Some(value.into()),
             Some("--drop-renderer") => drop_renderer = Some(value.into()),
             Some("--updater") => updater = Some(value.into()),
@@ -142,6 +146,7 @@ fn parse_options(
     }
     Ok(Some(Options {
         renderer,
+        ffmpeg,
         pipes_renderer,
         drop_renderer,
         updater,
@@ -155,6 +160,7 @@ fn parse_options(
 
 fn quit(s: &mut Settings) {
     s.lock_export.cancel();
+    let video_pending = s.video_export.shutdown();
     s.set_meter_window_visible(false);
     s.stop.store(true, Ordering::Release);
     s.manual_screensaver.shutdown();
@@ -181,7 +187,8 @@ fn quit(s: &mut Settings) {
         .into_iter()
         .flatten(),
     );
-    if s.pipes_renderer.is_some()
+    if video_pending
+        || s.pipes_renderer.is_some()
         || s.drop_renderer.is_some()
         || s.meter_renderer.is_some()
         || s.updater.is_some()
@@ -194,7 +201,7 @@ fn quit(s: &mut Settings) {
     {
         s.reset_preview();
         // Rune exits directly after this callback. Wait for the wallpaper,
-        // preview, catalog and updater workers to reap their children, with one shared
+        // preview, video export, catalog and updater workers to reap their children, with one shared
         // deadline. The channel closes when the last worker drops its token.
         if let Some(workers) = s.quit_workers.take() {
             let _ = workers.recv_timeout(std::time::Duration::from_secs(2));
@@ -271,6 +278,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let Some(Options {
         renderer,
+        ffmpeg,
         pipes_renderer,
         drop_renderer,
         updater,
@@ -331,6 +339,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         path.as_deref(),
     );
     let has_native_previews = pipes_renderer.is_some() || drop_renderer.is_some();
+    let video_renderer = renderer.clone();
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let wallpaper_topology = owned.topology.clone();
     owned.pipes_renderer = pipes_renderer.clone();
@@ -340,6 +349,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .map(|bin| (bin, transactions_alive.clone()));
     let validator_alive = transactions_alive.clone();
+    let video_alive = transactions_alive.clone();
     let updater = updater::discover(updater, env::var_os("RUNEPAPER_UPDATER"));
     let (update_worker, update_requests) = updater
         .clone()
@@ -593,6 +603,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s.refresh_tray();
     });
     let ui = app.handle();
+    let video_ui = app.handle();
+    let video_stop = stop.clone();
+    let video_worker = std::thread::Builder::new()
+        .name("papertoy-video-export".into())
+        .spawn(move || {
+            let _alive = video_alive;
+            let ffmpeg = native::discover("ffmpeg", ffmpeg, None, path.as_deref());
+            let (tx, rx) = sync_channel::<video_export::Request>(1);
+            let available = ffmpeg.is_some();
+            video_ui.update(move |s, _| s.video_export.discovered(available.then_some(tx)));
+            let Some(ffmpeg) = ffmpeg else { return };
+            while !video_stop.load(Ordering::Acquire) {
+                match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(request) => {
+                        let result =
+                            video_export::run(&video_renderer, &ffmpeg, &request, &video_stop);
+                        if !video_stop.load(Ordering::Acquire) {
+                            video_ui.update(move |s, _| {
+                                s.video_export.finish(&request.cancelled, result)
+                            });
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
+            }
+        })?;
     let updates = app.handle();
     let still_updates = app.handle();
     let still_helper = preview_helper.clone();
@@ -741,6 +778,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     still_export
         .join()
         .map_err(|_| "still export worker panicked")?;
+    video_worker
+        .join()
+        .map_err(|_| "video export worker panicked")?;
     if let Some(worker) = live {
         worker.join().map_err(|_| "live preview worker panicked")?;
     }

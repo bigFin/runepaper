@@ -14,7 +14,7 @@ use crate::updater::{self, Request as UpdateRequest, UpdateState};
 use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{
     AudioMode, AudioRecipe, AudioSettings, ConfirmedProfile, DisplayTarget, Engine, PipesCamera,
-    PipesFinish, PipesJoints, PipesTheme, RenderPreferences,
+    PipesFinish, PipesJoints, PipesTheme, RenderPreferences, WallpaperProfile,
 };
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
@@ -146,7 +146,7 @@ pub(super) struct PreferenceDraftState {
 
 pub(super) struct PipesDraft {
     theme: PipesTheme,
-    mixed: bool,
+    joints: PipesJoints,
     camera: PipesCamera,
     finish: PipesFinish,
     audio: AudioMode,
@@ -203,7 +203,7 @@ impl Default for PipesDraft {
     fn default() -> Self {
         Self {
             theme: PipesTheme::Classic,
-            mixed: false,
+            joints: PipesJoints::Classic,
             camera: Default::default(),
             finish: Default::default(),
             audio: Default::default(),
@@ -236,7 +236,7 @@ impl PipesDraft {
         }
         Some(Self {
             theme,
-            mixed: joints == PipesJoints::Mixed,
+            joints,
             camera,
             finish,
             audio,
@@ -254,7 +254,7 @@ impl PipesDraft {
             ..Self::default()
         }
     }
-    fn engine(&self) -> Result<Engine, &'static str> {
+    pub(super) fn engine(&self) -> Result<Engine, &'static str> {
         let seed = if self.seed.text.is_empty() {
             None
         } else {
@@ -296,11 +296,7 @@ impl PipesDraft {
         };
         Ok(Engine::Pipes {
             theme: self.theme,
-            joints: if self.mixed {
-                PipesJoints::Mixed
-            } else {
-                PipesJoints::Classic
-            },
+            joints: self.joints,
             seed,
             speed,
             pipe_count,
@@ -398,6 +394,7 @@ pub struct Settings {
     pub(super) manual_screensaver: crate::screensaver::Manual,
     pub(super) screensaver_settings: crate::screensaver_settings::Draft,
     pub(super) lock_export: crate::lock_export::Export,
+    pub(super) video_export: crate::video_export::Studio,
     pub(super) saved_shader_notice: String,
     pub(super) copy_request: Option<Arc<PathBuf>>,
     pub(super) copy_focus: bool,
@@ -452,6 +449,9 @@ pub struct Settings {
     pub quit_workers: Option<std::sync::mpsc::Receiver<()>>,
     pub session_endpoint: Option<Arc<crate::session::Primary>>,
     pub tray: Option<crate::tray::TrayHandle>,
+    pub(super) tray_editor_dirty: std::cell::Cell<bool>,
+    #[cfg(test)]
+    pub(super) tray_menu_observer: Option<std::cell::RefCell<Vec<rune::TrayItem>>>,
     pub status: String,
     pub(super) status_kind: StatusKind,
     pub(super) playback_focused: bool,
@@ -1320,6 +1320,9 @@ impl Settings {
         })
     }
     pub fn sync_live_preview(&mut self) {
+        // Source edits (including undo/format), saves, discards, and draft
+        // switches all settle here. Only republish on a dirty-state change.
+        self.sync_editor_tray();
         self.sync_meter_demand();
         let native = matches!(self.workspace, Workspace::Pipes | Workspace::Drop);
         let target = if (native
@@ -1622,6 +1625,8 @@ impl Settings {
         });
         if result.is_err() {
             self.scenes_saved(result);
+        } else {
+            self.refresh_tray();
         }
     }
 
@@ -1629,6 +1634,7 @@ impl Settings {
         self.scenes_notice = result
             .err()
             .map_or_else(String::new, |error| error.to_string());
+        self.refresh_tray();
     }
 
     pub(super) fn save_scene(&mut self) {
@@ -1650,9 +1656,57 @@ impl Settings {
         self.page == Page::Wallpaper
             && !self.folders.open
             && self.apply_intent().is_some()
-            && !self.apply_pending()
-            && self.microphone_prompt.is_none()
-            && !(self.editor.open && self.editor.dirty())
+            && self.scene_idle()
+    }
+
+    fn scene_idle(&self) -> bool {
+        !self.apply_pending() && self.microphone_prompt.is_none() && !self.editor_blocks_scenes()
+    }
+
+    fn editor_blocks_scenes(&self) -> bool {
+        self.editor.open && self.editor.dirty()
+    }
+
+    pub(super) fn sync_editor_tray(&self) {
+        if self.tray_editor_dirty.get() != self.editor_blocks_scenes() {
+            self.refresh_tray();
+        }
+    }
+
+    pub(super) fn tray_scene_enabled(&self) -> bool {
+        !self.quiet.blocks_playback()
+            && !self.quiet_starting
+            && !self.playback_switch_disabled()
+            && self.scene_idle()
+    }
+
+    /// Return true when Settings should open for the controller's normal consent banner.
+    pub(super) fn apply_tray_scene(&mut self, key: &str) -> bool {
+        if !self.tray_scene_enabled() {
+            return false;
+        }
+        let Some(wallpaper) = self.scenes.get(key).map(|scene| scene.wallpaper.clone()) else {
+            return false;
+        };
+        let microphone = match &wallpaper {
+            WallpaperProfile::Independent { assignments, .. } => assignments
+                .values()
+                .any(|a| a.engine.audio_mode().uses_microphone()),
+            WallpaperProfile::Shared(p) | WallpaperProfile::LegacyNamed(p) => {
+                p.engine.audio_mode().uses_microphone()
+            }
+        };
+        let generation = self.generation;
+        self.prepare_scene_apply();
+        // Never wrap in ExitQuietThen. The controller also rejects stale Quiet epochs.
+        self.send(Action::ApplyScene(wallpaper));
+        microphone && self.generation != generation
+    }
+
+    fn prepare_scene_apply(&mut self) {
+        self.community.cancel_apply();
+        self.shadertoy.pause_validation();
+        self.common_import.cancel_apply();
     }
 
     fn apply_scene(&mut self, key: &str) {
@@ -1660,9 +1714,7 @@ impl Settings {
             && let Some(scene) = self.scenes.get(key)
         {
             let wallpaper = scene.wallpaper.clone();
-            self.community.cancel_apply();
-            self.shadertoy.pause_validation();
-            self.common_import.cancel_apply();
+            self.prepare_scene_apply();
             self.send_gui_apply(Action::ApplyScene(wallpaper));
         }
     }
@@ -1706,6 +1758,11 @@ impl Settings {
         }
     }
     pub fn refresh_tray(&self) {
+        self.tray_editor_dirty.set(self.editor_blocks_scenes());
+        #[cfg(test)]
+        if let Some(observer) = &self.tray_menu_observer {
+            observer.replace(self.tray_menu());
+        }
         self.sync_emblem();
         if let Some(tray) = &self.tray {
             let quiet = self.quiet.status();
@@ -1729,14 +1786,24 @@ impl Settings {
         })
     }
     pub(super) fn tray_menu(&self) -> Vec<rune::TrayItem> {
-        crate::tray::audio_menu(
+        let mut menu = crate::tray::audio_menu(
             self.playback,
             self.quiet,
             self.screensaver_enabled,
             self.playback_switch_disabled(),
             self.live_microphone().is_some(),
             self.save_stop.is_some(),
-        )
+        );
+        let mut scenes = crate::tray::scene_items(self).peekable();
+        if scenes.peek().is_some() {
+            // Keep the separator before Quit, and give Scenes their own group.
+            let before_quit = menu.len() - 2;
+            menu.splice(
+                before_quit..before_quit,
+                [rune::TrayItem::Separator].into_iter().chain(scenes),
+            );
+        }
+        menu
     }
     fn pending(&self) -> bool {
         self.status_kind.pending() || self.screensaver_pending
@@ -3373,17 +3440,24 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                 .child(themes)
                 .child(caption("Joints"))
                 .child(
-                    SegmentedControl::new(&["Classic", "Mixed"], Some(usize::from(s.pipes.mixed)))
-                        .label("Joints")
-                        .fit()
-                        .on_pick(|s: &mut Settings, i, _| {
-                            s.invalidate_microphone_prompt();
-                            s.pipes.touched = true;
-                            s.pipes.mixed = i == 1;
-                            s.request_preview();
-                        })
-                        .build(k)
-                        .key("pipes-joints"),
+                    SegmentedControl::new(
+                        &["Classic", "Mixed", "Teapot"],
+                        Some(s.pipes.joints as usize),
+                    )
+                    .label("Joints")
+                    .fit()
+                    .on_pick(|s: &mut Settings, i, _| {
+                        s.invalidate_microphone_prompt();
+                        s.pipes.touched = true;
+                        s.pipes.joints = [
+                            PipesJoints::Classic,
+                            PipesJoints::Mixed,
+                            PipesJoints::Teapot,
+                        ][i];
+                        s.request_preview();
+                    })
+                    .build(k)
+                    .key("pipes-joints"),
                 ),
         )
         .child(
@@ -4254,6 +4328,7 @@ fn experimental(s: &Settings, k: &Kit) -> El {
         .w_full()
         .gap(space::S3)
         .child(meter)
+        .child(crate::video_export::card(s, k))
         .child(engines)
         .child(crate::displays::diagnostics(s, k))
 }

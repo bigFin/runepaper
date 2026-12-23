@@ -145,6 +145,18 @@ def test(d, stack, profile):
         out = d.run(*bus, 'get-property', watcher, '/StatusNotifierWatcher', watcher,
                     'RegisteredStatusNotifierItems', check=False)
         return json.loads(out)['data'] if out.strip() else None
+    def tray_action(label, *, enabled=True):
+        item, = until('one tray item', lambda: rows if len(rows := items() or []) == 1 else None)
+        svc, _, obj = item.partition('/')
+        path = json.loads(d.run(*bus, 'get-property', svc, '/' + (obj or 'StatusNotifierItem'),
+                                'org.kde.StatusNotifierItem', 'Menu'))['data']
+        command = (*bus, 'call', svc, path, 'com.canonical.dbusmenu')
+        layout = json.loads(d.run(*command, 'GetLayout', 'iias', '0', '1', '0'))['data'][1]
+        for item in layout[2]:
+            item_id, props, _ = item['data']
+            if (props.get('label', {}).get('data') == label
+                    and props.get('enabled', {}).get('data', True) == enabled):
+                return (*command, 'Event', 'isvu', str(item_id), 'clicked', 'i', '0', '0')
     for name in (watcher, 'org.freedesktop.StatusNotifierWatcher'):
         require(json.loads(d.run(*bus, 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
                 'org.freedesktop.DBus', 'NameHasOwner', 's', name))['data'] == [False], 'unexpected watcher')
@@ -671,13 +683,26 @@ PanelWindow {
             require(saved.read_bytes() == raw and wallpaper_children(owner) == [child],
                     'scene save rewrote launcher or Ctrl+P interrupted playback while typing')
             (d.logs / 'scenes.toml').write_bytes(scene_file.read_bytes())
+            if a.with_tray:
+                until('saved scene appears in tray', lambda: tray_action('Scene: Night Shift'))
             quiet_current_wallpaper('quiet-before-scene-recall')
             quit(owner, child)
+            if a.with_tray:
+                # Prepare a microphone scene without starting a recording.
+                silent_scene = scene_file.read_text()
+                scene_file.write_text(silent_scene + '\n' + silent_scene.replace(
+                    'name = "Night Shift"', 'name = "Voice Check"').replace(
+                    'mode = "off"', 'mode = "microphone"'))
             owner = launch('restart-with-scene')
             pids.append(owner)
             S['status'](d, 'scene-restart-quiet-banner', 'Quiet mode is on')
             require(quiet.read_text() == 'on\n' and not wallpaper_children(owner) and saved.read_bytes() == raw,
                     'reopening a saved scene started playback, exited Quiet, or rewrote launcher')
+            if a.with_tray:
+                disabled = until('scene disabled in Quiet', lambda: tray_action('Scene: Night Shift', enabled=False))
+                d.run(*disabled)
+                require(quiet.read_text() == 'on\n' and not wallpaper_children(owner) and not streams(),
+                        'disabled tray Scene bypassed Quiet')
             click_scene_widget(d, 'reopen-scenes', ['scenes'])
             click_scene_widget(d, 'recall-scene', ['load', 'apply', 'exit', 'quiet'])
             expect_color('scene-recall', 'Cyan')
@@ -696,6 +721,30 @@ PanelWindow {
             require(saved.read_bytes() == raw, 'keyboard pause/resume rewrote the launcher')
             receipt(d, 'scene save/reopen/recall and Ctrl+P', revision=prior['revision'],
                     private=True, launcher_sha256=hashlib.sha256(raw).hexdigest())
+            if a.with_tray:
+                hide = lambda: d.run('wtype', '-M', 'alt', '-k', 'F4', '-m', 'alt')
+                with A['watch'](d, 'tray-scenes-silent', silent=True):
+                    hide()
+                    until('Settings hidden before microphone scene', lambda: not F['toplevels'](d))
+                    d.run(*until('microphone scene loaded in tray', lambda: tray_action('Scene: Voice Check')))
+                    F['window'](d, owner)
+                    S['status'](d, 'tray-mic-consent', 'Allow microphone capture for this wallpaper?')
+                    require(saved.read_bytes() == raw and wallpaper_children(owner) == [child] and not streams(),
+                            'tray microphone scene started capture or changed wallpaper before confirmation')
+                    F['push'](d, 'tray-mic-cancel', 'Cancel')
+                    hide()
+                    until('Settings hidden before silent scene', lambda: not F['toplevels'](d))
+                    d.run(*until('silent scene enabled', lambda: tray_action('Scene: Night Shift')))
+                    prior['revision'] += 1
+                    until('tray recall confirmed', lambda: tomllib.loads(saved.read_text()) == prior)
+                    raw = saved.read_bytes()
+                    child = renderer(owner, '--no-audio', output=None)
+                    pids.append(child)
+                    require(not F['toplevels'](d) and not streams(), 'silent tray scene opened Settings or capture')
+                    d.run(*until('open settings tray item', lambda: tray_action('Open settings')))
+                    F['window'](d, owner)
+                receipt(d, 'tray scenes load, respect Quiet, ask for microphone, and recall while hidden',
+                        revision=prior['revision'], file=str(scene_file))
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])

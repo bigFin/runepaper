@@ -102,7 +102,9 @@ def expanded_recipe_protocol(d):
                                            ('bass-ripple', 6, 7, 65),
                                            ('kaleido-pulse', 5, 8, 60),
                                            ('film-grain', 5, 9, 55),
-                                           ('radial-blur', 5, 10, 60)]:
+                                           ('radial-blur', 5, 10, 60),
+                                           ('visual-prism', 7, 0, 70),
+                                           ('visual-vortex', 8, 0, 70)]:
         params = struct.pack('>6B2H2B', 1, 100, 2, style, recipe, strength, 100, 100, 0, 0)
         with (d.logs / f'{label}-protocol.log').open('wb') as log, subprocess.Popen(
             [helper, '--preview-live-glsl', '--preview-test-beat', params.hex(), '--preview-meter'],

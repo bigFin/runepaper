@@ -50,9 +50,10 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   separate assignments with one shared wallpaper.
 - **Scenes:** Open **Scenes** in the Wallpaper workspace to save the last
   confirmed setup, including all monitor assignments. **Load & Apply** recalls
-  it without needing the original GLSL library file. A scene that uses the
-  microphone always asks for fresh permission, and a scene cannot bypass Quiet
-  mode. Native engines and external preset files still need to be available.
+  it without needing the original GLSL library file. The tray lists up to
+  eight saved scenes for quick switching. Tray scenes are disabled in Quiet
+  mode, and a scene that uses the microphone opens Settings for fresh
+  permission. Native engines and external preset files still need to be available.
 - **Audio-reactive playback:** Choose **Off**, **System playback**,
   **Microphone**, or **System + Microphone** with ephemeral microphone
   authorization, global defaults, strength controls, and per-item overrides.
@@ -61,6 +62,13 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   bass, mid, treble, and kick levels.
   The meter is off by default, uses the renderer's existing capture, and
   stops polling when the bars are hidden.
+- **Offline video export:** Below the meter in **Experimental**, open
+  **Export Video (WAV → MP4)** to render the selected Local GLSL shader or the
+  current 3D Pipes or MilkDrop draft, if its engine is installed. Choose a WAV
+  file or a silent duration, a resolution, and 30 or 60 fps. Export uses
+  optional `ffmpeg` on `PATH` (or `--ffmpeg PATH`) and does not start audio
+  capture or interrupt wallpaper. Videos save under your profile’s `exports`
+  folder unless you enter a different absolute `.mp4` path.
 - **Independent Wallpaper, Screensaver, and Lock Screen still:** Set a separate
   shader and render budget for idle screensavers, toggle screensaver admission
   on or off from **App Settings** or the tray without touching wallpaper
@@ -103,8 +111,10 @@ variable disables `PATH` discovery. In Home Manager, you can set
 `programs.papertoy.pipesPackage` to your chosen `paperpipes` package instead.
 
 Select **3D Pipes** in the **Wallpaper** engine row. Choose from eight themes
-and adjust the joints, camera, finish, speed, pipe count, seed, displays, and
-FPS cap. The preview never captures audio. Wallpaper audio is off by default;
+and adjust the joints (Classic, Mixed, or Teapot), camera, finish, speed, pipe
+count, seed, displays, and FPS cap. Compatible PaperPipes versions apply style
+changes without restarting the wallpaper. The preview never captures audio.
+Wallpaper audio is off by default;
 system playback and microphone are separate choices, and microphone capture
 requires confirmation for each start. With per-monitor wallpapers, only one
 display can own audio at a time. If the executable is absent, RunePaper hides
@@ -123,8 +133,9 @@ Choose **MilkDrop** in the **Wallpaper** engine row to use the bundled starters,
 open a local `.milk` preset or folder, or blend a second preset and adjust the
 effects, including Vignette and Chromatic in Post-FX. The silent preview uses
 a synthetic beat, never your audio. On a compatible running PaperDrop,
-**Apply wallpaper** can update effects or reroll a DNA Mashup without restarting
-the wallpaper. Audio is off by default, and starting microphone capture requires
+**Apply wallpaper** can update effects, reroll a DNA Mashup, switch between
+individual Deck A starters, or change the Deck B starter or turn it off without
+restarting the wallpaper. Audio is off by default, and starting microphone capture requires
 confirmation. RunePaper hides the MilkDrop source if paperdrop is unavailable and leaves any saved
 MilkDrop profile unchanged. **Experimental → External Engines** shows which
 executables RunePaper found and how to configure missing engines.

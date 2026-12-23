@@ -428,31 +428,20 @@ impl DropRenderer {
         bin: &Path,
         profile: &ConfirmedProfile,
         stop: &AtomicBool,
-        mut guard: impl FnMut() -> io::Result<()>,
+        guard: impl FnMut() -> io::Result<()>,
         microphone_confirmed: bool,
     ) -> io::Result<Option<Self>> {
         let audio = settings(&profile.engine)?.audio;
         let args = args(profile, microphone_confirmed)?;
-        let mut launch = |live| {
-            let mut argv = args.clone();
-            if live {
-                argv.push("--live-control".into());
-            }
-            NativeRenderer::start_mode(
-                "MilkDrop",
-                bin,
-                argv,
-                profile.selected_output.clone(),
-                stop,
-                &mut guard,
-                Duration::from_secs(8),
-                live,
-            )
-        };
-        let native = match launch(true) {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => launch(false)?,
-            result => result?,
-        };
+        let native = NativeRenderer::start_compatible(
+            "MilkDrop",
+            bin,
+            args,
+            profile.selected_output.clone(),
+            stop,
+            guard,
+            Duration::from_secs(8),
+        )?;
         Ok(native.map(|native| Self {
             native,
             audio,
@@ -471,10 +460,18 @@ impl DropRenderer {
             return false;
         };
         a.audio == b.audio
-            && a.deck_b == b.deck_b
-            && a.deck_b_bundled == b.deck_b_bundled
+            && ((a.deck_b == b.deck_b && a.deck_b_bundled == b.deck_b_bundled)
+                || (a.deck_b.is_none()
+                    && b.deck_b.is_none()
+                    && a.deck_b_bundled.as_deref().is_none_or(control_name)
+                    && b.deck_b_bundled.as_deref().is_none_or(control_name)))
             && a.preset_duration == b.preset_duration
             && (a.preset == b.preset
+                // A running playlist keeps its startup timer and cannot be
+                // restored by PRESET. Swap only between fixed starter presets.
+                || matches!((&a.preset, &b.preset),
+                    (DropPreset::BundledPreset { name: a }, DropPreset::BundledPreset { name: b })
+                        if control_name(a) && control_name(b))
                 || matches!((&a.preset, &b.preset),
                 (DropPreset::Mashup { dir: a, .. }, DropPreset::Mashup { dir: b, .. }) if a == b))
     }
@@ -502,10 +499,15 @@ impl DropRenderer {
                 &mut guard,
             )
         };
-        if old.preset != new.preset
-            && let DropPreset::Mashup { seed, .. } = new.preset
-        {
-            send("MASHUP", &seed.to_string())?;
+        if old.preset != new.preset {
+            match &new.preset {
+                DropPreset::Mashup { seed, .. } => send("MASHUP", &seed.to_string())?,
+                DropPreset::BundledPreset { name } => send("PRESET", name)?,
+                _ => unreachable!("checked live-control target"),
+            }
+        }
+        if old.deck_b != new.deck_b || old.deck_b_bundled != new.deck_b_bundled {
+            send("DECK_B", new.deck_b_bundled.as_deref().unwrap_or("off"))?;
         }
         let next_fx = fx(new);
         if fx(old) != next_fx {
@@ -513,6 +515,12 @@ impl DropRenderer {
         }
         Ok(())
     }
+}
+
+fn control_name(name: &str) -> bool {
+    // Filenames with spaces remain valid CLI arguments, but not line tokens.
+    // Leave room for the verb and decimal sequence in PaperDrop's line buffer.
+    name.len() <= 4096 - 32 && !name.chars().any(char::is_whitespace)
 }
 
 #[cfg(test)]
@@ -560,7 +568,9 @@ fd = int(args[args.index('--status-fd') + 1]); assert fd >= 3
 if live and (root/'older-drop').exists():
     if (root/'older-drop-slow-wrapper').exists(): time.sleep(1.05)
     os.close(fd)
-    (root/'older-drop-rejected').write_text(str(os.getpid()))
+    marker = root/'older-drop-rejected.tmp'
+    marker.write_text(str(os.getpid()))
+    marker.rename(root/'older-drop-rejected')
     if (root/'older-drop-eof-delay').exists(): time.sleep(.04)
     if (root/'older-drop-eof-stall').exists(): signal.pause()
     sys.exit(2)
@@ -585,9 +595,10 @@ while not (root/'drop-lose-output').exists():
     with (root/'drop-control').open('a') as log:
         log.write(f'{os.getpid()} {command}')
     verb, seq, _ = command.split(' ', 2)
-    assert verb in ('MASHUP', 'FX')
+    assert verb in ('MASHUP', 'FX', 'PRESET', 'DECK_B')
     if (root/'drop-control-stall').exists() or (seq != '1' and (root/'drop-control-stall-after-first').exists()): continue
-    reply = f'ERR {seq} Refused\n' if (root/'drop-control-error').exists() else f'OK {seq}\n'
+    reject = (root/'drop-control-error').exists() or (verb in ('PRESET', 'DECK_B') and (root/'drop-legacy-commands').exists())
+    reply = f'ERR {seq} Refused\n' if reject else f'OK {seq}\n'
     os.write(fd, reply.encode())
 os.write(fd,b'WAITING_FOR_OUTPUT\n')
 sys.exit(0)

@@ -404,6 +404,8 @@ fn modulation(k: &Kit, key: Option<&str>, draft: &Draft) -> El {
                     ("Heat", AudioVisualStyle::Heat),
                     ("Aurora", AudioVisualStyle::Aurora),
                     ("Liquid", AudioVisualStyle::Liquid),
+                    ("Prism", AudioVisualStyle::Prism),
+                    ("Vortex", AudioVisualStyle::Vortex),
                 ],
                 |c, v| c.visual_style = v,
             )

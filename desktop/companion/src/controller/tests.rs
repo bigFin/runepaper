@@ -5803,11 +5803,14 @@ fn pipes_handoff_reaps_microphone_and_never_reuses_capture_consent() {
     c.work_reporting(
         Job(3, Action::ApplyPipes(profile.clone()), 0),
         &mut |progress| {
-            assert!(progress.save_progress && !root.join("native").exists());
             assert!(!mic_pid.exists());
+            assert!(progress.save_progress);
+            if progress.text.starts_with("Microphone stopped.") {
+                assert!(!root.join("native").exists());
+                capture_cleared_before_native_start = true;
+            }
             ui.report(progress);
             assert_eq!(ui.live_microphone(), None);
-            capture_cleared_before_native_start = true;
         },
     )
     .unwrap();
@@ -6481,6 +6484,198 @@ fn stalled_milkdrop_live_reply_can_be_revoked_before_fallback_or_save() {
         assert!(!prior.exists() && !c.active.is_running() && !drop_pid(root).exists());
         assert_eq!(fs::read(c.dir.join("launcher.toml")).unwrap(), old);
         assert_eq!(c.quiet() == Quiet::On, interrupt == "quiet");
+    }
+}
+
+#[test]
+fn pipes_style_keeps_the_confirmed_mic_child_in_shared_and_monitor_transactions() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.pipes_renderer = Some(crate::pipes::mock_binary(root));
+        let mut p = crate::pipes::fixture();
+        if monitor {
+            p.selected_output = DisplayTarget::Named("DP-1".into());
+        }
+        let apply = |profile| {
+            if monitor {
+                Action::PerMonitor(Box::new(Action::ApplyPipes(profile)))
+            } else {
+                Action::ApplyPipes(profile)
+            }
+        };
+        let store::Engine::Pipes { audio, .. } = &mut p.engine else {
+            unreachable!()
+        };
+        *audio = AudioMode::Microphone;
+        assert!(c.work(Job(1, apply(p.clone()), 0)).is_err());
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        let pid = fs::read_to_string(root.join("native")).unwrap();
+        let store::Engine::Pipes {
+            theme,
+            joints,
+            camera,
+            finish,
+            speed,
+            pipe_count,
+            ..
+        } = &mut p.engine
+        else {
+            unreachable!()
+        };
+        *theme = store::PipesTheme::Sunset;
+        *joints = store::PipesJoints::Teapot;
+        *camera = store::PipesCamera::Orbit;
+        *finish = store::PipesFinish::Metallic;
+        *speed = Some(2.5.try_into().unwrap());
+        *pipe_count = Some(4);
+        c.work(Job(3, apply(p), 0)).unwrap();
+        assert_eq!(fs::read_to_string(root.join("native")).unwrap(), pid);
+        assert_eq!(
+            fs::read_to_string(root.join("pipes-control")).unwrap(),
+            format!(
+                "{pid} STYLE 1 theme=sunset joints=teapot camera=orbit finish=metallic speed=2.5 pipes=4\n"
+            )
+        );
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().revision, 2);
+        assert_eq!(
+            c.current_audio_owner().unwrap().audio(),
+            Some(AudioMode::Microphone)
+        );
+    }
+}
+
+#[test]
+fn pipes_provisional_style_rollback_is_interruptible_by_pause_quiet_and_quit() {
+    for monitor in [false, true] {
+        for operation in ["pause", "quiet", "quit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut c = multi_fixture(root);
+            c.pipes_renderer = Some(crate::pipes::mock_binary(root));
+            let mut p = crate::pipes::fixture();
+            if monitor {
+                p.selected_output = DisplayTarget::Named("DP-1".into());
+            }
+            let apply = |p| {
+                if monitor {
+                    Action::PerMonitor(Box::new(Action::ApplyPipes(p)))
+                } else {
+                    Action::ApplyPipes(p)
+                }
+            };
+            c.work(Job(1, apply(p.clone()), 0)).unwrap();
+            let pid = Path::new("/proc").join(fs::read_to_string(root.join("native")).unwrap());
+            let file = c.dir.join("launcher.toml");
+            let before = fs::read(&file).unwrap();
+            let _hook = store::test_hooks::before_next_replace(&c.dir, || {
+                Err(io::Error::other("force rollback"))
+            });
+            fs::write(root.join("pipes-stall-rollback"), "").unwrap();
+            let store::Engine::Pipes { joints, .. } = &mut p.engine else {
+                unreachable!()
+            };
+            *joints = store::PipesJoints::Teapot;
+            let mut interrupt = None;
+            let shutdown = c.stop.clone();
+            let result = c.work_reporting(Job(2, apply(p), 0), &mut |report| {
+                if let Some(stop) = report.save_stop
+                    && interrupt.is_none()
+                {
+                    let shutdown = shutdown.clone();
+                    let path = root.join("pipes-control");
+                    interrupt = Some(std::thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !fs::read_to_string(&path).is_ok_and(|log| log.contains("STYLE 2 ")) {
+                            assert!(Instant::now() < deadline, "rollback command wasn't sent");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if operation == "quit" {
+                            shutdown.store(true, Ordering::Release);
+                        } else {
+                            assert!(
+                                stop.request(operation == "quiet"),
+                                "rollback stop already closed"
+                            );
+                        }
+                    }));
+                }
+            });
+            interrupt.unwrap().join().unwrap();
+            assert!(result.is_err() && !pid.exists() && !c.active.is_running());
+            assert_eq!(fs::read(file).unwrap(), before);
+            assert_eq!(c.quiet() == Quiet::On, operation == "quiet");
+        }
+    }
+}
+
+#[test]
+fn drop_bundled_deck_updates_keep_pid_and_rejected_legacy_commands_replace_it() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let mut profile = crate::drop::fixture();
+        if monitor {
+            profile.selected_output = DisplayTarget::Named("DP-1".into());
+        }
+        let apply = |p| {
+            if monitor {
+                Action::PerMonitor(Box::new(Action::ApplyDrop(p)))
+            } else {
+                Action::ApplyDrop(p)
+            }
+        };
+        let deck_a = |p: &mut ConfirmedProfile, name: &str| {
+            let store::Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.preset = store::DropPreset::BundledPreset { name: name.into() };
+        };
+        let deck_b = |p: &mut ConfirmedProfile, name: Option<&str>| {
+            let store::Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.deck_b_bundled = name.map(str::to_owned);
+        };
+        deck_a(&mut profile, "01-initial.milk");
+        c.work(Job(1, apply(profile.clone()), 0)).unwrap();
+        let pid = drop_pid(root);
+        deck_a(&mut profile, "23-golden-spiral.milk");
+        deck_b(&mut profile, Some("19-everforest-canopy.milk"));
+        let store::Engine::Drop { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        settings.bloom = 0.25.try_into().unwrap();
+        c.work(Job(2, apply(profile.clone()), 0)).unwrap();
+        deck_b(&mut profile, None);
+        c.work(Job(3, apply(profile.clone()), 0)).unwrap();
+        assert_eq!(drop_pid(root), pid);
+        let commands = fs::read_to_string(root.join("drop-control")).unwrap();
+        for expected in [
+            "PRESET 1 23-golden-spiral.milk",
+            "DECK_B 2 19-everforest-canopy.milk",
+            "FX 3 blend=",
+            "DECK_B 4 off",
+        ] {
+            assert!(commands.contains(expected), "{commands}");
+        }
+        fs::write(root.join("drop-legacy-commands"), "").unwrap();
+        deck_a(&mut profile, "24-midnight-rain.milk");
+        c.work(Job(4, apply(profile.clone()), 0)).unwrap();
+        let next = drop_pid(root);
+        assert!(!pid.exists() && next != pid && next.exists());
+        assert!(
+            fs::read_to_string(root.join("drop-control"))
+                .unwrap()
+                .contains("PRESET 5 24-midnight-rain.milk")
+        );
+        deck_b(&mut profile, Some("20-plasma-lotus.milk"));
+        c.work(Job(5, apply(profile), 0)).unwrap();
+        assert!(!next.exists() && drop_pid(root).exists());
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().revision, 5);
     }
 }
 

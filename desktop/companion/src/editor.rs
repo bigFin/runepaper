@@ -559,7 +559,10 @@ pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
                     .description(NAME_HELP)
                     .placeholder("File name without .glsl")
                     .on_edit(|s: &mut Settings| &mut s.editor.name)
-                    .on_change(|s: &mut Settings, _| s.editor.notice.clear())
+                    .on_change(|s: &mut Settings, _| {
+                        s.editor.notice.clear();
+                        s.sync_editor_tray();
+                    })
                     .on_focus_change(|_: &mut Settings, focused, tx| {
                         if focused {
                             reveal(tx, "shader-name");
@@ -671,6 +674,90 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);
+    }
+
+    #[test]
+    fn tray_scene_menu_updates_on_edit_undo_save_and_discard() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, a, _) = switch_fixture(root.path());
+        s.generation = 1;
+        s.quiet = crate::controller::Quiet::Off;
+        s.scenes
+            .insert("Example", crate::scenes::tests::shader().into(), |_| Ok(()))
+            .unwrap();
+        let scene = crate::tray::scene_items(&s).next().unwrap();
+        s.tray_menu_observer = Some(Default::default());
+        s.refresh_tray();
+        let request = Arc::new(a.clone());
+        s.copy_request = Some(request.clone());
+        s.copy_focus = true;
+        open_copy(
+            &mut s,
+            &mut Tx::default(),
+            request,
+            shader_files::read(root.path(), &a),
+        );
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (1150., 900.),
+            rune::Env::new(true, 1.),
+        );
+        let assert_scene = |s: &Settings, step, enabled: bool| {
+            assert_eq!(s.editor.dirty(), !enabled, "{step}: editor dirtiness");
+            assert!(
+                s.tray_menu_observer
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .contains(&scene.clone().enabled(enabled)),
+                "{step}: stale tray Scene item (expected enabled={enabled})"
+            );
+        };
+        let focus = |rt: &mut rune::Runtime<Settings>, key| {
+            rt.update(|_, tx| {
+                tx.focus(key, true);
+                reveal(tx, key);
+            });
+            rt.frame(0.);
+        };
+        let undo = |rt: &mut rune::Runtime<Settings>| {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('z'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ctrl: true,
+                    ..Default::default()
+                },
+            });
+        };
+        focus(&mut rt, "shader-source");
+        assert_scene(&rt.state, "open", true);
+        rt.paste("edited ");
+        rt.frame(0.);
+        assert_scene(&rt.state, "edit", false);
+        undo(&mut rt);
+        rt.frame(0.);
+        assert_scene(&rt.state, "undo", true);
+        rt.paste("saved ");
+        rt.frame(0.);
+        assert_scene(&rt.state, "edit again", false);
+        rt.update(|_, tx| tx.scroll_into_view_in("details-scroll", "save-shader"));
+        rt.frame(0.);
+        click(&mut rt, "save-shader");
+        assert_scene(&rt.state, "save", true);
+        let saved = fs::read_to_string(&a).unwrap();
+        assert!(saved.contains("saved "));
+
+        focus(&mut rt, "shader-name");
+        rt.paste("Discarded copy");
+        rt.frame(0.);
+        assert_scene(&rt.state, "rename draft", false);
+        click(&mut rt, "Code Editor");
+        click(&mut rt, "discard");
+        assert_scene(&rt.state, "discard", true);
+        assert_eq!(fs::read_to_string(&a).unwrap(), saved);
+        assert!(!root.path().join("Discarded copy.glsl").exists());
     }
 
     #[test]

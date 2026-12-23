@@ -11,6 +11,32 @@ const TRAY_SIZE: usize = 24;
 const SPIN_FRAMES: usize = 32;
 const SPIN_INTERVAL: Duration = Duration::from_millis(125);
 const RESTING_PHASE: f64 = 12.0 / 90.0;
+const SCENE_PREFIX: &str = "scene:";
+const SCENE_LIMIT: usize = 8;
+
+pub(super) fn scene_items(s: &Settings) -> impl Iterator<Item = TrayItem> + '_ {
+    scene_entries(s).map(|(id, _, scene)| {
+        TrayItem::action(id, format!("Scene: {}", scene.name)).enabled(s.tray_scene_enabled())
+    })
+}
+
+fn scene_entries(s: &Settings) -> impl Iterator<Item = (String, &str, &crate::scenes::Scene)> {
+    s.scenes.entries().take(SCENE_LIMIT).map(|(key, scene)| {
+        let hash = blake3::hash(key.as_bytes()).to_hex();
+        (format!("{SCENE_PREFIX}{hash}"), key.as_str(), scene)
+    })
+}
+
+fn quick_switch(s: &mut Settings, id: &str, open_settings: impl FnOnce()) {
+    let key = scene_entries(s)
+        .find(|(item, _, _)| item == id)
+        .map(|(_, key, _)| key.to_owned());
+    if let Some(key) = key
+        && s.apply_tray_scene(&key)
+    {
+        open_settings();
+    }
+}
 
 struct AnimState {
     spinning: bool,
@@ -145,16 +171,12 @@ pub fn create(
         .inspect_err(|e| eprintln!("Papertoy tray icon unavailable: {e}"))
         .ok()?;
     let static_icon = TrayIcon::rgba(pixmap.width(), pixmap.height(), pixmap.into_raw());
-    let spec = TraySpec::new(
-        "papertoy-desktop",
-        "Papertoy Desktop",
-        static_icon.clone(),
-    )
-    // Some hosts (including Quickshell) prefer any nonempty IconName, even
-    // when the application-specific name is missing from their icon theme.
-    // The transparent pixels also let panels such as Sitka recolor the dots.
-    .tooltip(format!("Papertoy: {}", quiet.status()))
-    .menu(menu(Playback::Idle, quiet, screensaver_enabled, true));
+    let spec = TraySpec::new("papertoy-desktop", "Papertoy Desktop", static_icon.clone())
+        // Some hosts (including Quickshell) prefer any nonempty IconName, even
+        // when the application-specific name is missing from their icon theme.
+        // The transparent pixels also let panels such as Sitka recolor the dots.
+        .tooltip(format!("Papertoy: {}", quiet.status()))
+        .menu(menu(Playback::Idle, quiet, screensaver_enabled, true));
     let tray = Arc::new(
         Tray::new(spec, move |evt| match evt {
             TrayEvent::Activate { token } => raise(&app, token),
@@ -172,6 +194,10 @@ pub fn create(
                 app.update(|s, _| s.start_screensaver_now())
             }
             TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
+            TrayEvent::Menu(id) if id.starts_with(SCENE_PREFIX) => {
+                let window = app.clone();
+                app.update(move |s, _| quick_switch(s, &id, || raise(&window, None)));
+            }
             TrayEvent::Menu(id) if id == "quit" => {
                 let window = app.clone();
                 app.update(move |s, tx| {
@@ -444,6 +470,128 @@ fn render_a24_frame(points: &[([f64; 3], bool)], phase: f64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controller::Controller;
+    use papertoy_profile_store::{AudioMode, Engine};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc};
+
+    #[test]
+    fn scenes_appear_after_loading_and_are_disabled_in_both_quiet_states() {
+        let mut state = Settings::default();
+        state.scenes = crate::scenes::Scenes::loading();
+        state.generation = 1;
+        let (worker, jobs) = mpsc::sync_channel(1);
+        state.worker = Some(worker);
+        assert_eq!(scene_items(&state).count(), 0);
+        let mut loaded = crate::scenes::Scenes::default();
+        for i in 0..10 {
+            loaded
+                .insert(
+                    &format!("Example {i}"),
+                    crate::scenes::tests::shader().into(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        state.scenes_loaded(loaded);
+        let id = scene_entries(&state).next().unwrap().0;
+        let item = TrayItem::action(&id, "Scene: Example 0");
+        for quiet in [Quiet::Off, Quiet::On, Quiet::Unavailable] {
+            state.quiet = quiet;
+            assert_eq!(scene_items(&state).count(), SCENE_LIMIT);
+            assert!(
+                state
+                    .tray_menu()
+                    .contains(&item.clone().enabled(quiet == Quiet::Off))
+            );
+            if quiet.blocks_playback() {
+                let generation = state.generation;
+                quick_switch(&mut state, &id, || panic!("opened Settings in Quiet"));
+                assert_eq!(state.generation, generation);
+                assert!(jobs.try_recv().is_err());
+            }
+        }
+        state.scenes.remove("example 0", |_| Ok(())).unwrap();
+        assert!(!state.tray_menu().contains(&item.enabled(false)));
+    }
+
+    #[test]
+    fn quick_switch_applies_normal_scenes_and_opens_settings_for_one_shot_mic_consent() {
+        for mode in [AudioMode::Off, AudioMode::Microphone] {
+            let dir = tempfile::tempdir().unwrap();
+            let renderer = dir.path().join("renderer");
+            fs::write(&renderer, include_str!("controller/mock_renderer.py")).unwrap();
+            fs::set_permissions(&renderer, fs::Permissions::from_mode(0o700)).unwrap();
+            let profile = dir.path().join("profile");
+            let mut state = Settings::default();
+            state.quiet = Quiet::Off;
+            // Tray switching is available even if the last visible page was not Wallpaper.
+            state.page = crate::settings::Page::Experimental;
+            let (jobs, requests) = mpsc::sync_channel(2);
+            let (reports, replies) = mpsc::channel();
+            state.worker = Some(jobs);
+            let controller = Controller::new(
+                renderer,
+                dir.path().into(),
+                profile.clone(),
+                state.stop.clone(),
+            );
+            let thread = thread::spawn(move || {
+                controller.run(requests, |r| {
+                    let _ = reports.send(r);
+                })
+            });
+            let report = |s: &mut Settings| {
+                let generation = s.generation;
+                loop {
+                    let received = replies.recv_timeout(Duration::from_secs(4)).unwrap();
+                    if received.id == generation {
+                        s.report(received);
+                        break;
+                    }
+                }
+            };
+            state.send(Action::LoadDraft);
+            report(&mut state);
+            let mut snapshot = crate::scenes::tests::shader();
+            let Engine::PaperToy { audio, .. } = &mut snapshot.engine else {
+                unreachable!()
+            };
+            audio.mode = mode;
+            state
+                .scenes
+                .insert("Night shift", snapshot.clone().into(), |_| Ok(()))
+                .unwrap();
+            let id = scene_entries(&state).next().unwrap().0;
+            let mut opened = false;
+            quick_switch(&mut state, &id, || opened = true);
+            assert_eq!(opened, mode.uses_microphone());
+            report(&mut state);
+            let launcher = profile.join("launcher.toml");
+            if mode.uses_microphone() {
+                assert!(!launcher.exists());
+                assert!(
+                    !dir.path().join("argv").exists(),
+                    "renderer started without consent"
+                );
+                assert_ne!(state.playback, Playback::Running);
+                let token = state.microphone_prompt.as_ref().unwrap().0;
+                assert_eq!(token, state.generation);
+                assert!(state.live_microphone().is_none());
+                state.send(Action::CancelMicrophone);
+                report(&mut state);
+                assert!(state.microphone_prompt.is_none());
+                state.send(Action::ConfirmMicrophone(token));
+                assert_eq!(state.generation, token + 1);
+                assert!(!launcher.exists());
+            } else {
+                assert_eq!(state.playback, Playback::Running);
+                assert!(state.microphone_prompt.is_none());
+                assert!(launcher.is_file());
+            }
+            drop(state.worker.take());
+            thread.join().unwrap();
+        }
+    }
 
     #[test]
     fn reduced_motion_restores_static_once_and_resumes_running_wallpaper() {
@@ -598,7 +746,10 @@ mod tests {
             let phase = (RESTING_PHASE + (i as f64) / (SPIN_FRAMES as f64)).rem_euclid(1.0);
             let pixels = render_a24_frame(&pts, phase);
             assert_eq!(pixels.len(), TRAY_SIZE * TRAY_SIZE * 4);
-            assert_eq!(pixels[3], 0, "frame {i} top-left corner must stay transparent");
+            assert_eq!(
+                pixels[3], 0,
+                "frame {i} top-left corner must stay transparent"
+            );
             assert!(
                 pixels.chunks_exact(4).any(|p| p[3] >= 220),
                 "frame {i} missing opaque foreground dots"
@@ -610,7 +761,10 @@ mod tests {
                 "frame {i} contains non-white RGB pixels"
             );
             if let Some(last) = prev.as_ref() {
-                assert_ne!(last, &pixels, "frame {i} did not advance from previous frame");
+                assert_ne!(
+                    last, &pixels,
+                    "frame {i} did not advance from previous frame"
+                );
             }
             prev = Some(pixels);
         }

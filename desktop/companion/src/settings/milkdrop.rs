@@ -183,7 +183,7 @@ impl DropDraft {
             rune::TextEdit::new(self.seed().unwrap_or_default().wrapping_add(1).to_string());
     }
 
-    pub(super) fn engine(&self, silent: bool) -> Result<Engine, String> {
+    pub(crate) fn engine(&self, silent: bool) -> Result<Engine, String> {
         let number = |edit: &rune::TextEdit, label: &str| {
             edit.text
                 .trim()

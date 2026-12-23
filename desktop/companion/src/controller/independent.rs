@@ -42,8 +42,24 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub(super) fn can_update_drop(&self, profile: &ConfirmedProfile) -> bool {
-        matches!(&self.renderer, OwnedRenderer::Drop(renderer) if renderer.can_update(&self.applied, profile))
+    pub(super) fn can_update_native(&self, profile: &ConfirmedProfile) -> bool {
+        match &self.renderer {
+            OwnedRenderer::Drop(r) => r.can_update(&self.applied, profile),
+            OwnedRenderer::Pipes(r) => r.can_update(&self.applied, profile),
+            _ => false,
+        }
+    }
+    pub(super) fn update_native(
+        renderer: &mut OwnedRenderer,
+        previous: &ConfirmedProfile,
+        next: &ConfirmedProfile,
+        guard: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match renderer {
+            OwnedRenderer::Drop(r) => r.update(previous, next, guard),
+            OwnedRenderer::Pipes(r) => r.update(previous, next, guard),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 }
 
@@ -621,7 +637,7 @@ impl Controller {
                 && !confirmed
                 && !(explicit_request
                     && !c.restore
-                    && slot.is_some_and(|s| s.can_update_drop(&p.profile)))
+                    && slot.is_some_and(|s| s.can_update_native(&p.profile)))
             {
                 if from_quiet {
                     microphone = Some(p.profile.clone());
@@ -695,7 +711,7 @@ impl Controller {
         let mut replaced = BTreeMap::new();
         let mut started = Vec::new();
         let mut trials = BTreeMap::new();
-        let mut drop_trials = BTreeMap::new();
+        let mut native_trials = BTreeMap::new();
         let mut unchanged = BTreeMap::new();
         let mut waiting_for = None;
         let epoch = self.quiet.epoch;
@@ -743,7 +759,7 @@ impl Controller {
                         }
                         if !c.restore
                             && self.active.named().any(|(name, slot)| {
-                                name == &key && slot.can_update_drop(&p.profile)
+                                name == &key && slot.can_update_native(&p.profile)
                             })
                             && self.read_checked_profile(previous_intent)? != c.expected
                         {
@@ -752,25 +768,28 @@ impl Controller {
                         }
                         if !c.restore
                             && let Some(slot) = self.active.named_mut().unwrap().get_mut(&key)
-                            && let OwnedRenderer::Drop(renderer) = &mut slot.renderer
-                            && renderer.can_update(&slot.applied, &p.profile)
+                            && slot.can_update_native(&p.profile)
                         {
                             let mut guard = self.quiet.guard(&self.dir);
-                            let updated = renderer
-                                .update(&slot.applied, &p.profile, || {
+                            let updated = Slot::update_native(
+                                &mut slot.renderer,
+                                &slot.applied,
+                                &p.profile,
+                                || {
                                     guard()?;
                                     if stop.requested() || self.stop.load(Ordering::Acquire) {
                                         return Err(io::ErrorKind::Interrupted.into());
                                     }
                                     Ok(())
-                                })
-                                .is_ok();
+                                },
+                            )
+                            .is_ok();
                             drop(guard);
                             if updated {
-                                drop_trials.insert(key, p.profile);
+                                native_trials.insert(key, p.profile);
                                 continue;
                             }
-                            // An error may have followed a successful MASHUP.
+                            // An error may have followed a successful live command.
                             // Reap the partially changed child before fallback.
                             if let Some(old) = self.remove_slot(&key) {
                                 replaced.insert(key.clone(), old);
@@ -787,11 +806,21 @@ impl Controller {
                         }
                         if !confirmed
                             && p.profile.engine.audio_mode().uses_microphone()
-                            && matches!(p.profile.engine, Engine::Drop { .. })
+                            && matches!(
+                                p.profile.engine,
+                                Engine::Drop { .. } | Engine::Pipes { .. }
+                            )
                         {
+                            let title = if matches!(p.profile.engine, Engine::Drop { .. }) {
+                                "MilkDrop"
+                            } else {
+                                "3D Pipes"
+                            };
                             c.profile = p.profile;
                             needs_fresh_consent = true;
-                            return Err("MilkDrop live update failed. Confirm microphone capture to restart it.".into());
+                            return Err(format!(
+                                "{title} live update failed. Confirm microphone capture to restart it."
+                            ));
                         }
                         if let Some(old) = self.remove_slot(&key) {
                             replaced.insert(key.clone(), old);
@@ -823,7 +852,7 @@ impl Controller {
                     emit,
                     false,
                     Some(&stop),
-                    !drop_trials.is_empty(),
+                    !native_trials.is_empty(),
                     move |dir, gate| {
                         intent.publish(gate.directory())?;
                         store::save_wallpaper(dir, expected.as_ref(), &next)
@@ -876,7 +905,7 @@ impl Controller {
                         }
                         for (key, profile) in unchanged
                             .into_iter()
-                            .chain(std::mem::take(&mut drop_trials))
+                            .chain(std::mem::take(&mut native_trials))
                         {
                             if let Some(slot) = self.active.named_mut().unwrap().get_mut(&key) {
                                 slot.applied = profile;
@@ -944,27 +973,24 @@ impl Controller {
         if result.is_err() && !stopped_save && self.saved == c.expected && self.quiet.epoch == epoch
         {
             while !stop.requested() && !self.stop.load(Ordering::Acquire) {
-                let Some((key, next)) = drop_trials.pop_first() else {
+                let Some((key, next)) = native_trials.pop_first() else {
                     break;
                 };
-                let restored = if let Some(slot) = self.active.named_mut().unwrap().get_mut(&key)
-                    && let OwnedRenderer::Drop(renderer) = &mut slot.renderer
-                {
+                let restored = if let Some(slot) = self.active.named_mut().unwrap().get_mut(&key) {
                     let mut guard = self.quiet.guard(&self.dir);
-                    renderer
-                        .update(&next, &slot.applied, || {
-                            guard()?;
-                            if stop.requested() || self.stop.load(Ordering::Acquire) {
-                                return Err(io::ErrorKind::Interrupted.into());
-                            }
-                            Ok(())
-                        })
-                        .is_ok()
+                    Slot::update_native(&mut slot.renderer, &next, &slot.applied, || {
+                        guard()?;
+                        if stop.requested() || self.stop.load(Ordering::Acquire) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        Ok(())
+                    })
+                    .is_ok()
                 } else {
                     false
                 };
-                if !restored {
-                    self.remove_slot(&key);
+                if !restored && let Some(old) = self.remove_slot(&key) {
+                    replaced.insert(key, old);
                 }
             }
         }
@@ -1041,9 +1067,9 @@ impl Controller {
                 return Ok(message);
             }
         }
-        // Revocation or an uncertain save must not leave a provisional FX
+        // Revocation or an uncertain save must not leave a provisional style
         // change running under an older applied snapshot.
-        for key in drop_trials.keys() {
+        for key in native_trials.keys() {
             self.remove_slot(key);
         }
         if needs_fresh_consent

@@ -341,6 +341,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 match joints {
                     PipesJoints::Classic => 0,
                     PipesJoints::Mixed => 1,
+                    PipesJoints::Teapot => 2,
                 },
                 seed.is_some() as u8,
             ]);
@@ -669,6 +670,8 @@ mod tests {
                     AudioVisualStyle::Heat,
                     AudioVisualStyle::Aurora,
                     AudioVisualStyle::Liquid,
+                    AudioVisualStyle::Prism,
+                    AudioVisualStyle::Vortex,
                 ] {
                     for bind_audio_channel0 in [false, true] {
                         let Engine::PaperToy { audio, .. } = &mut p.engine else {
@@ -684,7 +687,27 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hashes.len(), 308);
+        assert_eq!(hashes.len(), 396);
+    }
+
+    #[test]
+    fn teapot_joints_do_not_alias_legacy_joints_in_recovery() {
+        let mut profile = crate::pipes::fixture();
+        let hashes: std::collections::HashSet<_> = [
+            PipesJoints::Classic,
+            PipesJoints::Mixed,
+            PipesJoints::Teapot,
+        ]
+        .into_iter()
+        .map(|value| {
+            let Engine::Pipes { joints, .. } = &mut profile.engine else {
+                unreachable!()
+            };
+            *joints = value;
+            identity(7, &profile)
+        })
+        .collect();
+        assert_eq!(hashes.len(), 3);
     }
 
     #[test]
