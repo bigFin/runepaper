@@ -236,6 +236,8 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 preset_duration,
                 beat_sensitivity,
                 audio,
+                bloom,
+                mirror,
             } = settings;
             h.update(&[2]);
             match preset {
@@ -301,17 +303,28 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 AudioMode::Microphone => 2,
                 AudioMode::SystemAndMicrophone => 3,
             }]);
+            if f64::from(*bloom) != 0.0 || !mirror.is_off() {
+                h.update(b"drop-fx\0");
+                h.update(&f64::from(*bloom).to_le_bytes());
+                text(&mut h, mirror.as_str());
+            }
         }
         Engine::Pipes {
             theme,
             joints,
             seed,
+            speed,
+            pipe_count,
         } => {
             h.update(&[
                 1,
                 match theme {
                     PipesTheme::Classic => 0,
                     PipesTheme::Jade => 1,
+                    PipesTheme::Everforest => 2,
+                    PipesTheme::Cyber => 3,
+                    PipesTheme::Copper => 4,
+                    PipesTheme::Mono => 5,
                 },
                 match joints {
                     PipesJoints::Classic => 0,
@@ -321,6 +334,13 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             ]);
             if let Some(seed) = seed {
                 h.update(&seed.to_le_bytes());
+            }
+            if speed.is_some() || pipe_count.is_some() {
+                h.update(b"pipes-motion\0");
+                h.update(&[u8::from(speed.is_some()), pipe_count.unwrap_or(0)]);
+                if let Some(speed) = speed {
+                    h.update(&f64::from(*speed).to_le_bytes());
+                }
             }
         }
     }
@@ -352,14 +372,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 AudioMode::Microphone => 2,
                 AudioMode::SystemAndMicrophone => 3,
             },
-            match recipe {
-                AudioRecipe::ShaderOnly => 0,
-                AudioRecipe::SoftGlow => 1,
-                AudioRecipe::PulseZoom => 2,
-                AudioRecipe::HeatShift => 3,
-                AudioRecipe::ImpactFlash => 4,
-                AudioRecipe::ShockRing => 5,
-            },
+            recipe.wire_id(),
         ]);
         Some(controls)
     } else {
@@ -388,13 +401,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 || audio_controls.bind_audio_channel0)
         {
             h.update(&[
-                match audio_controls.visual_style {
-                    AudioVisualStyle::Blend => 0,
-                    AudioVisualStyle::Pulse => 1,
-                    AudioVisualStyle::Drift => 2,
-                    AudioVisualStyle::Strobe => 3,
-                    AudioVisualStyle::Heat => 4,
-                },
+                audio_controls.visual_style.wire_id(),
                 audio_controls.bind_audio_channel0 as u8,
             ]);
         }
@@ -476,6 +483,8 @@ mod tests {
         let pipes = ConfirmedProfile {
             engine: Engine::Pipes {
                 theme: PipesTheme::Jade,
+                speed: None,
+                pipe_count: None,
                 joints: PipesJoints::Mixed,
                 seed: Some(u64::MAX),
             },
@@ -596,6 +605,8 @@ mod tests {
                     AudioVisualStyle::Drift,
                     AudioVisualStyle::Strobe,
                     AudioVisualStyle::Heat,
+                    AudioVisualStyle::Aurora,
+                    AudioVisualStyle::Liquid,
                 ] {
                     for bind_audio_channel0 in [false, true] {
                         let Engine::PaperToy { audio, .. } = &mut p.engine else {
@@ -611,7 +622,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hashes.len(), 120);
+        assert_eq!(hashes.len(), 252);
     }
 
     #[test]
@@ -703,5 +714,74 @@ mod tests {
                 crate::wire::UNSUPPORTED
             );
         }
+    }
+
+    #[test]
+    fn new_engine_recovery_golden_vectors() {
+        use store::{AudioVisualStyle, DropBlend, DropMirror};
+        let mut hashes = Vec::new();
+        for (recipe, style) in [
+            (AudioRecipe::PrismBloom, AudioVisualStyle::Aurora),
+            (AudioRecipe::BassRipple, AudioVisualStyle::Liquid),
+            (AudioRecipe::KaleidoPulse, AudioVisualStyle::Aurora),
+        ] {
+            let mut p = glsl(AudioMode::SystemPlayback);
+            let Engine::PaperToy { audio, .. } = &mut p.engine else {
+                unreachable!()
+            };
+            audio.recipe = recipe;
+            audio.controls.recipe_strength_percent = recipe.new_recipe_strength().unwrap();
+            audio.controls.visual_reactive = true;
+            audio.controls.visual_style = style;
+            p.validate().unwrap();
+            hashes.push(identity(7, &p).to_string());
+        }
+        for (blend, mirror) in [
+            (DropBlend::RadialSplit, DropMirror::Horizontal),
+            (DropBlend::BeatCrossfade, DropMirror::Vertical),
+            (DropBlend::SpiralWipe, DropMirror::Quad),
+        ] {
+            let mut p = crate::drop::fixture();
+            let Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.blend_mode = blend;
+            settings.bloom = 0.5.try_into().unwrap();
+            settings.mirror = mirror;
+            p.validate().unwrap();
+            hashes.push(identity(7, &p).to_string());
+        }
+        for theme in [
+            PipesTheme::Everforest,
+            PipesTheme::Cyber,
+            PipesTheme::Copper,
+            PipesTheme::Mono,
+        ] {
+            let mut p = modern()[3].clone();
+            p.engine = Engine::Pipes {
+                theme,
+                joints: PipesJoints::Mixed,
+                seed: Some(u64::MAX),
+                speed: Some(2.5.try_into().unwrap()),
+                pipe_count: Some(4),
+            };
+            p.validate().unwrap();
+            hashes.push(identity(7, &p).to_string());
+        }
+        assert_eq!(
+            hashes,
+            [
+                "0d1c3967a528138cc2b95382d6006817be7e594cab9e91a7e3875fc69ec0cc32",
+                "c4b4d220e24e17894eb1bb69e22dca1420711415d5fde5884998edf23bfa961b",
+                "41c6508710e65a7e64572ed6cca1ebf7eb371e9cd9dcd9a8bf2086ea4e17ddb0",
+                "c93a982d111d9d336b0ac069e9aa93fc9bbf6e446cfb9611bbef6b0287b069af",
+                "705fa4b52628ec9a414a4f8bb0f5654eb09ad1ed855bebdf21a101a81ec7c00e",
+                "e0075d8b63d99d56c2d60c5ae1d61a1d8b8c29f9ce836d37f931d38f65ad2243",
+                "3d12ab55f873d93e60c22b1e1aa9744e0ca8dc562abf9bb96aabed54849ccab9",
+                "1b87d526fe7f9595dd1bf6e2ac04ddc3ae99a0431c6ab1a293e889ecd3231945",
+                "9002b109835826044436a6d2b9e45b26aeeef34b5d989af62f3689f370f200bc",
+                "e8a25f2bf847ab116d87afd8c2c2409b3efcbb3d7136bb7b1507c0dc3954144d",
+            ]
+        );
     }
 }

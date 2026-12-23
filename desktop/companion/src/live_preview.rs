@@ -23,7 +23,7 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 const CANCEL_POLL_MS: i32 = 8;
 pub(crate) const EDIT_DEBOUNCE: Duration = Duration::from_millis(300);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Document {
     Library(PathBuf),
     Snapshot(PathBuf, papertoy_profile_store::BundleRef),
@@ -34,6 +34,42 @@ pub enum Document {
     New,
 }
 impl Document {
+    pub(super) fn is_native(&self) -> bool {
+        matches!(self, Self::Pipes(..) | Self::Drop(..))
+    }
+
+    fn native_command(&self) -> io::Result<Option<(Command, &'static [u8])>> {
+        let (bin, args, header, beat): (_, _, &[u8], _) = match self {
+            Self::Drop(bin, engine) => (
+                bin,
+                crate::drop::style(engine)?,
+                b"paperdrop-live/1 384 216 rgba8\n",
+                true,
+            ),
+            Self::Pipes(bin, engine) => (
+                bin,
+                crate::pipes::style(engine)?,
+                b"paperpipes-live/1 384 216 rgba8\n",
+                false,
+            ),
+            _ => return Ok(None),
+        };
+        let mut command = Command::new(bin);
+        crate::native::headless(&mut command);
+        command
+            .args([
+                "--preview-live",
+                "--width",
+                "384",
+                "--height",
+                "216",
+                "--fps",
+                "20",
+            ])
+            .args(beat.then_some("--test-beat"))
+            .args(args);
+        Ok(Some((command, header)))
+    }
     pub fn read(&self) -> Result<Vec<u8>, String> {
         match self {
             Self::Library(path) => crate::wire::read_library_source(path)
@@ -69,6 +105,7 @@ type Update = (Arc<Generation>, Result<Frame, String>);
 pub struct Control {
     desired: Desired,
     wake: SyncSender<()>,
+    pub(super) supports_glsl: bool,
 }
 
 impl Control {
@@ -78,6 +115,7 @@ impl Control {
             Self {
                 desired: Default::default(),
                 wake,
+                supports_glsl: true,
             },
             rx,
         )
@@ -101,6 +139,7 @@ impl Control {
                             (Mode::TestBeat { .. }, Mode::TestBeat { .. })
                         )
                 });
+                let native = document.is_native();
                 Arc::new(Generation {
                     document,
                     mode,
@@ -108,7 +147,7 @@ impl Control {
                     ready_at: Instant::now()
                         + if params_only {
                             PARAM_DEBOUNCE
-                        } else if source.is_some() {
+                        } else if source.is_some() || native {
                             EDIT_DEBOUNCE
                         } else {
                             Duration::ZERO
@@ -129,6 +168,72 @@ impl Control {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn native_streams_require_exact_header_and_complete_opaque_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (engine, name, beat) in [
+            (crate::pipes::fixture().engine, "paperpipes", false),
+            (crate::drop::fixture().engine, "paperdrop", true),
+        ] {
+            let bin = tmp.path().join(name);
+            let marker = tmp.path().join("pid");
+            let python = include_str!("controller/mock_renderer.py")
+                .lines()
+                .next()
+                .unwrap();
+            let script = |mode| {
+                format!(
+                    r#"{python}
+import os, pathlib, signal, sys
+assert sys.argv[1:8] == ['--preview-live','--width','384','--height','216','--fps','20']
+assert ('--test-beat' in sys.argv) == {beat}
+assert not any(x in sys.argv for x in ('--audio','--status-fd','--export-still-png'))
+pathlib.Path({marker:?}).write_text(str(os.getpid()))
+if {mode:?} == 'old': sys.exit(2)
+header = b'{name}-live/1 384 216 rgba8\n'
+if {mode:?} == 'bad': header = header.replace(b'384', b'383')
+os.write(1, header[:6]); os.write(1, header[6:])
+if {mode:?} == 'short': os.write(1, b'\xff' * 17); sys.exit(0)
+for red in (14, 19):
+    sys.stdout.buffer.write(bytes([red, 0, 0, 255]) * (384*216)); sys.stdout.flush()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.pause()
+"#,
+                    beat = if beat { "True" } else { "False" }
+                )
+            };
+            let doc = if beat {
+                Document::Drop(bin.clone(), engine)
+            } else {
+                Document::Pipes(bin.clone(), engine)
+            };
+            let (control, _) = Control::channel();
+            let generation = control.set(Some((doc, None, Mode::Silent))).unwrap();
+            for mode in ["old", "bad", "short", "ok"] {
+                fs::write(&bin, script(mode)).unwrap();
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+                let count = std::cell::Cell::new(0);
+                let result = stream(
+                    Path::new("unused"),
+                    &generation,
+                    || count.get() < 2,
+                    |frame| {
+                        assert_eq!(frame.pixels.len(), FRAME);
+                        assert_eq!(frame.pixels[0], [14, 19][count.get()]);
+                        assert!(frame.meter.is_none());
+                        count.set(count.get() + 1);
+                    },
+                );
+                assert_eq!(
+                    (result.is_ok(), count.get()),
+                    if mode == "ok" { (true, 2) } else { (false, 0) }
+                );
+                let pid = fs::read_to_string(&marker).unwrap();
+                assert!(!Path::new("/proc").join(pid).exists());
+            }
+        }
+    }
 
     #[test]
     fn metered_frames_are_atomic_across_partial_reads_and_draft_edits() {
@@ -352,9 +457,16 @@ impl Drop for Sandbox {
 fn stream(
     helper: &Path,
     generation: &Generation,
-    mut waiting: impl FnMut() -> bool,
-    mut frame_ready: impl FnMut(Frame),
+    waiting: impl FnMut() -> bool,
+    frame_ready: impl FnMut(Frame),
 ) -> Result<(), String> {
+    if let Some((command, header)) = generation
+        .document
+        .native_command()
+        .map_err(|e| e.to_string())?
+    {
+        return stream_command(command, header, &[], waiting, frame_ready);
+    }
     let disk_source;
     let source: &[u8] = if let Some(source) = &generation.source {
         source
@@ -364,9 +476,6 @@ fn stream(
     };
     if !crate::bundle::is_bundle(source) && source.len() > crate::validator::MAX_SOURCE {
         return Err("Source exceeds the 1 MiB live preview limit.".into());
-    }
-    if !waiting() {
-        return Ok(());
     }
     let bundle = crate::bundle::is_bundle(source);
     let mut command = Command::new(helper);
@@ -386,9 +495,22 @@ fn stream(
             METER_HEADER
         }
     };
+    command.env_clear();
+    stream_command(command, header, source, waiting, frame_ready)
+}
+
+fn stream_command(
+    mut command: Command,
+    header: &[u8],
+    source: &[u8],
+    mut waiting: impl FnMut() -> bool,
+    mut frame_ready: impl FnMut(Frame),
+) -> Result<(), String> {
+    if !waiting() {
+        return Ok(());
+    }
     let mut child = Sandbox(
         command
-            .env_clear()
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -531,20 +653,25 @@ fn stream(
 }
 
 pub fn new(
-    helper: PathBuf,
+    helper: Option<PathBuf>,
     ui: AppHandle<Settings>,
     stop: Arc<AtomicBool>,
+    alive: std::sync::mpsc::Sender<()>,
 ) -> io::Result<(Control, std::thread::JoinHandle<()>)> {
-    let (control, rx) = Control::channel();
+    let (mut control, rx) = Control::channel();
+    control.supports_glsl = helper.is_some();
     let desired = control.desired.clone();
     let worker = std::thread::Builder::new()
         .name("papertoy-live-preview".into())
-        .spawn(move || run(&helper, &ui, &stop, &desired, rx))?;
+        .spawn(move || {
+            let _alive = alive;
+            run(helper.as_deref(), &ui, &stop, &desired, rx)
+        })?;
     Ok((control, worker))
 }
 
 fn run(
-    helper: &Path,
+    helper: Option<&Path>,
     ui: &AppHandle<Settings>,
     stop: &AtomicBool,
     desired: &Desired,
@@ -598,7 +725,12 @@ fn run(
         if !current() {
             continue;
         }
-        if let Err(error) = stream(helper, &next, current, |frame| publish(Ok(frame))) {
+        if let Err(error) = stream(
+            helper.unwrap_or_else(|| Path::new("")),
+            &next,
+            current,
+            |frame| publish(Ok(frame)),
+        ) {
             publish(Err(error));
         }
     }

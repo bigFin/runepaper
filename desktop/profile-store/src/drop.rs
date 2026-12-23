@@ -60,6 +60,37 @@ pub enum DropBlend {
     Difference,
     LumaKey,
     Wipe,
+    RadialSplit,
+    BeatCrossfade,
+    SpiralWipe,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DropMirror {
+    #[default]
+    Off,
+    Horizontal,
+    Vertical,
+    Quad,
+}
+
+impl DropMirror {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+            Self::Quad => "quad",
+        }
+    }
+}
+
+fn is_zero(value: &DropNumber) -> bool {
+    value.0 == 0.0
 }
 
 /// A finite TOML number; finite values compare reflexively, including zero.
@@ -104,6 +135,13 @@ pub struct DropSettings {
     pub preset_duration: DropNumber,
     pub beat_sensitivity: DropNumber,
     pub audio: AudioMode,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub bloom: DropNumber,
+    #[serde(default, skip_serializing_if = "DropMirror::is_off")]
+    pub mirror: DropMirror,
+}
+fn zero() -> DropNumber {
+    DropNumber(0.0)
 }
 impl Default for DropSettings {
     fn default() -> Self {
@@ -120,6 +158,8 @@ impl Default for DropSettings {
             preset_duration: DropNumber(30.),
             beat_sensitivity: DropNumber(1.),
             audio: AudioMode::Off,
+            bloom: zero(),
+            mirror: DropMirror::Off,
         }
     }
 }
@@ -158,6 +198,7 @@ impl DropSettings {
             ),
             (self.saturation, 0., 2., "Saturation must be from 0 to 2."),
             (self.brightness, 0., 2., "Brightness must be from 0 to 2."),
+            (self.bloom, 0., 1., "Bloom must be from 0 to 1."),
             (
                 self.preset_duration,
                 0.001,

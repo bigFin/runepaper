@@ -161,6 +161,11 @@ impl Draft {
             },
         })
     }
+
+    pub(super) fn set_recipe_strength(&mut self, strength: u8) {
+        self.choices.recipe_strength_percent = Some(strength);
+        self.glow = TextEdit::new(strength.to_string());
+    }
 }
 
 impl Settings {
@@ -277,9 +282,18 @@ fn options<T: Copy + Eq + 'static, const N: usize>(
         let path = key.map(str::to_owned);
         buttons = buttons.child(
             choice(k, name, current == value, move |s| {
-                let choices = &mut edit(s, path.as_deref()).choices;
+                let draft = edit(s, path.as_deref());
+                let choices = &mut draft.choices;
                 let before = choices.audio;
+                let before_recipe = choices.recipe;
                 set(choices, value);
+                if before_recipe != choices.recipe
+                    && let Some(strength) =
+                        choices.recipe.and_then(AudioRecipe::new_recipe_strength)
+                {
+                    choices.recipe_strength_percent = Some(strength);
+                    draft.glow = TextEdit::new(strength.to_string());
+                }
                 let field = if choices.audio != before {
                     AudioEdit::Mode
                 } else {
@@ -388,6 +402,8 @@ fn modulation(k: &Kit, key: Option<&str>, draft: &Draft) -> El {
                     ("Drift", AudioVisualStyle::Drift),
                     ("Strobe", AudioVisualStyle::Strobe),
                     ("Heat", AudioVisualStyle::Heat),
+                    ("Aurora", AudioVisualStyle::Aurora),
+                    ("Liquid", AudioVisualStyle::Liquid),
                 ],
                 |c, v| c.visual_style = v,
             )
@@ -898,7 +914,7 @@ mod tests {
                 );
             }
         }
-        for _ in 0..16 {
+        for _ in 0..24 {
             press(&mut rt, Key::Tab);
             if rt.presented_focus_key() == Some("audio-Time response:On") {
                 break;

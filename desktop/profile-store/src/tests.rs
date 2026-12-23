@@ -19,6 +19,8 @@ fn independent_fixture() -> WallpaperProfile {
                     render: Default::default(),
                     engine: Engine::Pipes {
                         theme: PipesTheme::Jade,
+                        speed: None,
+                        pipe_count: None,
                         joints: PipesJoints::Mixed,
                         seed: Some(u64::MAX),
                     },
@@ -544,6 +546,9 @@ fn modern_audio_round_trips_without_downgrading_or_accepting_inactive_controls()
         (AudioRecipe::ImpactFlash, "impact-flash"),
         (AudioRecipe::ShockRing, "shock-ring"),
         (AudioRecipe::SoftGlow, "soft-glow"),
+        (AudioRecipe::PrismBloom, "prism-bloom"),
+        (AudioRecipe::BassRipple, "bass-ripple"),
+        (AudioRecipe::KaleidoPulse, "kaleido-pulse"),
     ] {
         for (style, style_id) in [
             (AudioVisualStyle::Blend, None),
@@ -551,6 +556,8 @@ fn modern_audio_round_trips_without_downgrading_or_accepting_inactive_controls()
             (AudioVisualStyle::Drift, Some("drift")),
             (AudioVisualStyle::Strobe, Some("strobe")),
             (AudioVisualStyle::Heat, Some("heat")),
+            (AudioVisualStyle::Aurora, Some("aurora")),
+            (AudioVisualStyle::Liquid, Some("liquid")),
         ] {
             let audio = audio(&mut p);
             audio.recipe = recipe;
@@ -1056,6 +1063,8 @@ fn pipes(seed: Option<u64>) -> ConfirmedProfile {
     ConfirmedProfile {
         engine: Engine::Pipes {
             theme: PipesTheme::Jade,
+            speed: None,
+            pipe_count: None,
             joints: PipesJoints::Mixed,
             seed,
         },
@@ -1340,6 +1349,8 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
         preset_duration: 0.001.try_into().unwrap(),
         beat_sensitivity: (f32::MAX as f64).try_into().unwrap(),
         audio: AudioMode::Microphone,
+        bloom: 0.0.try_into().unwrap(),
+        mirror: DropMirror::Off,
     };
     let profile = ConfirmedProfile {
         engine: Engine::Drop { settings },
@@ -1531,6 +1542,92 @@ fn drop_starter_basename_and_deck_b_exclusion() {
             .is_err(),
             "{invalid:?}"
         );
+    }
+}
+
+#[test]
+fn native_expansions_validate_and_keep_legacy_defaults_absent() {
+    let legacy: DropSettings = toml::from_str("preset = { kind = 'bundled' }").unwrap();
+    assert_eq!(f64::from(legacy.bloom), 0.0);
+    assert!(legacy.mirror.is_off());
+    let encoded = toml::to_string(&legacy).unwrap();
+    assert!(!encoded.contains("bloom") && !encoded.contains("mirror"));
+    for (blend, mode) in [
+        (DropBlend::Mix, "mix"),
+        (DropBlend::Add, "add"),
+        (DropBlend::Screen, "screen"),
+        (DropBlend::Multiply, "multiply"),
+        (DropBlend::Difference, "difference"),
+        (DropBlend::LumaKey, "luma-key"),
+        (DropBlend::Wipe, "wipe"),
+        (DropBlend::RadialSplit, "radial-split"),
+        (DropBlend::BeatCrossfade, "beat-crossfade"),
+        (DropBlend::SpiralWipe, "spiral-wipe"),
+    ] {
+        for mirror in [
+            DropMirror::Off,
+            DropMirror::Horizontal,
+            DropMirror::Vertical,
+            DropMirror::Quad,
+        ] {
+            let original = DropSettings {
+                blend_mode: blend,
+                mirror,
+                bloom: 0.8.try_into().unwrap(),
+                ..legacy.clone()
+            };
+            let text = toml::to_string(&original).unwrap();
+            assert!(text.contains(&format!("blend_mode = \"{mode}\"")));
+            assert_eq!(toml::from_str::<DropSettings>(&text).unwrap(), original);
+            original.validate().unwrap();
+        }
+    }
+    for invalid in [-0.01, 1.01] {
+        assert!(
+            DropSettings {
+                bloom: invalid.try_into().unwrap(),
+                ..legacy.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    let old: Engine = toml::from_str("kind = 'pipes'\ntheme = 'jade'\njoints = 'mixed'").unwrap();
+    let old_text = toml::to_string(&old).unwrap();
+    assert!(!old_text.contains("speed") && !old_text.contains("pipe_count"));
+    for theme in [
+        PipesTheme::Classic,
+        PipesTheme::Jade,
+        PipesTheme::Everforest,
+        PipesTheme::Cyber,
+        PipesTheme::Copper,
+        PipesTheme::Mono,
+    ] {
+        for (speed, pipe_count, valid) in [
+            (0.25, 1, true),
+            (4.0, 8, true),
+            (0.24, 1, false),
+            (4.01, 1, false),
+            (1.0, 0, false),
+            (1.0, 9, false),
+        ] {
+            let engine = Engine::Pipes {
+                theme,
+                joints: PipesJoints::Mixed,
+                seed: Some(7),
+                speed: Some(speed.try_into().unwrap()),
+                pipe_count: Some(pipe_count),
+            };
+            let text = toml::to_string(&engine).unwrap();
+            assert_eq!(toml::from_str::<Engine>(&text).unwrap(), engine);
+            let profile = ConfirmedProfile {
+                engine,
+                selected_output: DisplayTarget::All,
+                render: Default::default(),
+                overrides: Default::default(),
+            };
+            assert_eq!(profile.validate().is_ok(), valid);
+        }
     }
 }
 

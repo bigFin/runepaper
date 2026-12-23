@@ -11,6 +11,7 @@ python3 tests/desktop-package.py --package "$desktop" \
 python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
 python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" "$new_trace_dir"
 python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
+python3 tests/community-shaders.py "$desktop/libexec/validate-glsl" --evidence "$new_shader_evidence_dir"
 ```
 
 The desktop fixture uses a temporary Nix profile, private Sway and D-Bus,
@@ -57,6 +58,11 @@ open. `--auto-backend {gpu,software}` checks the actual Mesa backend; a bound
 render node and a valid frame alone do not prove hardware rendering. Use
 `strace` for isolation independently of the frame checks.
 
+The Community check validates all offline shaders and saves silent, Test beat,
+21:9 landscape, and 9:21 portrait frames of the audio-reactive additions. It
+compares the same shader time in both live modes to separate the audio response
+from ordinary animation.
+
 The Nix desktop build runs the companion's locked Rust tests. Run the separate
 profile-store lock with `cargo test --locked --manifest-path
 desktop/profile-store/Cargo.toml`. `tests/home-manager.nix` takes a
@@ -77,8 +83,9 @@ outputs, and checks that updating one assignment does not replace its peer's
 renderer. Pause, Resume, Quiet, and Quit cover both children. Audio, CAS failure,
 mixed engines, and connector removal/reconnect also have mock-renderer tests.
 
-To verify the optional external engine, build `paperpipes` independently and
-pass its launcher to the private Sway fixture:
+To verify the optional external engine, build `paperpipes` independently at
+`2b576dd` or a newer revision with live previews, then pass its launcher to
+the private Sway fixture:
 
 ```sh
 pipes=$(nix build --no-link --print-out-paths /path/to/paperpipes#default)
@@ -86,12 +93,14 @@ python3 tests/pipes-package.py --package "$desktop" --renderer "$renderer" \
   --pipes "$pipes/bin/paperpipes" --evidence "$new_pipes_evidence_dir"
 ```
 
-This checks the silent PNG preview, both live renderer handoffs, child cleanup
-on Quit (including a stalled still export), and read-only opening of a saved
-Pipes profile when discovery is disabled despite an executable on `PATH`.
+This checks animated previews, theme and motion edits, both wallpaper handoffs,
+child cleanup on Hide, tab switch, and Quit (including a stalled stream), and
+read-only opening when discovery is disabled. Pass `--older-pipes` with a
+pre-stream executable to verify its still fallback.
 
-To verify MilkDrop, build paperdrop independently at `b90cbd1` (the 12-starter
-catalog). The same fixture can also check handoffs to and from 3D Pipes; omit
+To verify MilkDrop, build paperdrop independently at `14577ae` or a newer
+revision that supports the live preview protocol. The fixture can also check
+handoffs to and from 3D Pipes; omit
 `--pipes` to skip those two handoffs.
 
 ```sh
@@ -102,8 +111,9 @@ python3 tests/drop-package.py --package "$desktop" --renderer "$renderer" \
 ```
 
 The fixture observes the private PipeWire graph through preview and silent
-playback. It clicks through both bundled decks and New Mashup, checks the new
-silent previews, and verifies the rendered wallpaper and saved profile after
-Apply. It also checks animation on a separate output, Quit with a live
-wallpaper and a deliberately stalled still export, and that an absent executable
-or an empty `RUNEPAPER_DROP_ENGINE` leaves the saved profile untouched.
+playback. It exercises both bundled decks, a Mashup reroll and `.milk` export,
+the new blend modes, bloom and mirror, and checks the animated preview and saved
+profile. It also checks Quit with a live wallpaper and a deliberately stalled
+still export and verifies that disabling engine discovery doesn't write the
+saved profile. Pass `--older-drop` with a pre-stream executable to verify its
+still fallback.

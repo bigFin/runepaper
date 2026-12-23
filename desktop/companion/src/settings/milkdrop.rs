@@ -1,10 +1,16 @@
 use super::*;
-use papertoy_profile_store::{DropNumber, DropPreset, DropSettings};
+use papertoy_profile_store::{DropMirror, DropNumber, DropPreset, DropSettings};
 
 const AUDIO: [AudioMode; 3] = [
     AudioMode::Off,
     AudioMode::SystemPlayback,
     AudioMode::Microphone,
+];
+const MIRRORS: [DropMirror; 4] = [
+    DropMirror::Off,
+    DropMirror::Horizontal,
+    DropMirror::Vertical,
+    DropMirror::Quad,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +52,8 @@ pub(crate) struct DropDraft {
     hue: rune::TextEdit,
     saturation: rune::TextEdit,
     brightness: rune::TextEdit,
+    bloom: rune::TextEdit,
+    mirror: usize,
     duration: rune::TextEdit,
     beat: rune::TextEdit,
     rate: rune::TextEdit,
@@ -127,6 +135,8 @@ impl DropDraft {
             hue: number(settings.hue_shift),
             saturation: number(settings.saturation),
             brightness: number(settings.brightness),
+            bloom: number(settings.bloom),
+            mirror: MIRRORS.iter().position(|&mode| mode == settings.mirror)?,
             duration: number(settings.preset_duration),
             beat: number(settings.beat_sensitivity),
             rate: rune::TextEdit::new(
@@ -209,6 +219,8 @@ impl DropDraft {
             hue_shift: number(&self.hue, "hue")?,
             saturation: number(&self.saturation, "saturation")?,
             brightness: number(&self.brightness, "brightness")?,
+            bloom: number(&self.bloom, "bloom")?,
+            mirror: MIRRORS[self.mirror],
             preset_duration: number(&self.duration, "preset duration")?,
             beat_sensitivity: number(&self.beat, "beat sensitivity")?,
             audio: if silent { AudioMode::Off } else { self.audio() },
@@ -321,7 +333,7 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
     let controls = match d.preset {
         PresetMode::All => None,
         PresetMode::Starter => Some(starters(s, k, false)),
-        PresetMode::Mashup => Some(mashup_controls(d, k)),
+        PresetMode::Mashup => Some(mashup_controls(s, k)),
         PresetMode::File | PresetMode::Folder => Some(field(
             k,
             &d.path,
@@ -341,7 +353,8 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
         .children(controls)
 }
 
-fn mashup_controls(d: &DropDraft, k: &Kit) -> El {
+fn mashup_controls(s: &Settings, k: &Kit) -> El {
+    let d = &s.drop_draft;
     col()
         .gap(space::S2)
         .child(caption(
@@ -358,12 +371,30 @@ fn mashup_controls(d: &DropDraft, k: &Kit) -> El {
             true,
         ))
         .child(
-            Button::new("New Mashup")
-                .variant(ButtonVariant::Contrast)
-                .on_press(new_mashup)
-                .build(k)
-                .key("drop-new-mashup")
-                .press_on_return(),
+            row()
+                .gap(space::S2)
+                .flex_wrap()
+                .child(
+                    Button::new("New Mashup")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(new_mashup)
+                        .build(k)
+                        .key("drop-new-mashup")
+                        .press_on_return(),
+                )
+                .child(
+                    Button::new("Export .milk")
+                        .help("Save this preset in the profile's mashups folder")
+                        .disabled(d.seed().is_none() || s.mashup_export_pending)
+                        .on_press(export_mashup)
+                        .build(k)
+                        .key("drop-export-mashup")
+                        .press_on_return(),
+                ),
+        )
+        .children(
+            (!s.mashup_export_notice.is_empty())
+                .then(|| caption(k, &s.mashup_export_notice).live_region(LiveRegion::Polite)),
         )
         .child(field(
             k,
@@ -374,6 +405,32 @@ fn mashup_controls(d: &DropDraft, k: &Kit) -> El {
             |s| &mut s.drop_draft.mashup_dir,
             true,
         ))
+}
+
+fn export_mashup(s: &mut Settings) {
+    let (Some(bin), Some(seed), Some(worker)) =
+        (s.drop_renderer.clone(), s.drop_draft.seed(), &s.validator)
+    else {
+        return;
+    };
+    if s.mashup_export_pending || s.drop_draft.preset != PresetMode::Mashup {
+        return;
+    }
+    let request = crate::drop::MashupExport {
+        bin,
+        seed,
+        profile: s.profile_dir.clone(),
+        source: (!s.drop_draft.mashup_dir.text.is_empty())
+            .then(|| s.drop_draft.mashup_dir.text.clone()),
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    s.mashup_export_pending = worker.try_send(Request::ExportMashup(request)).is_ok();
+    s.mashup_export_notice = if s.mashup_export_pending {
+        "Exporting mashup…"
+    } else {
+        "Export worker is busy. Try again shortly."
+    }
+    .into();
 }
 
 fn deck_b_card(s: &Settings, k: &Kit) -> El {
@@ -501,6 +558,34 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_drafts_restore_every_blend_and_mirror_with_bloom() {
+        for blend in crate::drop::BLENDS {
+            for mirror in MIRRORS {
+                let mut profile = crate::drop::fixture();
+                let Engine::Drop { settings } = &mut profile.engine else {
+                    unreachable!()
+                };
+                settings.blend_mode = blend;
+                settings.mirror = mirror;
+                settings.bloom = 0.62.try_into().unwrap();
+                let draft = DropDraft::from_profile(profile.clone()).unwrap();
+                assert_eq!(draft.profile().unwrap(), profile);
+                let args = crate::drop::style(&draft.engine(true).unwrap()).unwrap();
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--blend-mode", crate::drop::blend_name(blend)])
+                );
+                assert!(args.windows(2).any(|pair| pair == ["--bloom", "0.62"]));
+                assert_eq!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--mirror", mirror.as_str()]),
+                    !mirror.is_off()
+                );
+            }
+        }
+    }
     use std::{
         fs,
         path::Path,
@@ -924,6 +1009,9 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                 "Difference",
                 "Luma-key",
                 "Wipe",
+                "Radial Split",
+                "Beat Crossfade",
+                "Spiral Wipe",
             ],
             d.blend,
             |s, i| {
@@ -955,7 +1043,19 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                 edited(s, true);
             },
         ));
-    let grade = section_card(k, "Color Grade & Timing")
+    let grade = section_card(k, "Post-FX / Color Grade")
+        .child(caption(k, "Mirror"))
+        .child(choices(
+            k,
+            "Mirror",
+            "drop-mirror",
+            &["Off", "Horizontal", "Vertical", "Quad"],
+            d.mirror,
+            |s, i| {
+                s.drop_draft.mirror = i;
+                edited(s, true);
+            },
+        ))
         .child(
             row()
                 .gap(space::S2)
@@ -980,6 +1080,18 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                         "0 to 2",
                         "drop-saturation",
                         |s| &mut s.drop_draft.saturation,
+                        true,
+                    )
+                    .w(128.),
+                )
+                .child(
+                    field(
+                        k,
+                        &d.bloom,
+                        "Bloom (0–1)",
+                        "0 to 1",
+                        "drop-bloom",
+                        |s| &mut s.drop_draft.bloom,
                         true,
                     )
                     .w(128.),

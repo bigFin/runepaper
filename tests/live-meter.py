@@ -16,8 +16,10 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -91,8 +93,51 @@ def fold(d, label):
     receipt(d, label, control='Shader & Audio', click=point)
 
 
+def expanded_recipe_protocol(d):
+    helper = d.args.package / 'libexec/validate-glsl'
+    header = b'papertoy-live/2 384 216 rgba8 meter8\n'
+    source = b'void mainImage(out vec4 c, in vec2 p) {c=vec4(p.x/iResolution.x,p.y/iResolution.y,.4,1.);}'
+    exec_env = {**d.env, **F['renderer_env'](d)}
+    for label, style, recipe, strength in [('prism-bloom', 5, 6, 65),
+                                           ('bass-ripple', 6, 7, 65),
+                                           ('kaleido-pulse', 5, 8, 60)]:
+        params = struct.pack('>6B2H2B', 1, 100, 2, style, recipe, strength, 100, 100, 0, 0)
+        with (d.logs / f'{label}-protocol.log').open('wb') as log, subprocess.Popen(
+            [helper, '--preview-live-glsl', '--preview-test-beat', params.hex(), '--preview-meter'],
+            env=exec_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
+        ) as proc:
+            def read(size):
+                result = bytearray()
+                while len(result) < size:
+                    left = deadline - time.monotonic()
+                    require(left > 0 and select.select([proc.stdout], [], [], left)[0], f'{label}: timed out')
+                    chunk = os.read(proc.stdout.fileno(), size - len(result))
+                    require(chunk, f'{label}: ended before a complete frame')
+                    result.extend(chunk)
+                return bytes(result)
+
+            try:
+                deadline = time.monotonic() + 15
+                proc.stdin.write(source)
+                proc.stdin.close()
+                require(read(len(header)) == header, f'{label}: incorrect preview protocol')
+                meter = read(8)
+                frame = read(384 * 216 * 4)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        require(meter[7] == 255 and max(meter[:7]) > 0 and set(frame[3::4]) == {255}, label)
+        receipt(d, f'{label} accepted by the packaged renderer', params=params.hex(),
+                meter=meter.hex(), frame_sha256=hashlib.sha256(frame).hexdigest())
+
+
 def test(d, stack):
     F['start'](d, stack)
+    expanded_recipe_protocol(d)
     A['private_audio'](d, stack, virtual_sources=True)
     stack.enter_context(d.process('graph', 'stdbuf', '-oL', 'pw-mon', '-N', '-a', '-p'))
     graph_log = d.logs / 'graph.log'

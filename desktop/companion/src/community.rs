@@ -3,12 +3,12 @@
 use crate::{
     Settings,
     catalog::Command,
-    editor,
+    editor, favorites,
     live_preview::Document,
-    settings::{Page, Workspace},
+    settings::{Page, Workspace, favorite_button, favorites_filter, shuffle_button},
     validator::Request,
 };
-use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
+use rune::{El, LiveRegion, ScrollSpec, TextEdit, Tx, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::sync::{
     Arc,
@@ -71,6 +71,69 @@ static CATALOG: &[Shader] = &[
         tags: &["water", "ocean", "flow"],
         source: include_str!("../community/TideCaustics.glsl"),
     },
+    Shader {
+        id: "EverforestMist",
+        title: "Everforest Mist",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Golden fireflies drift through fog and rows of dark pines.",
+        tags: &["forest", "mist", "audio reactive"],
+        source: include_str!("../community/EverforestMist.glsl"),
+    },
+    Shader {
+        id: "LiquidObsidian",
+        title: "Liquid Obsidian",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Kick drums send iridescent ripples through a glossy dark alloy.",
+        tags: &["metal", "ferrofluid", "audio reactive"],
+        source: include_str!("../community/LiquidObsidian.glsl"),
+    },
+    Shader {
+        id: "SynthGridHorizon",
+        title: "Synth Grid Horizon",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "A neon grid runs toward a striped sunset behind jagged mountain ridges.",
+        tags: &["synthwave", "sunset", "audio reactive"],
+        source: include_str!("../community/SynthGridHorizon.glsl"),
+    },
+    Shader {
+        id: "BioluminescentReef",
+        title: "Bioluminescent Reef",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Translucent jellyfish weave glowing filaments through drifting plankton.",
+        tags: &["ocean", "jellyfish", "audio reactive"],
+        source: include_str!("../community/BioluminescentReef.glsl"),
+    },
+    Shader {
+        id: "SacredGeometry",
+        title: "Sacred Geometry",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Engraved golden rings and petals turn like a celestial clock.",
+        tags: &["geometry", "mandala", "audio reactive"],
+        source: include_str!("../community/SacredGeometry.glsl"),
+    },
+    Shader {
+        id: "PrismCaustics",
+        title: "Prism Caustics",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Refracted light draws shifting spectral seams across the seabed.",
+        tags: &["water", "refraction", "audio reactive"],
+        source: include_str!("../community/PrismCaustics.glsl"),
+    },
+    Shader {
+        id: "VelvetAurora",
+        title: "Velvet Aurora",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Folded aurora curtains glow over a quiet, cold starfield.",
+        tags: &["aurora", "starfield", "audio reactive"],
+        source: include_str!("../community/VelvetAurora.glsl"),
+    },
 ];
 
 fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
@@ -92,6 +155,7 @@ struct PendingApply {
 #[derive(Default)]
 pub struct Browser {
     query: TextEdit,
+    favorites_only: bool,
     selected: Option<&'static Shader>,
     pending: Option<PendingApply>,
     notice: String,
@@ -124,6 +188,31 @@ fn select(s: &mut Settings, shader: &'static Shader) {
     s.community.leave();
     s.community.selected = Some(shader);
     s.request_preview();
+}
+
+fn visible(s: &Settings) -> impl Iterator<Item = &'static Shader> + '_ {
+    search(&s.community.query.text).filter(|shader| {
+        !s.community.favorites_only || s.favorites.contains(&favorites::community(shader.id))
+    })
+}
+
+fn update_filter(s: &mut Settings, tx: &mut Tx) {
+    if s.community
+        .selected
+        .is_some_and(|current| !visible(s).any(|shader| shader.id == current.id))
+    {
+        s.community.leave();
+        s.sync_live_preview();
+    }
+    tx.scroll_to_y("community-list", 0.);
+}
+
+fn shuffle(s: &mut Settings, tx: &mut Tx) {
+    let current = s.community.selected.map(|shader| shader.id);
+    if let Some(shader) = favorites::shuffle(visible(s), |shader| Some(shader.id) == current) {
+        select(s, shader);
+        tx.scroll_into_view_in("community-list", format!("community-{}", shader.id));
+    }
 }
 
 fn apply(s: &mut Settings) {
@@ -210,26 +299,47 @@ fn save(s: &mut Settings, apply: bool) {
 pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
     let b = &s.community;
     let note = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let mut list = col().min_w(0.).gap(space::S1).child(
-        TextInput::new(&b.query)
-            .label("Search Community")
-            .placeholder("Search Community…")
-            .on_edit(|s: &mut Settings| &mut s.community.query)
-            .on_change(|s: &mut Settings, _| {
-                if s.community.selected.is_some_and(|selected| {
-                    !search(&s.community.query.text).any(|item| item.id == selected.id)
-                }) {
-                    s.community.leave();
-                    s.sync_live_preview();
-                }
-            })
-            .build(k)
-            .key("community-search")
-            .w_full(),
-    );
-    let mut shaders = search(&b.query.text).peekable();
+    let current = b.selected.map(|shader| shader.id);
+    let toolbar = row()
+        .items_center()
+        .gap(space::S1)
+        .child(
+            TextInput::new(&b.query)
+                .label("Search Community")
+                .placeholder("Search Community…")
+                .on_edit(|s: &mut Settings| &mut s.community.query)
+                .on_change(update_filter)
+                .build(k)
+                .key("community-search")
+                .grow(1.)
+                .min_w(0.),
+        )
+        .child(
+            favorites_filter(b.favorites_only)
+                .on_press_tx(|s: &mut Settings, tx| {
+                    s.community.favorites_only = !s.community.favorites_only;
+                    update_filter(s, tx);
+                })
+                .build(k)
+                .key("community-favorites")
+                .press_on_return(),
+        )
+        .child(
+            shuffle_button(!visible(s).any(|shader| Some(shader.id) != current))
+                .on_press_tx(shuffle)
+                .build(k)
+                .key("community-shuffle")
+                .press_on_return(),
+        );
+    let mut list = col().min_w(0.).gap(space::S1);
+    let mut shaders = visible(s).peekable();
     if shaders.peek().is_none() {
-        list = list.child(note("No matching shaders.").live_region(LiveRegion::Polite));
+        let empty = if b.favorites_only {
+            "No matching favorites."
+        } else {
+            "No matching shaders."
+        };
+        list = list.child(note(empty).live_region(LiveRegion::Polite));
     }
     for shader in shaders {
         list = list.child(
@@ -243,14 +353,31 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
                 .press_on_return(),
         );
     }
+    let list = col()
+        .key("community-list")
+        .max_h(if wide { 380. } else { 220. })
+        .scroll(ScrollSpec::default())
+        .child(list.w_full());
     let mut detail = col().min_w(0.).gap(space::S2);
     if let Some(shader) = b.selected {
         detail = detail
             .child(
-                text(shader.title)
-                    .role("heading")
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_base),
+                row()
+                    .items_center()
+                    .gap(space::S2)
+                    .child(
+                        text(shader.title)
+                            .role("heading")
+                            .font(k.ty.body_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(favorite_button(
+                        s,
+                        k,
+                        favorites::community(shader.id),
+                        "community-star",
+                        update_filter,
+                    )),
             )
             .child(note(&format!("{} · {}", shader.author, shader.license)))
             .child(note(shader.description))
@@ -310,6 +437,11 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
         .w_full()
         .gap(space::S2)
         .child(note("Offline collection · No API key required."))
+        .child(toolbar.w_full().max_w(440.))
+        .children(
+            (!s.favorites_notice.is_empty())
+                .then(|| note(&s.favorites_notice).live_region(LiveRegion::Polite)),
+        )
         .child(if wide {
             row()
                 .items_start()
@@ -343,10 +475,18 @@ mod tests {
                 "JadeRibbons",
                 "RuneDodeca",
                 "SolarisRings",
-                "TideCaustics"
+                "TideCaustics",
+                "EverforestMist",
+                "LiquidObsidian",
+                "SynthGridHorizon",
+                "BioluminescentReef",
+                "SacredGeometry",
+                "PrismCaustics",
+                "VelvetAurora",
             ]
         );
         assert_eq!(ids("  RUNEPAPER "), ids(""));
+        assert_eq!(ids("audio reactive"), ids("")[5..]);
         assert_eq!(ids("jAdE RiB"), ["JadeRibbons"]);
         assert_eq!(ids("pArAlLaX"), ["DriftField"]);
         assert_eq!(ids("tilted axes"), ["SolarisRings"]);
@@ -420,6 +560,62 @@ mod tests {
         assert_eq!(rt.state.workspace, Workspace::Local);
         assert_eq!(rt.state.draft, Some("local.glsl".into()));
         assert!(rt.state.playback == Playback::Running && jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn favorites_search_and_shuffle_use_visible_entries_without_applying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (worker, jobs) = sync_channel(1);
+        let (live, _) = crate::live_preview::Control::channel();
+        let mut s = Settings {
+            profile_dir: tmp.path().join("profile"),
+            library: tmp.path().join("local"),
+            worker: Some(worker),
+            window_open: true,
+            live_preview: Some(live),
+            ..Default::default()
+        };
+        s.switch_workspace(Workspace::Community);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::settings::view,
+            (900., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        let click = |rt: &mut rune::Runtime<Settings>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        };
+        for id in ["community-DriftField", "community-JadeRibbons"] {
+            click(&mut rt, id);
+            click(&mut rt, "community-star");
+        }
+        click(&mut rt, "community-favorites");
+        let ids = |s: &Settings| visible(s).map(|shader| shader.id).collect::<Vec<_>>();
+        assert_eq!(ids(&rt.state), ["DriftField", "JadeRibbons"]);
+        click(&mut rt, "community-shuffle");
+        assert_eq!(
+            rt.state.live_generation.as_ref().unwrap().document,
+            Document::Community("DriftField")
+        );
+        click(&mut rt, "community-shuffle");
+        assert_eq!(
+            rt.state.live_generation.as_ref().unwrap().document,
+            Document::Community("JadeRibbons")
+        );
+        click(&mut rt, "community-star");
+        assert_eq!(ids(&rt.state), ["DriftField"]);
+        assert!(rt.state.community.selected.is_none());
+        click(&mut rt, "community-search");
+        rt.paste("teal");
+        rt.frame(0.);
+        assert!(ids(&rt.state).is_empty());
+        click(&mut rt, "community-favorites");
+        assert_eq!(ids(&rt.state), ["JadeRibbons"]);
+        assert!(!rt.state.library.exists() && jobs.try_recv().is_err());
     }
 
     #[test]

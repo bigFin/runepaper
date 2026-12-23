@@ -11,13 +11,16 @@ pub const MODES: [(&str, AudioMode); 4] = [
     ("Microphone", AudioMode::Microphone),
     ("System + Microphone", AudioMode::SystemAndMicrophone),
 ];
-pub const RECIPES: [(&str, AudioRecipe); 6] = [
+pub const RECIPES: [(&str, AudioRecipe); 9] = [
     ("Shader only", AudioRecipe::ShaderOnly),
     ("Soft Glow", AudioRecipe::SoftGlow),
     ("Pulse Zoom", AudioRecipe::PulseZoom),
     ("Heat Shift", AudioRecipe::HeatShift),
     ("Impact Flash", AudioRecipe::ImpactFlash),
     ("Shock Ring", AudioRecipe::ShockRing),
+    ("Prism Bloom", AudioRecipe::PrismBloom),
+    ("Bass Ripple", AudioRecipe::BassRipple),
+    ("Kaleido Pulse", AudioRecipe::KaleidoPulse),
 ];
 pub fn label(mode: AudioMode) -> &'static str {
     MODES.into_iter().find(|(_, m)| *m == mode).unwrap().0
@@ -77,6 +80,12 @@ pub fn resolve(global: Global, item: Override) -> (AudioMode, AudioRecipe, Audio
     }
     let recipe = item.recipe.unwrap_or(global.recipe);
     let mut controls = item.merge(global.controls);
+    if recipe != global.recipe
+        && item.recipe_strength_percent.is_none()
+        && let Some(strength) = recipe.new_recipe_strength()
+    {
+        controls.recipe_strength_percent = strength;
+    }
     if recipe == AudioRecipe::ShaderOnly {
         controls.recipe_strength_percent = defaults.recipe_strength_percent;
     }

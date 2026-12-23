@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 pipes = runpy.run_path(str(Path(__file__).with_name('pipes-package.py')))
@@ -35,14 +36,8 @@ def settings_window(d, owner):
 
 
 def child_of(owner, bin_, live_flag=None):
-    executables = {bin_, bin_.with_name(f'.{bin_.name}-wrapped')}
-    for pid in package['direct'](owner):
-        proc = Path('/proc', str(pid))
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-            exe = (proc / 'exe').resolve(strict=True)
-            args = list(map(os.fsdecode, (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')))
-            if exe in executables and (live_flag is None or live_flag in args):
-                return pid, exe, args
+    return next((row for row in pipes['engine_children'](owner, bin_)
+                 if live_flag is None or live_flag in row[2]), None)
 
 
 def gone(pid):
@@ -120,21 +115,31 @@ def browse_and_mashup(d, cli, extra, bare):
 
     def entries():
         if journal.exists():
-            return [json.loads(line) for line in journal.read_text().splitlines()]
+            return [json.loads(line) for line in journal.read_text().splitlines(keepends=True)
+                    if line.endswith('\n')]
         return []
 
-    def preview(label, since, expected):
+    def preview(label, since, expected, flags=None):
         def launched():
-            return next((row for row in entries()[since:] if '--export-still-png' in row['argv']), None)
-        row = until('new paperdrop still export: ' + label, launched)
+            owned = {row[0] for row in pipes['headless_previews'](owner.pid, d.args.drop)}
+            return next((row for row in entries()[since:] if '--preview-live' in row['argv']
+                         and preset_sources(row['argv']) == expected and row['pid'] in owned
+                         and all(flag in row['argv'] and row['argv'][row['argv'].index(flag) + 1] == value
+                                 for flag, value in (flags or {}).items())), None)
+        row = until('new paperdrop live preview: ' + label, launched)
         args = row['argv']
         require(preset_sources(args) == expected, f'wrong preset flags: {args}, wanted {expected}')
         require(not row['displays'] and '--test-beat' in args and
                 not {'--audio', '--audio-source', '--status-fd'}.intersection(args), str(row))
-        S['status'](d, label + '-preview-ready', 'Preview ready')
-        path = Path(args[args.index('--export-still-png') + 1])
-        require(gone(row['pid']) and not path.parent.exists(), f'still export leaked: {row}')
-        receipt(d, label + '-silent-test-beat', **row)
+        require(all(flag in args for flag in ('--width', '--height', '--fps')) and
+                not {'--output', '--export-still-png'}.intersection(args), str(row))
+        assert_current(label, row['pid'])
+        receipt(d, label + '-live-test-beat', **row)
+        return row['pid']
+
+    def assert_current(label, active):
+        known = [row['pid'] for row in entries() if '--preview-live' in row['argv']]
+        pipes['assert_active_preview'](d, label, owner.pid, d.args.drop, active, known)
 
     profile = d.root / 'starter-browser-profile'
     saved = profile / 'launcher.toml'
@@ -143,15 +148,15 @@ def browse_and_mashup(d, cli, extra, bare):
         settings_window(d, owner)
         push(d, 'open-starter-browser', 'MilkDrop')
         preview('all-starters', 0, {})
+        pipes['preview_animation'](d, 'drop-live-settings-frames')
         require(sum(row['argv'] == ['--list-bundled-presets'] for row in entries()) == 1,
                 'Settings did not discover the bundled catalog once')
         package['scroll_details'](d, 12)
-        S['status'](d, 'milkdrop-color-and-timing-card', 'Color Grade & Timing')
         S['status'](d, 'milkdrop-all-displays-control', 'All Displays')
         S['status'](d, 'milkdrop-per-monitor-control', 'Per Monitor')
         S['status'](d, 'milkdrop-fps-cap', 'FPS cap')
         package['scroll_details'](d, -12)
-        S['status'](d, 'milkdrop-preview-visible-again', 'Preview ready')
+        pipes['preview_animation'](d, 'drop-preview-visible-again')
 
         push(d, 'choose-starter-deck-b', 'Starter')
         since = len(entries())
@@ -163,10 +168,11 @@ def browse_and_mashup(d, cli, extra, bare):
         since = len(entries())
         push(d, 'pick-aurora-warp-deck-a', 'Aurora Warp')
         dual = {'--bundled-preset': aurora, **deck_b}
-        preview('two-bundled-decks', since, dual)
-        require(not saved.exists() and not child_of(owner.pid, d.args.drop),
+        dual_preview = preview('two-bundled-decks', since, dual)
+        require(not saved.exists() and not child_of(owner.pid, d.args.drop, '--status-fd'),
                 'browsing started a wallpaper or wrote the profile')
         F['pixels'](d, 'bare-while-browsing', F['PEER'], bare)
+        assert_current('before applying MilkDrop', dual_preview)
         push(d, 'apply-two-bundled-decks', 'Apply wallpaper')
         first = confirm_drop(d, owner.pid, saved, 1, 'two-bundled-decks',
                              {'kind': 'bundled-preset', 'name': aurora}, lotus, dual)
@@ -179,14 +185,37 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'new-mashup', 'New Mashup')
         mashup = {'--mashup-seed': '1', **deck_b}
         preview('rerolled-mashup', since, mashup)
+        push(d, 'export-mashup', 'Export .milk')
+        out = profile / 'mashups/mashup-1.milk'
+        exported = until('exported mashup is a preset', lambda: out.read_bytes() if out.is_file() else None)
+        require(b'[preset00]' in exported and len(exported) > 200, 'empty or invalid .milk export')
+        # Move away from the export button so its hover help does not cover the notice.
+        F['wire'](d, 5, 1, 0, 30, 70, 1920, 800)
+        F['wire'](d, 5, 4)
+        S['status'](d, 'export-mashup-status', 'Exported mashup-1.milk')
+        (d.logs / out.name).write_bytes(exported)
+
+        package['scroll_details'](d, 2)
+        for display, expected in [('Radial Split', 'radial-split'), ('Beat Crossfade', 'beat-crossfade'),
+                                  ('Spiral Wipe', 'spiral-wipe')]:
+            since = len(entries())
+            push(d, f'drop-blend-{expected}', display)
+            preview(expected, since, mashup, {'--blend-mode': expected})
+        package['scroll_details'](d, 3)
+        push(d, 'mirror-quad', 'Quad')
+        pipes['type_field_below'](d, 'bloom-field', 'Bloom', '0.6')
+        preview('bloom and mirror flags', 0, mashup, {'--bloom': '0.6', '--mirror': 'quad'})
         require(saved.read_bytes() == prior and not gone(first),
                 'reroll changed the confirmed wallpaper before Apply')
         push(d, 'apply-rerolled-mashup', 'Apply wallpaper')
         second = confirm_drop(d, owner.pid, saved, 2, 'rerolled-mashup',
                               {'kind': 'mashup', 'seed': '1'}, lotus, mashup)
+        fx = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
+        require((fx['blend_mode'], fx['mirror'], fx['bloom']) == ('spiral-wipe', 'quad', 0.6), str(fx))
         require(gone(first), 'the old dual-deck renderer survived Apply')
         push(d, 'quit-starter-browser', 'Quit Papertoy Desktop')
         require(owner.wait(timeout=5) == 0 and gone(second), 'Quit left the mashup running')
+        assert_current('Quit in the Mashup browser', None)
         F['pixels'](d, 'bare-after-browser-quit', F['PEER'], bare)
         return [owner.pid, first, second, *(row['pid'] for row in entries())]
 
@@ -208,13 +237,18 @@ def stalled_quit(d, cli, extra, bare):
     marker = d.root / 'stalled-preview.txt'
     stall = d.root / 'stall-paperdrop-preview-now'
     stub = d.root / 'stall-paperdrop-preview'
+    old = str(d.args.older_drop or d.args.drop)
+    reject_live = (f'    os.execv({old!r}, [{old!r}, *args])\n' if d.args.older_drop else '    sys.exit(2)\n')
     stub.write_text(f'#!{sys.executable}\n'
                     'import os, pathlib, signal, sys\n'
                     'args = sys.argv[1:]\n'
                     'if args == ["--list-bundled-presets"]: sys.exit(2)\n'  # Older CLI behavior.
+                    'if "--preview-live" in args:\n' + reject_live +
                     'if "--status-fd" in args: args += ["--fps", "15"]\n'
-                    f'if "--status-fd" in args or not pathlib.Path({str(stall)!r}).exists():\n'
+                    f'if "--status-fd" in args:\n'
                     f'    os.execv({str(d.args.drop)!r}, [{str(d.args.drop)!r}, *args])\n'
+                    f'if not pathlib.Path({str(stall)!r}).exists():\n'
+                    f'    os.execv({old!r}, [{old!r}, *args])\n'
                     'assert "--export-still-png" in args and "--test-beat" in args\n'
                     'assert all(x not in args for x in ("--audio", "--audio-source"))\n'
                     'assert all(e not in os.environ for e in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"))\n'
@@ -229,6 +263,8 @@ def stalled_quit(d, cli, extra, bare):
                    '--profile-dir', profile, extra=extra, service=False) as owner:
         settings_window(d, owner)
         push(d, 'select-live-before-stall', 'MilkDrop')
+        S['status'](d, 'older-drop-fallback-ready', 'Preview ready')
+        receipt(d, 'legacy PaperDrop PNG fallback', engine=old, controller=owner.pid)
         push(d, 'choose-pick-starter-with-older-cli', 'Pick Starter')
         S['status'](d, 'older-cli-starter-list-fallback', 'No starter list available')
         push(d, 'return-to-all-starters-with-older-cli', 'All Starters')
@@ -259,6 +295,54 @@ def stalled_quit(d, cli, extra, bare):
         receipt(d, 'stalled export and real live renderer reaped before Quit finished',
                 controller=owner.pid, preview=child, live=live, png=str(png))
         return [owner.pid, child, live]
+
+
+def stalled_mashup_quit(d, cli, extra):
+    marker = d.root / 'stalled-mashup.json'
+    stub = d.root / 'stall-mashup-export'
+    profile = d.root / 'stalled-mashup-profile'
+    stub.write_text(f'#!{sys.executable}\n'
+                    'import json, os, pathlib, signal, sys, time\n'
+                    'args = sys.argv[1:]\n'
+                    'if "--export-mashup" in args:\n'
+                    '    assert "--status-fd" not in args and "--preview-live" not in args\n'
+                    '    assert all(e not in os.environ for e in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"))\n'
+                    '    path = pathlib.Path(args[args.index("--export-mashup") + 1])\n'
+                    '    path.write_bytes(b"partial mashup")\n'
+                    '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                    f'    pathlib.Path({str(marker)!r}).write_text(json.dumps([os.getpid(), str(path), time.monotonic()]))\n'
+                    '    signal.pause()\n'
+                    f'os.execv({str(d.args.drop)!r}, [{str(d.args.drop)!r}, *args])\n')
+    stub.chmod(0o700)
+    with d.process('stalled-mashup-settings', cli, '--drop-renderer', stub,
+                   '--profile-dir', profile, extra=extra, service=False) as owner:
+        settings_window(d, owner)
+        push(d, 'select-milkdrop-for-stalled-mashup', 'MilkDrop')
+        push(d, 'select-stalled-mashup', 'DNA Mashup')
+        quit_at = quit_target(d)
+        rect = F['window'](d, owner.pid)['rect']
+        push(d, 'start-stalled-mashup', 'Export .milk')
+
+        def started():
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                return json.loads(marker.read_text())
+
+        child, output, clock = until('stalled child created a partial .milk', started)
+        staged = Path(output)
+        mashups = profile / 'mashups'
+        require(staged.parent.parent == mashups and staged.read_bytes() == b'partial mashup',
+                f'missing partial export in the staging directory: {staged}')
+        require(child in package['direct'](owner.pid) and F['live'](child), 'export not owned by Settings')
+        require(F['window'](d, owner.pid)['rect'] == rect, 'window moved after locating Quit')
+        F['click'](d, *quit_at)
+        require(owner.wait(timeout=4) == 0 and time.monotonic() - clock < 5,
+                'Quit did not finish before the export timeout')
+        require(gone(child) and not staged.parent.exists() and not list(mashups.iterdir()),
+                'Quit left the child, staging directory, or a published partial export')
+        receipt(d, 'stalled .milk export reaped and staging removed before fixture teardown',
+                controller=owner.pid, child=child, staging=str(staged.parent),
+                elapsed=round(time.monotonic() - clock, 3))
+        return [owner.pid, child]
 
 
 def exercise(d, stack):
@@ -301,12 +385,14 @@ def exercise(d, stack):
             stopped.append(owner.pid)
             settings_window(d, owner)
             push(d, 'select-milkdrop', 'MilkDrop')
-            S['status'](d, 'milkdrop-preview-ready', 'Preview ready')
-            require(not child_of(owner.pid, d.args.drop) and not saved.exists(),
-                    'still preview left a renderer child or saved a profile')
+            preview, _, _ = until('owned MilkDrop preview', lambda: child_of(owner.pid, d.args.drop, '--preview-live'))
+            pipes['preview_animation'](d, 'milkdrop-silent-preview-frames')
+            pipes['assert_active_preview'](d, 'MilkDrop before Apply', owner.pid, d.args.drop, preview)
+            require(not child_of(owner.pid, d.args.drop, '--status-fd') and not saved.exists(),
+                    'preview started a wallpaper or saved a profile')
             require(not any((d.root / 'tmp').glob('*/still.png')), 'still preview left a temporary PNG')
             F['pixels'](d, 'preview-did-not-start-wallpaper', F['PEER'], bare)
-            receipt(d, 'silent still preview did not start playback or save a profile')
+            receipt(d, 'animated synthetic preview did not start playback or save a profile')
 
             revision = 1
             def apply(label):
@@ -317,6 +403,8 @@ def exercise(d, stack):
 
             first = apply('drop-from-idle')
             push(d, 'switch-local', 'Local')
+            until('MilkDrop preview reaped on leaving the tab', lambda: gone(preview))
+            pipes['assert_active_preview'](d, 'leaving MilkDrop', owner.pid, d.args.drop, None, [preview])
             push(d, 'select-magenta', 'Magenta')
             push(d, 'apply-glsl', 'Apply wallpaper')
             F['pixels'](d, 'glsl-wallpaper', F['PEER'], F['COLORS']['Magenta'])
@@ -377,6 +465,7 @@ def exercise(d, stack):
                 unchanged()
                 receipt(d, label + '-read-only', bytes=len(raw), digest=hashlib.sha256(raw).hexdigest())
         stopped.extend(stalled_quit(d, cli, extra, bare))
+        stopped.extend(stalled_mashup_quit(d, cli, extra))
     return stopped
 
 
@@ -386,6 +475,7 @@ def main():
         p.add_argument('--' + key, type=lambda value: Path(value).resolve(strict=True),
                        required=key in ('package', 'drop', 'renderer'))
     p.add_argument('--evidence', type=Path, required=True)
+    p.add_argument('--older-drop', type=lambda value: Path(value).resolve(strict=True))
     args = p.parse_args()
     args.with_tray = False
     logs = args.evidence.resolve()

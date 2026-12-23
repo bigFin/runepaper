@@ -6,10 +6,9 @@ use papertoy_profile_store::{
     AudioMode, ConfirmedProfile, DisplayTarget, DropBlend, DropPreset, DropSettings, Engine,
     validate_bundled_preset,
 };
-#[cfg(test)]
-use std::fs;
 use std::{
     ffi::OsStr,
+    fs,
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -17,8 +16,153 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub struct MashupExport {
+    pub bin: PathBuf,
+    pub profile: PathBuf,
+    pub seed: u64,
+    pub source: Option<String>,
+    pub deadline: Instant,
+}
+
+impl MashupExport {
+    pub fn run(self, cancelled: &AtomicBool) -> Result<String, String> {
+        let export = || -> io::Result<String> {
+            if Instant::now() >= self.deadline || cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::other(
+                    "Export expired or was canceled before it started",
+                ));
+            }
+            DropSettings {
+                preset: DropPreset::Mashup {
+                    seed: self.seed,
+                    dir: self.source.clone(),
+                },
+                ..Default::default()
+            }
+            .validate()
+            .map_err(io::Error::other)?;
+            crate::controller::private_dir(&self.profile)?;
+            let folder = self.profile.join("mashups");
+            crate::controller::private_dir(&folder)?;
+            let name = format!("mashup-{}.milk", self.seed);
+            let dest = folder.join(&name);
+            if dest.symlink_metadata().is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{name} already exists"),
+                ));
+            }
+            let staging = tempfile::Builder::new()
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .tempdir_in(&folder)?;
+            let staged = staging.path().join(&name);
+            let mut command = Command::new(&self.bin);
+            crate::native::headless(&mut command);
+            command
+                .arg("--export-mashup")
+                .arg(&staged)
+                .args(["--mashup-seed", &self.seed.to_string()]);
+            if let Some(dir) = &self.source {
+                command.args(["--mashup-dir", dir]);
+            }
+            let reply = crate::validator::bounded(command, &[], self.deadline, 0, Some(cancelled))?;
+            if !reply.status.success() {
+                return Err(io::Error::other(format!(
+                    "paperdrop exited with {}. A recent paperdrop is required",
+                    reply.status
+                )));
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export canceled",
+                ));
+            }
+            let meta = fs::symlink_metadata(&staged)?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(io::Error::other(
+                    "paperdrop did not produce a regular preset file",
+                ));
+            }
+            // Publish complete bytes without replacing a preset or following a link.
+            fs::hard_link(staged, dest)?;
+            Ok(format!("Exported {name}"))
+        };
+        export().map_err(|e| format!("Could not export mashup: {e}."))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mashup_export_is_bounded_atomic_and_refuses_overwrites() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("mock");
+    let pid = tmp.path().join("pid");
+    let python = include_str!("controller/mock_renderer.py")
+        .lines()
+        .next()
+        .unwrap();
+    fs::write(
+        &bin,
+        format!(
+            r#"{python}
+import os, pathlib, signal, sys
+assert sys.argv[1] == '--export-mashup' and sys.argv[3] == '--mashup-seed'
+assert sys.argv[5:] == ['--mashup-dir', '/mock presets']
+assert 'WAYLAND_DISPLAY' not in os.environ and os.environ['PIPEWIRE_RUNTIME_DIR'] == '/dev/null'
+pathlib.Path({pid:?}).write_text(str(os.getpid()))
+pathlib.Path(sys.argv[2]).write_text('[preset00]\nfDecay=0.95\n')
+if sys.argv[4] == '2':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.pause()
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = tmp.path().join("profile");
+    let request = |seed, millis| MashupExport {
+        bin: bin.clone(),
+        profile: profile.clone(),
+        seed,
+        source: Some("/mock presets".into()),
+        deadline: Instant::now() + Duration::from_millis(millis),
+    };
+    let stop = AtomicBool::new(false);
+    assert_eq!(
+        request(1, 3000).run(&stop).unwrap(),
+        "Exported mashup-1.milk"
+    );
+    assert!(
+        request(1, 3000)
+            .run(&stop)
+            .unwrap_err()
+            .contains("already exists")
+    );
+    assert_eq!(
+        fs::read_to_string(profile.join("mashups/mashup-1.milk")).unwrap(),
+        "[preset00]\nfDecay=0.95\n"
+    );
+    assert!(
+        request(2, 500)
+            .run(&stop)
+            .unwrap_err()
+            .contains("timed out")
+    );
+    assert!(
+        !Path::new("/proc")
+            .join(fs::read_to_string(&pid).unwrap())
+            .exists()
+    );
+    assert_eq!(fs::read_dir(profile.join("mashups")).unwrap().count(), 1);
+    stop.store(true, Ordering::Release);
+    assert!(request(3, 500).run(&stop).is_err());
+    assert!(!profile.join("launcher.toml").exists());
+}
+
 pub const MISSING: &str = "MilkDrop needs the external paperdrop executable. Install it or configure --drop-renderer, then reopen RunePaper.";
-pub const BLENDS: [DropBlend; 7] = [
+pub const BLENDS: [DropBlend; 10] = [
     DropBlend::Mix,
     DropBlend::Add,
     DropBlend::Screen,
@@ -26,6 +170,9 @@ pub const BLENDS: [DropBlend; 7] = [
     DropBlend::Difference,
     DropBlend::LumaKey,
     DropBlend::Wipe,
+    DropBlend::RadialSplit,
+    DropBlend::BeatCrossfade,
+    DropBlend::SpiralWipe,
 ];
 pub const KALEIDOSCOPES: [u8; 4] = [1, 2, 4, 6];
 
@@ -114,6 +261,9 @@ pub(crate) fn blend_name(mode: DropBlend) -> &'static str {
         DropBlend::Difference => "difference",
         DropBlend::LumaKey => "luma-key",
         DropBlend::Wipe => "wipe",
+        DropBlend::RadialSplit => "radial-split",
+        DropBlend::BeatCrossfade => "beat-crossfade",
+        DropBlend::SpiralWipe => "spiral-wipe",
     }
 }
 
@@ -212,6 +362,12 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         "--beat-sensitivity".into(),
         s.beat_sensitivity.to_string(),
     ]);
+    if f64::from(s.bloom) > 0.0 {
+        args.extend(["--bloom".into(), s.bloom.to_string()]);
+    }
+    if !s.mirror.is_off() {
+        args.extend(["--mirror".into(), s.mirror.as_str().into()]);
+    }
     Ok(args)
 }
 

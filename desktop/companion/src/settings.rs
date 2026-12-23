@@ -5,6 +5,7 @@ use crate::catalog::{Command, Listing};
 use crate::controller::{
     Action, Controller, Job, Playback, Quiet, Report, ShaderSource, SharedShader, name,
 };
+use crate::favorites::{self, Favorites};
 use crate::live_preview::{Document, Frame, Generation, Mode};
 use crate::render_preferences::{Policy, Store, Wallpaper};
 use crate::screensaver::ScreensaverState;
@@ -19,7 +20,7 @@ use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{Sender, SyncSender},
@@ -142,9 +143,11 @@ pub(super) struct PreferenceDraftState {
 }
 
 pub(super) struct PipesDraft {
-    jade: bool,
+    theme: PipesTheme,
     mixed: bool,
     seed: rune::TextEdit,
+    speed: rune::TextEdit,
+    pipe_count: rune::TextEdit,
     rate: rune::TextEdit,
     output: DisplayTarget,
     touched: bool,
@@ -193,9 +196,11 @@ struct CopiedSource {
 impl Default for PipesDraft {
     fn default() -> Self {
         Self {
-            jade: false,
+            theme: PipesTheme::Classic,
             mixed: false,
             seed: Default::default(),
+            speed: Default::default(),
+            pipe_count: Default::default(),
             rate: Default::default(),
             output: DisplayTarget::All,
             touched: false,
@@ -203,6 +208,31 @@ impl Default for PipesDraft {
     }
 }
 impl PipesDraft {
+    fn from_profile(profile: &ConfirmedProfile) -> Option<Self> {
+        let Engine::Pipes {
+            theme,
+            joints,
+            seed,
+            speed,
+            pipe_count,
+        } = profile.engine
+        else {
+            return None;
+        };
+        fn field(value: Option<impl ToString>) -> rune::TextEdit {
+            rune::TextEdit::new(value.map_or_else(String::new, |v| v.to_string()))
+        }
+        Some(Self {
+            theme,
+            mixed: joints == PipesJoints::Mixed,
+            seed: field(seed),
+            speed: field(speed),
+            pipe_count: field(pipe_count),
+            rate: field(profile.render.fps_cap),
+            output: profile.selected_output.clone(),
+            touched: false,
+        })
+    }
     pub fn with_output(output: Option<DisplayTarget>) -> Self {
         Self {
             output: output.unwrap_or(DisplayTarget::All),
@@ -224,18 +254,41 @@ impl PipesDraft {
                     )?,
             )
         };
+        let speed = self.speed.text.trim();
+        let speed = if speed.is_empty() {
+            None
+        } else {
+            Some(
+                speed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (0.25..=4.0).contains(v))
+                    .and_then(|v| papertoy_profile_store::DropNumber::try_from(v).ok())
+                    .ok_or("Enter a speed from 0.25 to 4, or leave it blank.")?,
+            )
+        };
+        let pipe_count = self.pipe_count.text.trim();
+        let pipe_count = if pipe_count.is_empty() {
+            None
+        } else {
+            Some(
+                pipe_count
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| (1..=8).contains(v))
+                    .ok_or("Enter a pipe count from 1 to 8, or leave it blank.")?,
+            )
+        };
         Ok(Engine::Pipes {
-            theme: if self.jade {
-                PipesTheme::Jade
-            } else {
-                PipesTheme::Classic
-            },
+            theme: self.theme,
             joints: if self.mixed {
                 PipesJoints::Mixed
             } else {
                 PipesJoints::Classic
             },
             seed,
+            speed,
+            pipe_count,
         })
     }
     fn profile(&self) -> Result<ConfirmedProfile, &'static str> {
@@ -276,6 +329,8 @@ pub struct Settings {
     pub(super) last_update_check: Option<Instant>,
     pub(super) restart_notice: String,
     pub(crate) drop_starters: Option<Vec<String>>,
+    pub(super) mashup_export_pending: bool,
+    pub(super) mashup_export_notice: String,
     pub(crate) drop_draft: DropDraft,
     pub(super) pipes: PipesDraft,
     pub(super) workspace: Workspace,
@@ -285,11 +340,18 @@ pub struct Settings {
     pub shadertoy: crate::shadertoy::Browser,
     pub(super) folds: Folds,
     pub(super) library_search: rune::TextEdit,
+    pub(super) favorites: Favorites,
+    pub(super) favorites_worker: Option<favorites::SaveQueue>,
+    pub(super) favorites_notice: String,
+    pub(super) library_favorites_only: bool,
     pub(super) editor: crate::editor::Editor,
     pub validator: Option<SyncSender<Request>>,
     pub preview_enabled: bool,
     pub live_preview: Option<crate::live_preview::Control>,
     pub(super) live_generation: Option<Arc<Generation>>,
+    pub(super) native_preview_fallback: bool,
+    pub(super) native_preview_pausing: bool,
+    pub(super) native_preview_hidden: bool,
     pub(super) still_only: bool,
     pub(super) test_beat: bool,
     pub(super) meter: Option<[rune::Pixels; 4]>,
@@ -574,25 +636,9 @@ impl Settings {
                 draft.recipe = audio.recipe;
                 draft.audio_draft = audio.controls.into();
             }
-            Engine::Pipes {
-                theme,
-                joints,
-                seed,
-            } => {
+            Engine::Pipes { .. } => {
                 draft.workspace = Workspace::Pipes;
-                draft.pipes = PipesDraft {
-                    jade: theme == PipesTheme::Jade,
-                    mixed: joints == PipesJoints::Mixed,
-                    seed: rune::TextEdit::new(seed.map_or_else(String::new, |v| v.to_string())),
-                    rate: rune::TextEdit::new(
-                        profile
-                            .render
-                            .fps_cap
-                            .map_or_else(String::new, |v| v.to_string()),
-                    ),
-                    output: profile.selected_output,
-                    touched: false,
-                };
+                draft.pipes = PipesDraft::from_profile(&profile).expect("Pipes profile");
             }
             Engine::Drop { .. } => {
                 draft.workspace = Workspace::Drop;
@@ -989,6 +1035,7 @@ impl Settings {
         }
         self.switch_workspace(Workspace::Local);
         self.library_search = Default::default();
+        self.library_favorites_only = false;
         self.choose_shader(path.clone());
         self.apply_draft(Some((path, digest)));
     }
@@ -1041,6 +1088,7 @@ impl Settings {
             live.set(None);
         }
         self.live_generation = None;
+        self.native_preview_fallback = false;
         self.meter = None;
         self.still_attempt = None;
         self.still_submitted = false;
@@ -1222,7 +1270,7 @@ impl Settings {
         }
     }
     fn preview_mode(&self, document: &Document) -> Result<Mode, String> {
-        if !self.test_beat {
+        if !self.test_beat || document.is_native() {
             return Ok(Mode::Silent);
         }
         let path = match document {
@@ -1239,7 +1287,12 @@ impl Settings {
     }
     pub fn sync_live_preview(&mut self) {
         self.sync_meter_demand();
-        let target = if !matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+        let native = matches!(self.workspace, Workspace::Pipes | Workspace::Drop);
+        let target = if (native
+            || self
+                .live_preview
+                .as_ref()
+                .is_some_and(|live| live.supports_glsl))
             && !self.still_only
             && self.preview_visible()
         {
@@ -1278,6 +1331,7 @@ impl Settings {
                 .zip(next.as_ref())
                 .is_some_and(|(old, new)| old.document == new.document);
             self.live_generation = next;
+            self.native_preview_fallback = false;
             self.still_attempt = None;
             self.still_submitted = false;
             if let Some(request) = &self.preview_request {
@@ -1289,7 +1343,9 @@ impl Settings {
             if !same_document || !self.test_beat {
                 self.meter = None;
             }
-            self.preview_notice = if self.test_beat && self.live_generation.is_some() {
+            self.preview_notice = if native && self.live_generation.is_some() {
+                "Starting animated preview…".into()
+            } else if self.test_beat && self.live_generation.is_some() {
                 "Preparing test beat…".into()
             } else if same_document {
                 "Updating silent live preview…".into()
@@ -1328,6 +1384,9 @@ impl Settings {
                         .get_or_insert_with(|| std::array::from_fn(|_| rune::Pixels::new()));
                     crate::live_meter::draw(bars, [bass, mid, treble, beat]);
                     "Test beat · 124 BPM · Simulated audio · No audio captured. Wallpaper unchanged."
+                } else if matches!(generation.document, Document::Drop(..)) {
+                    self.meter = None;
+                    "Live preview · Simulated audio · No audio captured. Wallpaper unchanged."
                 } else {
                     self.meter = None;
                     "Live preview · Silent; wallpaper unchanged."
@@ -1342,6 +1401,11 @@ impl Settings {
                 rebuild
             }
             Err(message) => {
+                if generation.document.is_native() && self.validator.is_some() {
+                    self.native_preview_fallback = true;
+                    self.sync_still_preview();
+                    return true;
+                }
                 self.preview_notice = if self.preview_image.is_some() {
                     format!("{message} Showing the previous frame.")
                 } else {
@@ -1356,13 +1420,26 @@ impl Settings {
             && self.window_open
             && !self.folders.open
             && self.page == Page::Wallpaper
+            && (!matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+                || (self.playback != Playback::Paused
+                    && !self.native_preview_pausing
+                    && !self.native_preview_hidden))
+    }
+    pub(super) fn set_native_preview_visible(&mut self, visible: bool) {
+        self.native_preview_hidden = !visible;
+        if matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
+            self.sync_live_preview();
+        }
     }
     pub(super) fn sync_still_preview(&mut self) {
         if self.page == Page::Wallpaper && self.workspace == Workspace::Shadertoy {
             self.shadertoy.submit_validation(self.validator.as_ref());
         }
         let target = if self.preview_visible()
-            && (matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+            && ((matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+                && (self.live_preview.is_none()
+                    || self.still_only
+                    || self.native_preview_fallback))
                 || (self.preview_enabled && (self.still_only || self.live_preview.is_none())))
         {
             self.preview_target()
@@ -1407,7 +1484,12 @@ impl Settings {
         {
             self.preview_request = Some(request);
             self.still_submitted = true;
-            self.preview_notice = "Rendering a silent preview…".into();
+            self.preview_notice = if self.native_preview_fallback {
+                "Animated preview unavailable. Rendering a still…"
+            } else {
+                "Rendering a silent preview…"
+            }
+            .into();
         }
     }
     pub fn preview_finished(
@@ -1457,6 +1539,37 @@ impl Settings {
         self.selected().filter(|p| {
             self.listing.epoch == self.folders.epoch && self.listing.files.binary_search(p).is_ok()
         })
+    }
+    pub(super) fn toggle_favorite(&mut self, id: String) {
+        let result = self.favorites.toggle(id, |text| {
+            #[cfg(test)]
+            if self.favorites_worker.is_none() {
+                return Favorites::save(&self.profile_dir, &text);
+            }
+            Self::queue_favorites(self.favorites_worker.as_mut(), text)
+        });
+        self.favorites_saved(result);
+    }
+    fn queue_favorites(
+        worker: Option<&mut favorites::SaveQueue>,
+        text: String,
+    ) -> std::io::Result<()> {
+        worker
+            .ok_or_else(|| std::io::Error::other("Favorites worker is unavailable"))?
+            .send(text)
+    }
+    pub(super) fn favorites_loaded(&mut self, loaded: Favorites) {
+        let result = self.favorites.finish_load(loaded).and_then(|merged| {
+            merged.map_or(Ok(()), |text| {
+                Self::queue_favorites(self.favorites_worker.as_mut(), text)
+            })
+        });
+        self.favorites_saved(result);
+    }
+    pub(super) fn favorites_saved(&mut self, result: std::io::Result<()>) {
+        self.favorites_notice = result
+            .err()
+            .map_or_else(String::new, |e| format!("Could not save Favorites: {e}"));
     }
     fn status(&mut self, value: String) {
         self.set_status(StatusKind::Notice, value);
@@ -1598,11 +1711,15 @@ impl Settings {
             return;
         }
         let mut late_stop = false;
+        let pausing = matches!(action, Action::Pause);
         if matches!(action, Action::Pause | Action::SetQuiet(true))
             && let Some(stop) = self.save_stop.take()
         {
             let quiet = matches!(action, Action::SetQuiet(true));
             if stop.request(quiet) {
+                if pausing {
+                    self.suspend_native_preview_for_pause();
+                }
                 self.pending_meter = None;
                 if quiet {
                     self.quiet_starting = true;
@@ -1701,6 +1818,9 @@ impl Settings {
                 .submitted
                 .insert(id, self.preference_draft.current);
         }
+        if pausing {
+            self.suspend_native_preview_for_pause();
+        }
         if let Some(submission) = monitor_submission {
             self.monitor_submissions.insert(id, submission);
         }
@@ -1722,6 +1842,12 @@ impl Settings {
             self.generation = id;
             self.pending_meter = preserved_meter.map(|renderer| (id, renderer));
             self.set_status(pending, message.into());
+        }
+    }
+    fn suspend_native_preview_for_pause(&mut self) {
+        self.native_preview_pausing = true;
+        if matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
+            self.reset_preview();
         }
     }
     pub fn report(&mut self, r: Report) {
@@ -1763,6 +1889,9 @@ impl Settings {
             self.manual_screensaver_notice.clear();
         }
         self.retry = r.retry;
+        if !r.save_progress && !r.quiet_event {
+            self.native_preview_pausing = false;
+        }
         self.playback = r.playback;
         let entering_independent = matches!(
             r.wallpaper_profile,
@@ -1898,25 +2027,9 @@ impl Settings {
             && !self.pipes.touched
             && !self.draft_explicit
             && self.workspace == Workspace::Local
-            && let Engine::Pipes {
-                theme,
-                joints,
-                seed,
-            } = profile.engine
+            && let Some(draft) = PipesDraft::from_profile(&profile)
         {
-            self.pipes = PipesDraft {
-                jade: theme == PipesTheme::Jade,
-                mixed: joints == PipesJoints::Mixed,
-                seed: rune::TextEdit::new(seed.map_or_else(String::new, |v| v.to_string())),
-                rate: rune::TextEdit::new(
-                    profile
-                        .render
-                        .fps_cap
-                        .map_or_else(String::new, |v| v.to_string()),
-                ),
-                output: profile.selected_output,
-                touched: false,
-            };
+            self.pipes = draft;
             self.workspace = Workspace::Pipes;
             self.reset_preview();
         }
@@ -2236,6 +2349,9 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
                 if s.recipe != recipe {
                     s.mark_audio_edit(AudioEdit::Effects);
                     s.recipe = recipe;
+                    if let Some(strength) = recipe.new_recipe_strength() {
+                        s.audio_draft.set_recipe_strength(strength);
+                    }
                     s.refresh_test_beat();
                 }
             })
@@ -2642,16 +2758,18 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .px(gutter)
                 .py(space::S2)
                 .gap(space::S3)
-                .child(if s.workspace == Workspace::Drop {
-                    col()
-                        .w(296.)
-                        .min_w(296.)
-                        .min_h(0.)
-                        .scroll(ScrollSpec::default())
-                        .child(library)
-                } else {
-                    library.w(296.).min_w(296.).h_full().min_h(0.)
-                })
+                .child(
+                    if matches!(s.workspace, Workspace::Pipes | Workspace::Drop) {
+                        col()
+                            .w(296.)
+                            .min_w(296.)
+                            .min_h(0.)
+                            .scroll(ScrollSpec::default())
+                            .child(library)
+                    } else {
+                        library.w(296.).min_w(296.).h_full().min_h(0.)
+                    },
+                )
                 .child(
                     meter_viewport(col(), s, Page::Wallpaper)
                         .key("details-scroll")
@@ -2864,49 +2982,99 @@ fn pipes_choice(s: &Settings, k: &Kit) -> El {
 
 fn pipes_library(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
+    let edit = |s: &mut Settings, _: &mut Tx| {
+        s.pipes.touched = true;
+        s.request_preview();
+    };
+    let mut themes = row()
+        .flex_wrap()
+        .gap(space::S1)
+        .role("group")
+        .label("Theme");
+    for (label, theme) in [
+        ("Classic", PipesTheme::Classic),
+        ("Jade", PipesTheme::Jade),
+        ("Everforest", PipesTheme::Everforest),
+        ("Cyber", PipesTheme::Cyber),
+        ("Copper", PipesTheme::Copper),
+        ("Mono", PipesTheme::Mono),
+    ] {
+        themes = themes.child(
+            crate::displays::choice(k, label, s.pipes.theme == theme, move |s| {
+                s.pipes.touched = true;
+                s.pipes.theme = theme;
+                s.request_preview();
+            })
+            .key(format!("pipes-theme:{label}")),
+        );
+    }
     col()
         .min_w(0.)
         .gap(space::S2)
         .child(library_source(s, k))
         .child(native_sources(s, k))
-        .child(caption("Theme"))
         .child(
-            SegmentedControl::new(&["Classic", "Jade"], Some(usize::from(s.pipes.jade)))
-                .label("Theme")
-                .fit()
-                .on_pick(|s: &mut Settings, i, _| {
-                    s.pipes.touched = true;
-                    s.pipes.jade = i == 1;
-                    s.request_preview();
-                })
-                .build(k)
-                .key("pipes-theme"),
+            section_card(k, "Appearance")
+                .child(caption("Theme"))
+                .child(themes)
+                .child(caption("Joints"))
+                .child(
+                    SegmentedControl::new(&["Classic", "Mixed"], Some(usize::from(s.pipes.mixed)))
+                        .label("Joints")
+                        .fit()
+                        .on_pick(|s: &mut Settings, i, _| {
+                            s.pipes.touched = true;
+                            s.pipes.mixed = i == 1;
+                            s.request_preview();
+                        })
+                        .build(k)
+                        .key("pipes-joints"),
+                ),
         )
-        .child(caption("Joints"))
         .child(
-            SegmentedControl::new(&["Classic", "Mixed"], Some(usize::from(s.pipes.mixed)))
-                .label("Joints")
-                .fit()
-                .on_pick(|s: &mut Settings, i, _| {
-                    s.pipes.touched = true;
-                    s.pipes.mixed = i == 1;
-                    s.request_preview();
-                })
-                .build(k)
-                .key("pipes-joints"),
-        )
-        .child(caption("Seed (optional)"))
-        .child(
-            TextInput::new(&s.pipes.seed)
-                .label("Optional seed")
-                .placeholder("Random when blank")
-                .on_edit(|s: &mut Settings| &mut s.pipes.seed)
-                .on_change(|s: &mut Settings, _| {
-                    s.pipes.touched = true;
-                    s.request_preview();
-                })
-                .build(k)
-                .key("pipes-seed"),
+            section_card(k, "Motion")
+                .child(
+                    row()
+                        .gap(space::S2)
+                        .flex_wrap()
+                        .child(
+                            col().child(caption("Speed (0.25–4.0)")).child(
+                                TextInput::new(&s.pipes.speed)
+                                    .label("Speed (0.25–4.0)")
+                                    .placeholder("1 (default)")
+                                    .on_edit(|s: &mut Settings| &mut s.pipes.speed)
+                                    .on_change(edit)
+                                    .build(k)
+                                    .key("pipes-speed")
+                                    .w(110.),
+                            ),
+                        )
+                        .child(
+                            col().child(caption("Pipes (1–8)")).child(
+                                TextInput::new(&s.pipes.pipe_count)
+                                    .label("Pipes (1–8)")
+                                    .placeholder("1 (default)")
+                                    .on_edit(|s: &mut Settings| &mut s.pipes.pipe_count)
+                                    .on_change(edit)
+                                    .build(k)
+                                    .key("pipes-count")
+                                    .w(110.),
+                            ),
+                        ),
+                )
+                .child(caption("Seed (optional)"))
+                .child(
+                    TextInput::new(&s.pipes.seed)
+                        .label("Optional seed")
+                        .placeholder("Random when blank")
+                        .on_edit(|s: &mut Settings| &mut s.pipes.seed)
+                        .on_change(|s: &mut Settings, _| {
+                            s.pipes.touched = true;
+                            s.request_preview();
+                        })
+                        .build(k)
+                        .key("pipes-seed"),
+                ),
         )
         .children(s.pipes.engine().err().map(caption))
 }
@@ -2996,7 +3164,14 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
 }
 
 fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
-    let disabled = s.live_preview.is_none() || s.quiet.blocks_playback() || s.quiet_starting;
+    let native = matches!(s.workspace, Workspace::Pipes | Workspace::Drop);
+    let disabled = s
+        .live_preview
+        .as_ref()
+        .is_none_or(|live| !native && !live.supports_glsl)
+        || s.quiet.blocks_playback()
+        || s.quiet_starting
+        || (native && (s.playback == Playback::Paused || s.native_preview_pausing));
     let active = !disabled && !s.still_only && !s.previews_suppressed();
     let live = Button::new("Live preview")
         .variant(ButtonVariant::Neutral)
@@ -3028,7 +3203,11 @@ fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
         .build(k)
         .key("Test beat")
         .press_on_return();
-    row().flex_wrap().gap(space::S1).child(live).child(beat)
+    row()
+        .flex_wrap()
+        .gap(space::S1)
+        .child(live)
+        .children((!native).then_some(beat))
 }
 
 pub(super) fn preview_meter(s: &Settings, k: &Kit) -> Option<El> {
@@ -3072,7 +3251,12 @@ fn preview_card(s: &Settings, k: &Kit, preview_width: f32) -> El {
                 .font(k.ty.body_medium)
                 .color(k.c.text_base),
         )
-        .children((native.is_none()).then(|| live_preview_toggle(s, k)))
+        .children((native.is_none() || s.live_preview.is_some()).then(|| live_preview_toggle(s, k)))
+        .children(
+            s.available()
+                .filter(|_| native.is_none() && (!s.editor.open || s.editor.is_copy()))
+                .map(|path| favorite_button(s, k, favorites::local(path), "local-star", |_, _| {})),
+        )
         .children(
             native
                 .filter(|_| {
@@ -3151,7 +3335,7 @@ fn preview_card(s: &Settings, k: &Kit, preview_width: f32) -> El {
     viewport
 }
 
-pub(super) fn shader_label<'a>(s: &'a Settings, path: &'a std::path::Path) -> &'a str {
+pub(super) fn shader_label<'a>(s: &'a Settings, path: &'a Path) -> &'a str {
     s.listing
         .labels
         .get(path)
@@ -3159,9 +3343,31 @@ pub(super) fn shader_label<'a>(s: &'a Settings, path: &'a std::path::Path) -> &'
         .unwrap_or_else(|| name(path))
 }
 
+fn visible_local(s: &Settings) -> impl Iterator<Item = &PathBuf> {
+    let query = s.library_search.text.trim().to_lowercase();
+    s.listing.picker_files().filter(move |path| {
+        (!s.library_favorites_only || s.favorites.contains(&favorites::local(path)))
+            && (shader_label(s, path).to_lowercase().contains(&query)
+                || path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query)))
+    })
+}
+
+fn shuffle_local(s: &mut Settings, tx: &mut Tx) {
+    let next = favorites::shuffle(visible_local(s), |path| s.selected() == Some(*path)).cloned();
+    if let Some(path) = next {
+        crate::editor::select(s, tx, path.clone());
+        if s.selected() == Some(&path) {
+            tx.scroll_into_view_in("shader-list", path.to_string_lossy());
+        }
+    }
+}
+
 fn library(s: &Settings, k: &Kit, wide: bool) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let query = s.library_search.text.trim().to_lowercase();
+    let query = s.library_search.text.trim();
+    let mut files = visible_local(s).peekable();
     let mut library = col()
         .key("shader-library")
         .min_w(0.)
@@ -3172,7 +3378,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
         )
         .child(
             row()
-                .gap(space::S2)
+                .gap(space::S1)
                 .items_center()
                 .child(
                     TextInput::new(&s.library_search)
@@ -3192,30 +3398,43 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
                         tx.focus("library-search", true);
                     })
                     .key("clear-library-search")
-                })),
+                }))
+                .child(
+                    favorites_filter(s.library_favorites_only)
+                        .on_press_tx(|s: &mut Settings, tx| {
+                            s.library_favorites_only = !s.library_favorites_only;
+                            tx.scroll_to_y("shader-list", 0.);
+                        })
+                        .build(k)
+                        .key("local-favorites")
+                        .press_on_return(),
+                )
+                .child(
+                    shuffle_button(!visible_local(s).any(|path| s.selected() != Some(path)))
+                        .on_press_tx(shuffle_local)
+                        .build(k)
+                        .key("local-shuffle")
+                        .press_on_return(),
+                ),
         );
+    if !s.favorites_notice.is_empty() {
+        library = library.child(caption(&s.favorites_notice).live_region(LiveRegion::Polite));
+    }
     if !s.listing.unavailable.is_empty() {
         library = library.child(caption("Some folders are unavailable. Check Manage folders; the library will retry automatically."));
     }
     let mut shader_list = col().min_w(0.).gap(space::S1);
-    let mut files = s
-        .listing
-        .picker_files()
-        .filter(|path| {
-            shader_label(s, path).to_lowercase().contains(&query)
-                || path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query))
-        })
-        .peekable();
-    if files.peek().is_none() && !query.is_empty() {
+    if files.peek().is_none() && s.library_favorites_only {
         shader_list = shader_list.child(
-            caption(&format!(
-                "No shaders match \"{}\"",
-                s.library_search.text.trim()
-            ))
-            .key("library-search-empty")
-            .live_region(LiveRegion::Polite),
+            caption("No matching favorites.")
+                .key("library-search-empty")
+                .live_region(LiveRegion::Polite),
+        );
+    } else if files.peek().is_none() && !query.is_empty() {
+        shader_list = shader_list.child(
+            caption(&format!("No shaders match \"{query}\""))
+                .key("library-search-empty")
+                .live_region(LiveRegion::Polite),
         );
     } else if files.peek().is_none() {
         shader_list = shader_list.child(
@@ -3310,6 +3529,50 @@ fn compact_button(k: &Kit, label: &str, act: impl Fn(&mut Settings, &mut Tx) + '
         .build(k)
         .key(label)
         .press_on_return()
+}
+
+pub(super) fn favorite_button(
+    s: &Settings,
+    k: &Kit,
+    id: String,
+    key: &str,
+    after: impl Fn(&mut Settings, &mut Tx) + 'static,
+) -> El {
+    let starred = s.favorites.contains(&id);
+    let action = if starred {
+        "Remove from favorites"
+    } else {
+        "Add to favorites"
+    };
+    Button::new(action)
+        .label_with(move |font, ink| text(if starred { "★" } else { "☆" }).font(font).color(ink))
+        .help(action)
+        .pressed(starred)
+        .on_press_tx(move |s: &mut Settings, tx| {
+            s.toggle_favorite(id.clone());
+            after(s, tx);
+        })
+        .build(k)
+        .key(key)
+        .press_on_return()
+}
+
+pub(super) fn favorites_filter(on: bool) -> Button {
+    Button::new("★ Favorites")
+        .variant(if on {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .control_size(ControlSize::Small)
+        .pressed(on)
+}
+
+pub(super) fn shuffle_button(disabled: bool) -> Button {
+    Button::new("Shuffle")
+        .help("Preview another matching shader without applying it")
+        .control_size(ControlSize::Small)
+        .disabled(disabled)
 }
 
 fn manage_folders(s: &mut Settings, tx: &mut Tx) {
@@ -4337,6 +4600,134 @@ print('RESTART_QUEUED')
         assert_eq!(rt.state.draft, Some(b));
         assert!(!rt.state.editor.open);
         assert!(rt.find("unsaved-edits-banner").is_none());
+    }
+
+    #[test]
+    fn local_favorites_intersect_search_and_shuffle_previews_without_applying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let a = PathBuf::from("/a/first.glsl");
+        let b = PathBuf::from("/b/second.glsl");
+        let c = PathBuf::from("/c/third.glsl");
+        let (live, _) = crate::live_preview::Control::channel();
+        let mut s = Settings {
+            profile_dir: tmp.path().join("profile"),
+            window_open: true,
+            live_preview: Some(live),
+            worker: Some(worker),
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec![a.clone(), b.clone(), c.clone()],
+            ..Default::default()
+        }));
+        let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        for path in [&a, &b] {
+            click(&mut rt, path.to_str().unwrap());
+            click(&mut rt, "local-star");
+        }
+        click(&mut rt, "local-favorites");
+        assert_eq!(visible_local(&rt.state).collect::<Vec<_>>(), [&a, &b]);
+        click(&mut rt, "local-shuffle");
+        assert_eq!(rt.state.selected(), Some(&a));
+        assert_eq!(
+            rt.state.live_generation.as_ref().unwrap().document,
+            Document::Library(a.clone())
+        );
+        click(&mut rt, "local-shuffle");
+        assert_eq!(rt.state.selected(), Some(&b));
+        click(&mut rt, "local-star");
+        assert_eq!(visible_local(&rt.state).collect::<Vec<_>>(), [&a]);
+        click(&mut rt, "library-search");
+        rt.paste("third");
+        rt.frame(0.);
+        assert!(visible_local(&rt.state).next().is_none());
+        click(&mut rt, "local-favorites");
+        assert_eq!(visible_local(&rt.state).collect::<Vec<_>>(), [&c]);
+        click(&mut rt, "local-shuffle");
+        assert_eq!(rt.state.selected(), Some(&c));
+        assert!(jobs.try_recv().is_err() && !rt.state.profile_dir.join("launcher.toml").exists());
+    }
+
+    #[test]
+    fn pipes_drafts_restore_themes_and_optional_motion() {
+        for theme in [
+            PipesTheme::Classic,
+            PipesTheme::Jade,
+            PipesTheme::Everforest,
+            PipesTheme::Cyber,
+            PipesTheme::Copper,
+            PipesTheme::Mono,
+        ] {
+            for (speed, pipe_count) in [(None, None), (Some(2.5.try_into().unwrap()), Some(7))] {
+                let profile = ConfirmedProfile {
+                    engine: Engine::Pipes {
+                        theme,
+                        joints: PipesJoints::Mixed,
+                        seed: Some(7),
+                        speed,
+                        pipe_count,
+                    },
+                    ..crate::pipes::fixture()
+                };
+                let draft = PipesDraft::from_profile(&profile).unwrap();
+                assert_eq!(draft.profile().unwrap(), profile);
+                let args = crate::pipes::args(&profile).unwrap();
+                assert_eq!(
+                    args.windows(2).any(|a| a == ["--speed", "2.5"]),
+                    speed.is_some()
+                );
+                assert_eq!(
+                    args.windows(2).any(|a| a == ["--pipe-count", "7"]),
+                    pipe_count.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_preview_fallback_cancels_on_edit_hide_pause_and_quiet() {
+        for workspace in [Workspace::Pipes, Workspace::Drop] {
+            let (control, _) = crate::live_preview::Control::channel();
+            let (validator, incoming) = std::sync::mpsc::sync_channel(2);
+            let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+            let mut s = Settings {
+                workspace,
+                live_preview: Some(control),
+                pipes_renderer: Some("/pipes".into()),
+                drop_renderer: Some("/drop".into()),
+                window_open: true,
+                validator: Some(validator),
+                worker: Some(worker),
+                playback: Playback::Running,
+                ..Default::default()
+            };
+            s.sync_live_preview();
+            let original = s.live_generation.clone().unwrap();
+            assert!(original.document.is_native() && incoming.try_recv().is_err());
+            s.live_frame(original.clone(), Err("Unsupported CLI".into()));
+            let Request::Preview(still) = incoming.try_recv().unwrap() else {
+                panic!("No still fallback")
+            };
+            assert_eq!(still.document, original.document);
+            s.set_native_preview_visible(false);
+            assert!(s.live_generation.is_none() && still.cancelled());
+            assert!(!s.live_frame(original, Err("late error".into())));
+            s.preview_finished(still, Err("late still".into()));
+            s.set_native_preview_visible(true);
+            let newer = s.live_generation.clone().unwrap();
+            s.send(Action::Pause);
+            assert!(matches!(jobs.try_recv(), Ok(Job(_, Action::Pause, _))));
+            assert!(s.live_generation.is_none());
+            s.sync_live_preview();
+            assert!(s.live_generation.is_none());
+            assert!(!s.live_frame(newer, Err("late error".into())));
+            s.native_preview_pausing = false;
+            s.quiet = Quiet::On;
+            s.sync_live_preview();
+            assert!(s.live_generation.is_none() && incoming.try_recv().is_err());
+        }
     }
 
     #[test]

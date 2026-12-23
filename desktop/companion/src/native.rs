@@ -81,6 +81,19 @@ pub fn protect_child(cmd: &mut Command) {
     }
 }
 
+/// Native tools are trusted executables, but offscreen commands must not
+/// discover the running desktop or its audio graph via inherited settings.
+pub fn headless(cmd: &mut Command) {
+    cmd.env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("PIPEWIRE_RUNTIME_DIR", "/dev/null")
+        .env("PULSE_SERVER", "unix:/dev/null");
+    protect_child(cmd);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     Ready,

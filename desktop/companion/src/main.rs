@@ -11,6 +11,7 @@ mod displays;
 mod drop;
 mod editor;
 mod emblem;
+mod favorites;
 mod file_browser;
 mod folders;
 mod live_meter;
@@ -161,6 +162,9 @@ fn quit(s: &mut Settings) {
     s.validator.take();
     s.emblem.take();
     s.tray.take();
+    if let Some(favorites) = s.favorites_worker.take() {
+        favorites.flush_on_quit();
+    }
     if s.pipes_renderer.is_some()
         || s.drop_renderer.is_some()
         || s.meter_renderer.is_some()
@@ -182,6 +186,52 @@ fn quit(s: &mut Settings) {
     }
     if let Some(primary) = &s.session_endpoint {
         primary.remove_endpoint();
+    }
+}
+
+fn start_live_preview(
+    helper: Option<PathBuf>,
+    has_native_previews: bool,
+    ui: rune::AppHandle<Settings>,
+    stop: Arc<AtomicBool>,
+    workers: &std::sync::mpsc::Sender<()>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if helper.is_none() && !has_native_previews {
+        return None;
+    }
+    match live_preview::new(helper, ui.clone(), stop, workers.clone()) {
+        Ok((control, worker)) => {
+            ui.update(move |s, _| {
+                s.live_preview = Some(control);
+                s.sync_live_preview();
+            });
+            Some(worker)
+        }
+        Err(error) => {
+            eprintln!("PaperToy: Live preview unavailable; using still previews: {error}");
+            None
+        }
+    }
+}
+
+fn run_updater(
+    bin: PathBuf,
+    requests: std::sync::mpsc::Receiver<updater::Request>,
+    alive: std::sync::mpsc::Sender<()>,
+    stopping: Arc<AtomicBool>,
+    updates: rune::AppHandle<Settings>,
+) {
+    let _alive = alive;
+    while !stopping.load(Ordering::Acquire) {
+        let request = match requests.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(request) => request,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        };
+        let state = updater::perform(&bin, request, &stopping);
+        if !stopping.load(Ordering::Acquire) {
+            updates.update(move |s, _| s.update_finished(request, state));
+        }
     }
 }
 
@@ -264,6 +314,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::var_os("RUNEPAPER_DROP_ENGINE").map(PathBuf::from),
         path.as_deref(),
     );
+    let has_native_previews = pipes_renderer.is_some() || drop_renderer.is_some();
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let wallpaper_topology = owned.topology.clone();
     owned.pipes_renderer = pipes_renderer.clone();
@@ -287,6 +338,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let screensaver_enabled = owned.screensaver_enabled();
     // Let an Apply follow microphone cancellation without a UI round trip.
     let (tx, rx) = sync_channel(2);
+    let (favorites_tx, favorites_rx) = favorites::save_channel();
+    let favorites_dir = profile_dir.clone();
     let app = App::new(AppSpec {
         min_size: Some((540., 350.)),
         fonts: rune_theme_opencode::FONTS,
@@ -305,6 +358,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(papertoy_profile_store::DisplayTarget::Named),
         );
         let mut settings = Settings {
+            favorites: favorites::Favorites::loading(),
+            favorites_worker: Some(favorites_tx),
             profile_dir,
             pipes_renderer,
             pipes,
@@ -372,6 +427,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     .release_gpu_when_closed()
     .on_visibility(|s, visible, tx| {
         s.set_meter_window_visible(visible);
+        s.set_native_preview_visible(visible);
         if !visible || !s.maybe_check_updates() {
             tx.live_only();
         }
@@ -394,6 +450,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .name("papertoy-activation".into())
         .spawn(move || session::serve(listener, |token| tray::raise(&opener, token)))?;
     let events = app.handle();
+    let favorites_ui = app.handle();
+    let favorites_stop = stop.clone();
+    // The read is never joined. On Quit only queued saves get a short grace
+    // period, and the worker stops posting UI updates after Stop.
+    if let Err(error) = std::thread::Builder::new()
+        .name("papertoy-favorites".into())
+        .spawn(move || {
+            let loaded = favorites::Favorites::load(&favorites_dir);
+            if favorites_stop.load(Ordering::Acquire) {
+                return;
+            }
+            favorites_ui.update(move |s, _| s.favorites_loaded(loaded));
+            favorites_rx.run(
+                |text| favorites::Favorites::save(&favorites_dir, text),
+                |result| {
+                    if !favorites_stop.load(Ordering::Acquire) {
+                        favorites_ui.update(move |s, _| s.favorites_saved(result));
+                    }
+                },
+            );
+        })
+    {
+        app.handle().update(move |s, _| {
+            s.favorites_loaded(favorites::Favorites::default());
+            s.favorites_saved(Err(error));
+        });
+    }
+    let live = start_live_preview(
+        preview_helper.clone(),
+        has_native_previews,
+        app.handle(),
+        stop.clone(),
+        &transactions_alive,
+    );
     let drop_catalog = if let Some((bin, alive)) = drop_catalog {
         let ui = app.handle();
         let quitting = stop.clone();
@@ -452,23 +542,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s.refresh_tray();
     });
     let ui = app.handle();
-    let live = if let Some(helper) = preview_helper.clone() {
-        match live_preview::new(helper, app.handle(), stop.clone()) {
-            Ok((control, worker)) => {
-                app.handle().update(move |s, _| {
-                    s.live_preview = Some(control);
-                    s.sync_live_preview();
-                });
-                Some(worker)
-            }
-            Err(error) => {
-                eprintln!("PaperToy: Live preview unavailable; using still previews: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     let updates = app.handle();
     let still_updates = app.handle();
     let still_helper = preview_helper.clone();
@@ -552,6 +625,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             };
                         updates.update(move |s, _| s.preview_finished(request, result));
                     }
+                    Ok(validator::Request::ExportMashup(request)) => {
+                        let result = request.run(&stopping);
+                        updates.update(move |s, _| {
+                            s.mashup_export_pending = false;
+                            s.mashup_export_notice = result.unwrap_or_else(|e| e);
+                        });
+                    }
                     Ok(validator::Request::Format(source)) => {
                         let result = preview_helper
                             .as_ref()
@@ -578,21 +658,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let updates = app.handle();
         match std::thread::Builder::new()
             .name("runepaper-updater".into())
-            .spawn(move || {
-                let _alive = alive;
-                while !stopping.load(Ordering::Acquire) {
-                    let request = match requests.recv_timeout(std::time::Duration::from_millis(100))
-                    {
-                        Ok(request) => request,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(_) => break,
-                    };
-                    let state = updater::perform(&bin, request, &stopping);
-                    if !stopping.load(Ordering::Acquire) {
-                        updates.update(move |s, _| s.update_finished(request, state));
-                    }
-                }
-            }) {
+            .spawn(move || run_updater(bin, requests, alive, stopping, updates))
+        {
             Ok(worker) => Some(worker),
             Err(error) => {
                 app.handle().update(move |s, _| {
@@ -644,6 +711,129 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn star_then_immediate_quit_persists_latest_favorites_on_reopen() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile");
+        let (queue, saves) = favorites::save_channel();
+        let mut settings = Settings {
+            favorites_worker: Some(queue),
+            profile_dir: path.clone(),
+            ..Default::default()
+        };
+        let stop = settings.stop.clone();
+        let worker = std::thread::spawn(move || {
+            // Don't let the worker consume any writes before the Quit path.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            saves.run(
+                |text| favorites::Favorites::save(&path, text),
+                |result| result.unwrap(),
+            );
+        });
+        let old = favorites::local(std::path::Path::new("/old.glsl"));
+        let new = favorites::local(std::path::Path::new("/new.glsl"));
+        settings.toggle_favorite(old.clone());
+        settings.toggle_favorite(old.clone());
+        settings.toggle_favorite(new.clone());
+        quit(&mut settings);
+        // Read before joining, like a new Settings window opening after Quit.
+        let reopened = favorites::Favorites::load(&settings.profile_dir);
+        worker.join().unwrap();
+        assert!(reopened.contains(&new) && !reopened.contains(&old));
+    }
+
+    #[test]
+    fn quit_skips_favorites_flush_while_initial_read_is_blocked() {
+        use std::time::{Duration, Instant};
+        let (queue, blocked_reader) = favorites::save_channel();
+        let mut settings = Settings {
+            favorites: favorites::Favorites::loading(),
+            favorites_worker: Some(queue),
+            ..Default::default()
+        };
+        // An optimistic star still belongs to the startup merge, not the
+        // save queue. Keep the worker's receiver held until after Quit.
+        settings.toggle_favorite(favorites::community("before-load"));
+        let began = Instant::now();
+        quit(&mut settings);
+        let elapsed = began.elapsed();
+        drop(blocked_reader);
+        assert!(
+            elapsed < Duration::from_millis(125),
+            "Quit took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn quit_bounds_the_wait_for_a_stalled_favorites_save() {
+        use std::time::{Duration, Instant};
+        let (queue, saves) = favorites::save_channel();
+        let (started, saving) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            saves.run(
+                |_| {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                },
+                |_| {},
+            );
+        });
+        let mut settings = Settings {
+            favorites_worker: Some(queue),
+            ..Default::default()
+        };
+        settings.toggle_favorite(favorites::community("queued"));
+        saving.recv_timeout(Duration::from_secs(2)).unwrap();
+        let began = Instant::now();
+        quit(&mut settings);
+        let elapsed = began.elapsed();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            (Duration::from_millis(225)..Duration::from_millis(500)).contains(&elapsed),
+            "Quit took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn quit_with_idle_updater_and_no_preview_worker_does_not_wait_for_deadline() {
+        use std::time::{Duration, Instant};
+        let app = App::new(AppSpec::new(
+            "quit test",
+            (800., 600.),
+            Settings::default,
+            settings::view,
+        ));
+        let (workers, quit_workers) = std::sync::mpsc::channel();
+        let (update_worker, requests) = sync_channel(1);
+        let mut settings = Settings {
+            updater: Some("/not-run-idle-updater".into()),
+            update_worker: Some(update_worker),
+            quit_workers: Some(quit_workers),
+            ..Default::default()
+        };
+        let ui = app.handle();
+        let stop = settings.stop.clone();
+        assert!(start_live_preview(None, false, ui.clone(), stop.clone(), &workers).is_none());
+        let bin = settings.updater.clone().unwrap();
+        let updater = std::thread::spawn(move || run_updater(bin, requests, workers, stop, ui));
+        let began = Instant::now();
+        quit(&mut settings);
+        let elapsed = began.elapsed();
+        updater.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "Quit took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn updater_cli_is_optional_last_wins_and_requires_a_value() {

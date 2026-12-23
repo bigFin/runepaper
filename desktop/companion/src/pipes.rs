@@ -16,6 +16,8 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         theme,
         joints,
         seed,
+        speed,
+        pipe_count,
     } = engine
     else {
         return Err(io::Error::other("Expected 3D Pipes"));
@@ -25,6 +27,10 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         match theme {
             PipesTheme::Classic => "classic",
             PipesTheme::Jade => "jade",
+            PipesTheme::Everforest => "everforest",
+            PipesTheme::Cyber => "cyber",
+            PipesTheme::Copper => "copper",
+            PipesTheme::Mono => "mono",
         }
         .into(),
         "--joints".into(),
@@ -36,6 +42,12 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     ];
     if let Some(seed) = seed {
         args.extend(["--seed".into(), seed.to_string()]);
+    }
+    if let Some(speed) = speed {
+        args.extend(["--speed".into(), speed.to_string()]);
+    }
+    if let Some(count) = pipe_count {
+        args.extend(["--pipe-count".into(), count.to_string()]);
     }
     Ok(args)
 }
@@ -110,6 +122,8 @@ pub fn fixture() -> ConfirmedProfile {
     ConfirmedProfile {
         engine: Engine::Pipes {
             theme: PipesTheme::Jade,
+            speed: None,
+            pipe_count: None,
             joints: PipesJoints::Mixed,
             seed: Some(u64::MAX),
         },
@@ -140,6 +154,8 @@ fn literal_arguments_and_capabilities() {
     p.selected_output = DisplayTarget::Named("DP-1".into());
     p.engine = Engine::Pipes {
         theme: PipesTheme::Classic,
+        speed: None,
+        pipe_count: None,
         joints: PipesJoints::Classic,
         seed: None,
     };

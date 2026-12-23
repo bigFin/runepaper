@@ -62,22 +62,8 @@ pub fn encode_render_params(
     recipe: store::AudioRecipe,
     controls: store::AudioControls,
 ) -> [u8; 12] {
-    use store::{AudioRecipe, AudioVisualStyle};
-    let style = match controls.visual_style {
-        AudioVisualStyle::Blend => 0,
-        AudioVisualStyle::Pulse => 1,
-        AudioVisualStyle::Drift => 2,
-        AudioVisualStyle::Strobe => 3,
-        AudioVisualStyle::Heat => 4,
-    };
-    let effect = match recipe {
-        AudioRecipe::ShaderOnly => 0,
-        AudioRecipe::SoftGlow => 1,
-        AudioRecipe::PulseZoom => 2,
-        AudioRecipe::HeatShift => 3,
-        AudioRecipe::ImpactFlash => 4,
-        AudioRecipe::ShockRing => 5,
-    };
+    let style = controls.visual_style.wire_id();
+    let effect = recipe.wire_id();
     let flags = u8::from(controls.time_reactive) | (u8::from(controls.visual_reactive) << 1);
     let [t0, t1] = controls.time_strength_percent.to_be_bytes();
     let [v0, v1] = controls.visual_strength_percent.to_be_bytes();
@@ -411,6 +397,8 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
                 AudioVisualStyle::Drift => Some("drift"),
                 AudioVisualStyle::Strobe => Some("strobe"),
                 AudioVisualStyle::Heat => Some("heat"),
+                AudioVisualStyle::Aurora => Some("aurora"),
+                AudioVisualStyle::Liquid => Some("liquid"),
             };
             if let Some(style) = style {
                 args.extend(["--audio-visual-style".into(), style.into()]);
@@ -423,6 +411,9 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
             AudioRecipe::HeatShift => Some("heat-shift"),
             AudioRecipe::ImpactFlash => Some("impact-flash"),
             AudioRecipe::ShockRing => Some("shock-ring"),
+            AudioRecipe::PrismBloom => Some("prism-bloom"),
+            AudioRecipe::BassRipple => Some("bass-ripple"),
+            AudioRecipe::KaleidoPulse => Some("kaleido-pulse"),
         };
         if let Some(recipe) = recipe {
             args.extend(["--audio-recipe".into(), recipe.into()]);
@@ -1235,11 +1226,16 @@ while h := sys.stdin.buffer.read(16):
             HeatShift,
             ImpactFlash,
             ShockRing,
+            PrismBloom,
+            BassRipple,
+            KaleidoPulse,
         ]
         .into_iter()
         .enumerate()
         {
-            for (style, visual_style) in [Blend, Pulse, Drift, Strobe, Heat].into_iter().enumerate()
+            for (style, visual_style) in [Blend, Pulse, Drift, Strobe, Heat, Aurora, Liquid]
+                .into_iter()
+                .enumerate()
             {
                 for flags in 0..4 {
                     let controls = store::AudioControls {
@@ -1321,12 +1317,17 @@ while h := sys.stdin.buffer.read(16):
                 (AudioRecipe::HeatShift, "heat-shift"),
                 (AudioRecipe::ImpactFlash, "impact-flash"),
                 (AudioRecipe::ShockRing, "shock-ring"),
+                (AudioRecipe::PrismBloom, "prism-bloom"),
+                (AudioRecipe::BassRipple, "bass-ripple"),
+                (AudioRecipe::KaleidoPulse, "kaleido-pulse"),
             ] {
                 for (visual_style, style_id) in [
                     (AudioVisualStyle::Pulse, "pulse"),
                     (AudioVisualStyle::Drift, "drift"),
                     (AudioVisualStyle::Strobe, "strobe"),
                     (AudioVisualStyle::Heat, "heat"),
+                    (AudioVisualStyle::Aurora, "aurora"),
+                    (AudioVisualStyle::Liquid, "liquid"),
                 ] {
                     for mode in [AudioMode::Off, AudioMode::SystemPlayback] {
                         for visual_reactive in [false, true] {

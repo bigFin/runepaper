@@ -29,6 +29,7 @@ pub enum Request {
     Project(Arc<crate::common_import::Project>),
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
+    ExportMashup(crate::drop::MashupExport),
 }
 
 pub struct StillPreview {
@@ -350,7 +351,7 @@ pub(crate) fn run_job(
     bounded(cmd, source, deadline, output_limit, cancelled)
 }
 
-fn bounded(
+pub(crate) fn bounded(
     mut cmd: Command,
     source: &[u8],
     deadline: Instant,
@@ -524,12 +525,14 @@ pub fn preview_pipes(request: &StillPreview) -> Result<Vec<u8>, String> {
         let cancelled = Some(&request.cancelled);
         wait_for_preview(request)?;
         let mut cmd = Command::new(bin);
-        cmd.env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .args(crate::pipes::style(engine)?)
-            .args(["--freeze-at", "120", "--export-still-png", "384", "216"]);
-        crate::pipes::protect_child(&mut cmd);
+        cmd.args(crate::pipes::style(engine)?).args([
+            "--freeze-at",
+            "120",
+            "--export-still-png",
+            "384",
+            "216",
+        ]);
+        crate::native::headless(&mut cmd);
         let reply = bounded(
             cmd,
             &[],
@@ -557,10 +560,7 @@ pub fn preview_drop(request: &StillPreview) -> Result<Vec<u8>, String> {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("still.png");
         let mut cmd = Command::new(bin);
-        cmd.env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .args(crate::drop::style(engine)?)
+        cmd.args(crate::drop::style(engine)?)
             .arg("--export-still-png")
             .arg(&output)
             .args([
@@ -572,7 +572,7 @@ pub fn preview_drop(request: &StillPreview) -> Result<Vec<u8>, String> {
                 "20",
                 "--test-beat",
             ]);
-        crate::native::protect_child(&mut cmd);
+        crate::native::headless(&mut cmd);
         let reply = bounded(
             cmd,
             &[],

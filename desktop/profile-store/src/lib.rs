@@ -130,8 +130,31 @@ pub enum AudioRecipe {
     HeatShift,
     ImpactFlash,
     ShockRing,
+    PrismBloom,
+    BassRipple,
+    KaleidoPulse,
 }
 impl AudioRecipe {
+    pub fn wire_id(self) -> u8 {
+        match self {
+            Self::ShaderOnly => 0,
+            Self::SoftGlow => 1,
+            Self::PulseZoom => 2,
+            Self::HeatShift => 3,
+            Self::ImpactFlash => 4,
+            Self::ShockRing => 5,
+            Self::PrismBloom => 6,
+            Self::BassRipple => 7,
+            Self::KaleidoPulse => 8,
+        }
+    }
+    pub fn new_recipe_strength(self) -> Option<u8> {
+        match self {
+            Self::PrismBloom | Self::BassRipple => Some(65),
+            Self::KaleidoPulse => Some(60),
+            _ => None,
+        }
+    }
     fn is_shader_only(&self) -> bool {
         *self == Self::ShaderOnly
     }
@@ -156,9 +179,22 @@ pub enum AudioVisualStyle {
     Drift,
     Strobe,
     Heat,
+    Aurora,
+    Liquid,
 }
 
 impl AudioVisualStyle {
+    pub fn wire_id(self) -> u8 {
+        match self {
+            Self::Blend => 0,
+            Self::Pulse => 1,
+            Self::Drift => 2,
+            Self::Strobe => 3,
+            Self::Heat => 4,
+            Self::Aurora => 5,
+            Self::Liquid => 6,
+        }
+    }
     fn is_blend(&self) -> bool {
         *self == Self::Blend
     }
@@ -493,6 +529,10 @@ pub enum Engine {
             skip_serializing_if = "Option::is_none"
         )]
         seed: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<DropNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipe_count: Option<u8>,
     },
 }
 
@@ -561,6 +601,10 @@ pub struct AudioSettings {
 pub enum PipesTheme {
     Classic,
     Jade,
+    Everforest,
+    Cyber,
+    Copper,
+    Mono,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -665,7 +709,15 @@ impl ConfirmedProfile {
                     return Err("MilkDrop supports display selection and a 1–240 FPS cap only.");
                 }
             }
-            Engine::Pipes { .. } => {
+            Engine::Pipes {
+                speed, pipe_count, ..
+            } => {
+                if speed.is_some_and(|v| !(0.25..=4.0).contains(&f64::from(v))) {
+                    return Err("Pipe speed must be from 0.25 to 4.");
+                }
+                if pipe_count.is_some_and(|v| !(1..=8).contains(&v)) {
+                    return Err("Pipe count must be from 1 to 8.");
+                }
                 if self.render.resolution.is_some()
                     || self.render.render_scale_percent.is_some()
                     || !self.overrides.is_empty()
