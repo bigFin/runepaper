@@ -14,12 +14,14 @@ mod emblem;
 mod favorites;
 mod file_browser;
 mod folders;
+mod glsl_import;
 mod live_meter;
 mod live_preview;
 mod lock_export;
 mod lock_still;
 mod login;
 mod native;
+mod paperx;
 mod pipes;
 mod playback_gate;
 mod preference_store;
@@ -159,6 +161,7 @@ fn parse_options(
 }
 
 fn quit(s: &mut Settings) {
+    s.glsl_import.cancel();
     s.lock_export.cancel();
     let video_pending = s.video_export.shutdown();
     s.set_meter_window_visible(false);
@@ -190,6 +193,8 @@ fn quit(s: &mut Settings) {
     if video_pending
         || s.pipes_renderer.is_some()
         || s.drop_renderer.is_some()
+        || s.paperx_renderer.is_some()
+        || s.glsl_import_activity.busy()
         || s.meter_renderer.is_some()
         || s.updater.is_some()
         || s.per_monitor
@@ -204,7 +209,14 @@ fn quit(s: &mut Settings) {
         // preview, video export, catalog and updater workers to reap their children, with one shared
         // deadline. The channel closes when the last worker drops its token.
         if let Some(workers) = s.quit_workers.take() {
-            let _ = workers.recv_timeout(std::time::Duration::from_secs(2));
+            let timeout = if s.paperx_renderer.is_some() {
+                // An interrupted candidate can be reaped before the active
+                // set. Preview workers shut down concurrently with both.
+                paperx::TERM_GRACE * 2 + std::time::Duration::from_secs(1)
+            } else {
+                std::time::Duration::from_secs(2)
+            };
+            let _ = workers.recv_timeout(timeout);
         }
     }
     if let Some(primary) = &s.session_endpoint {
@@ -338,14 +350,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::var_os("RUNEPAPER_DROP_ENGINE").map(PathBuf::from),
         path.as_deref(),
     );
-    let has_native_previews = pipes_renderer.is_some() || drop_renderer.is_some();
+    let paperx_renderer = paperx::discover();
+    let has_native_previews =
+        pipes_renderer.is_some() || drop_renderer.is_some() || paperx_renderer.is_some();
     let video_renderer = renderer.clone();
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let wallpaper_topology = owned.topology.clone();
     owned.pipes_renderer = pipes_renderer.clone();
     owned.drop_renderer = drop_renderer.clone();
+    owned.paperx_renderer = paperx_renderer.clone();
     let (transactions_alive, quit_workers) = std::sync::mpsc::channel();
     let drop_catalog = drop_renderer
+        .clone()
+        .map(|bin| (bin, transactions_alive.clone()));
+    let paperx_catalog = paperx_renderer
         .clone()
         .map(|bin| (bin, transactions_alive.clone()));
     let validator_alive = transactions_alive.clone();
@@ -394,6 +412,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             pipes_renderer,
             pipes,
             drop_renderer,
+            paperx_renderer,
+            paperx_draft: settings::PaperXDraft::new(
+                Default::default(),
+                output
+                    .clone()
+                    .map(papertoy_profile_store::DisplayTarget::Named)
+                    .unwrap_or(papertoy_profile_store::DisplayTarget::All),
+            ),
             updater,
             update_worker,
             drop_draft: settings::DropDraft::with_output(
@@ -464,6 +490,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     })
     .on_close(|s, _| {
+        s.glsl_import.cancel();
         s.lock_export.cancel();
         s.editor.invalidate();
         s.preview_window_closed();
@@ -545,6 +572,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stop.clone(),
         &transactions_alive,
     );
+    let paperx_catalog = if let Some((bin, alive)) = paperx_catalog {
+        let ui = app.handle();
+        let quitting = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("runepaper-paperx-catalog".into())
+            .spawn(move || {
+                let _alive = alive;
+                let result = paperx::catalog(&bin, &quitting);
+                if !quitting.load(Ordering::Acquire) {
+                    ui.update(move |s, _| s.paperx_catalog = Some(result));
+                }
+            });
+        if worker.is_err() {
+            app.handle().update(|s, _| {
+                s.paperx_catalog = Some(Err("Could not start the paperx catalog worker.".into()))
+            });
+        }
+        worker.ok()
+    } else {
+        None
+    };
     let drop_catalog = if let Some((bin, alive)) = drop_catalog {
         let ui = app.handle();
         let quitting = stop.clone();
@@ -692,6 +740,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             s.sync_live_preview();
                         });
                     }
+                    Ok(validator::Request::LocalGlsl(work)) => {
+                        let (job, result) = work.run(preview_helper.as_deref());
+                        updates.update(move |s, tx| glsl_import::finish(s, tx, job, result));
+                    }
                     Ok(validator::Request::Validate(source)) => {
                         let result = validator::validate(&compiler, &source);
                         updates.update(move |s, _| {
@@ -705,6 +757,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 validator::preview_pipes(&request)
                             } else if matches!(request.document, live_preview::Document::Drop(..)) {
                                 validator::preview_drop(&request)
+                            } else if matches!(request.document, live_preview::Document::PaperX(..))
+                            {
+                                validator::preview_paperx(&request)
                             } else {
                                 preview_helper
                                     .as_ref()
@@ -771,6 +826,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         worker
             .join()
             .map_err(|_| "MilkDrop catalog worker panicked")?;
+    }
+    if let Some(worker) = paperx_catalog {
+        worker
+            .join()
+            .map_err(|_| "XScreenSaver catalog worker panicked")?;
     }
     let _ = catalog_stop.send(catalog::Command::Stop);
     catalog.join().map_err(|_| "library worker panicked")?;

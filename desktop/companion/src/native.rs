@@ -14,26 +14,102 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) struct OwnedChild(pub(crate) Child);
+pub(crate) const DEFAULT_TERM_GRACE: Duration = Duration::from_millis(750);
+
+#[cfg(test)]
+#[test]
+fn paperx_grace_allows_slow_supervisor_to_reap_its_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("supervisor");
+    let shebang = include_str!("controller/mock_renderer.py")
+        .lines()
+        .next()
+        .unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            r#"{shebang}
+import signal, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+def cleanup(*args):
+    time.sleep(1.15)
+    child.terminate()
+    child.wait()
+    Path('clean').write_text(str(child.pid))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, cleanup)
+Path('ready').touch()
+while True: signal.pause()
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = Command::new(&script)
+        .current_dir(temp.path())
+        .spawn()
+        .unwrap();
+    let mut supervisor = OwnedChild::new(child, crate::paperx::TERM_GRACE);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !temp.path().join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(temp.path().join("ready").exists());
+    supervisor.begin_shutdown();
+    drop(supervisor);
+    let pid = std::fs::read_to_string(temp.path().join("clean")).unwrap();
+    assert!(!Path::new("/proc").join(pid).exists());
+}
+
+pub(crate) struct OwnedChild(pub(crate) Child, Duration, Option<Instant>);
+impl OwnedChild {
+    pub(crate) fn new(child: Child, grace: Duration) -> Self {
+        Self(child, grace, None)
+    }
+
+    fn begin_shutdown(&mut self) {
+        if self.2.is_none() {
+            self.2 = Some(request_term(&mut self.0, self.1));
+        }
+    }
+}
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        let child = &mut self.0;
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+        self.begin_shutdown();
+        if !wait_until_exit(&mut self.0, self.2.unwrap()) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
+    }
+}
+
+/// Allow supervising renderers to terminate and reap their own children.
+pub(crate) fn wait_for_term(child: &mut Child, grace: Duration) -> bool {
+    let deadline = request_term(child, grace);
+    wait_until_exit(child, deadline)
+}
+
+fn request_term(child: &mut Child, grace: Duration) -> Instant {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
         // An unreaped child retains its PID until wait.
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGTERM);
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    }
+    Instant::now() + grace
+}
+
+fn wait_until_exit(child: &mut Child, deadline: Instant) -> bool {
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
         }
-        let deadline = Instant::now() + Duration::from_millis(750);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 pub fn discover(
@@ -106,6 +182,15 @@ enum StatusLine {
     Rejected(u64, String),
 }
 
+#[derive(Debug)]
+pub(crate) struct ControlRejected(String);
+impl std::fmt::Display for ControlRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ControlRejected {}
+
 pub struct NativeRenderer {
     child: OwnedChild,
     status: io::PipeReader,
@@ -122,6 +207,8 @@ impl NativeRenderer {
         stop: &AtomicBool,
         mut guard: impl FnMut() -> io::Result<()>,
         timeout: Duration,
+        legacy_exit_codes: &[i32],
+        term_grace: Duration,
     ) -> io::Result<Option<Self>> {
         let mut live = args.clone();
         live.push("--live-control".into());
@@ -133,11 +220,20 @@ impl NativeRenderer {
             stop,
             &mut guard,
             timeout,
-            true,
+            legacy_exit_codes,
+            term_grace,
         ) {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                Self::start_mode(label, bin, args, output, stop, guard, timeout, false)
-            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Self::start_mode(
+                label,
+                bin,
+                args,
+                output,
+                stop,
+                guard,
+                timeout,
+                &[],
+                term_grace,
+            ),
             result => result,
         }
     }
@@ -152,10 +248,20 @@ impl NativeRenderer {
         guard: impl FnMut() -> io::Result<()>,
         timeout: Duration,
     ) -> io::Result<Option<Self>> {
-        Self::start_mode(label, bin, args, output, stop, guard, timeout, false)
+        Self::start_mode(
+            label,
+            bin,
+            args,
+            output,
+            stop,
+            guard,
+            timeout,
+            &[],
+            DEFAULT_TERM_GRACE,
+        )
     }
 
-    pub fn start_mode(
+    fn start_mode(
         label: &'static str,
         bin: &Path,
         args: Vec<String>,
@@ -163,8 +269,10 @@ impl NativeRenderer {
         stop: &AtomicBool,
         mut guard: impl FnMut() -> io::Result<()>,
         timeout: Duration,
-        live: bool,
+        legacy_exit_codes: &[i32],
+        term_grace: Duration,
     ) -> io::Result<Option<Self>> {
+        let live = !legacy_exit_codes.is_empty();
         let (status, writer) = io::pipe()?;
         crate::validator::nonblocking(&status)?;
         let fd = writer.as_raw_fd();
@@ -187,9 +295,10 @@ impl NativeRenderer {
         };
         check()?;
         protect_child(&mut cmd);
-        let child = OwnedChild(
+        let child = OwnedChild::new(
             cmd.stdin(if live { Stdio::piped() } else { Stdio::null() })
                 .spawn()?,
+            term_grace,
         );
         if let Some(stdin) = &child.0.stdin {
             crate::validator::nonblocking(stdin)?;
@@ -207,13 +316,17 @@ impl NativeRenderer {
             check()?;
             let event = match r.event() {
                 Err(e) if live && e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // Legacy engines reject the flag with exit 2. Closing
+                    // A legacy engine can reject the flag before writing to
+                    // the status pipe. Closing
                     // the status fd does not mean the child is waitable yet.
                     let exit_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
                     loop {
                         check()?;
                         if let Some(exit) = r.child.0.try_wait()? {
-                            if exit.code() == Some(2) {
+                            if exit
+                                .code()
+                                .is_some_and(|code| legacy_exit_codes.contains(&code))
+                            {
                                 return Err(io::Error::new(io::ErrorKind::Unsupported, e));
                             }
                             break;
@@ -255,6 +368,10 @@ impl NativeRenderer {
 
     pub fn has_control(&self) -> bool {
         self.child.0.stdin.is_some()
+    }
+
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.child.begin_shutdown();
     }
 
     pub fn control(
@@ -299,9 +416,9 @@ impl NativeRenderer {
             match self.read_status()? {
                 Some(StatusLine::Ack(reply)) if reply == seq => return Ok(()),
                 Some(StatusLine::Rejected(reply, reason)) if reply == seq => {
-                    return Err(io::Error::other(format!(
+                    return Err(io::Error::other(ControlRejected(format!(
                         "{label} rejected live control: {reason}"
-                    )));
+                    ))));
                 }
                 Some(StatusLine::Playback(Status::Ready)) => (),
                 Some(_) => {

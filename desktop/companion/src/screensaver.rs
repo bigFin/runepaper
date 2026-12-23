@@ -405,6 +405,7 @@ pub(super) struct Manual(Arc<Mutex<ManualProcess>>);
 #[derive(Default)]
 struct ManualProcess {
     child: Option<Child>,
+    paperx: bool,
     closed: bool,
 }
 
@@ -459,7 +460,35 @@ impl Manual {
             });
         }
         process.child = Some(command.spawn().map_err(error)?);
+        process.paperx = false;
         Ok("Screensaver started. Move the pointer or press a key to dismiss it.".into())
+    }
+
+    pub fn start_paperx(
+        &self,
+        renderer: &Path,
+        profile: &Path,
+        engine: &papertoy_profile_store::Engine,
+    ) -> Result<String, String> {
+        let error = |e: io::Error| format!("Could not start XScreenSaver: {e}.");
+        let mut command = Command::new(renderer);
+        command
+            .args(crate::paperx::screensaver_args(engine).map_err(error)?)
+            .stdin(std::process::Stdio::null());
+        crate::native::protect_child(&mut command);
+        let mut process = self.0.lock().unwrap();
+        if process.closed {
+            return Err("Quitting; screensaver not started.".into());
+        }
+        process.stop();
+        let dir = open_profile(profile).map_err(error)?;
+        let (quiet, _quiet_file) = quiet::snapshot_in(dir.as_ref()).map_err(error)?;
+        if quiet.enabled {
+            return Err(MANUAL_QUIET_NOTICE.into());
+        }
+        process.child = Some(command.spawn().map_err(error)?);
+        process.paperx = true;
+        Ok("XScreenSaver started. Move the pointer or press a key to dismiss it.".into())
     }
 
     pub fn poll(&self) -> Option<String> {
@@ -498,8 +527,16 @@ impl Manual {
 impl ManualProcess {
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if self.paperx {
+                // paperx must receive TERM to reap its Xvfb and hack children.
+                drop(crate::native::OwnedChild::new(
+                    child,
+                    crate::paperx::TERM_GRACE,
+                ));
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }

@@ -6,9 +6,13 @@ use rune::tok::{space, type_};
 use rune::{El, LiveRegion, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, CodeEditor, ControlSize, Kit, TextInput};
 use std::{
+    ffi::CString,
     fs,
     io::{self, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -224,20 +228,97 @@ pub(crate) fn check_stem(stem: &str) -> io::Result<()> {
 }
 fn create_file(root: &Path, stem: &str, source: &[u8], ext: &str) -> io::Result<()> {
     check_stem(stem)?;
-    // An existing non-directory at the root isn't a shader-name collision.
-    fs::create_dir_all(root)
-        .map_err(|e| io::Error::other(format!("Cannot open the library folder: {e}")))?;
-    let dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
+    publish_new(root, &format!("{stem}.{ext}"), source)
+}
+
+/// Publish a complete file without replacing any existing directory entry.
+fn publish_new(root: &Path, filename: &str, source: &[u8]) -> io::Result<()> {
+    let dir = publication_dir(root, filename)?;
     let directory = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
     file.write_all(source)?;
     file.as_file().sync_all()?;
-    file.persist_noclobber(directory.join(format!("{stem}.{ext}")))
+    file.persist_noclobber(directory.join(filename))
         .map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Stage an import without a directory entry, even if the app exits mid-write.
+pub(crate) fn publish_import(
+    root: &Path,
+    filename: &str,
+    source: &[u8],
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = publication_dir(root, filename)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err(
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::EINVAL | libc::EISDIR | libc::ENOENT | libc::ENOSYS)
+            ) {
+                // A named fallback could leave debris on forced Quit. Fail safely
+                // rather than stage a name on a filesystem without O_TMPFILE.
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this library filesystem does not support unnamed temporary files; choose a library on a supported filesystem",
+                )
+            } else {
+                error
+            },
+        );
+    }
+    // SAFETY: openat returned a new, owned file descriptor.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    file.write_all(source)?;
+    file.sync_all()?;
+    let from = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+    let name = CString::new(filename).map_err(|_| io::ErrorKind::InvalidInput)?;
+    before_publish()?;
+    // Follow the procfs FD link without requiring CAP_DAC_READ_SEARCH.
+    // The target is relative to the pinned directory; linkat never replaces it.
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn publication_dir(root: &Path, filename: &str) -> io::Result<fs::File> {
+    if filename.is_empty()
+        || filename.starts_with('.')
+        || filename.contains(['/', '\\'])
+        || filename.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a filename, not a path.",
+        ));
+    }
+    // An existing non-directory at the root isn't a shader-name collision.
+    fs::create_dir_all(root)
+        .map_err(|e| io::Error::other(format!("Cannot open the library folder: {e}")))?;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)
 }
 
 fn show_local(s: &mut Settings) {

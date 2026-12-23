@@ -1,5 +1,6 @@
 //! Hand a Library directory to the desktop's default file browser.
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -59,13 +60,49 @@ fn handoff(folder: &Path, gio: Option<&Path>, timeout: Duration) -> String {
         Ok(_) => return format!("Cannot open {path}: it is not a folder."),
         Err(error) => return format!("Cannot open Library folder {path}: {error}"),
     }
+    handoff_target(
+        folder.as_os_str(),
+        &path.to_string(),
+        "file browser",
+        gio,
+        timeout,
+    )
+}
+
+pub(crate) fn open_uri(
+    uri: &'static str,
+    done: impl FnOnce(String) + Send + 'static,
+) -> std::io::Result<()> {
+    let gio = std::env::var_os("PAPERTOY_FILE_BROWSER").map(PathBuf::from);
+    thread::Builder::new()
+        .name("papertoy-uri-opener".into())
+        .spawn(move || {
+            done(handoff_target(
+                OsStr::new(uri),
+                uri,
+                "web browser",
+                gio.as_deref(),
+                TIMEOUT,
+            ))
+        })?;
+    Ok(())
+}
+
+fn handoff_target(
+    target: &OsStr,
+    path: &str,
+    browser: &str,
+    gio: Option<&Path>,
+    timeout: Duration,
+) -> String {
     let Some(gio) = gio.filter(|p| p.is_absolute()) else {
-        return "File browser opener unavailable. Start PaperToy with its packaged launcher."
-            .into();
+        return format!(
+            "The {browser} opener unavailable. Start PaperToy with its packaged launcher."
+        );
     };
     let mut child = match Command::new(gio)
         .args(["open", "--"])
-        .arg(folder)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -73,24 +110,24 @@ fn handoff(folder: &Path, gio: Option<&Path>, timeout: Duration) -> String {
     {
         Ok(child) => child,
         Err(error) => {
-            return format!("Could not launch the file browser opener for {path}: {error}");
+            return format!("Could not launch the {browser} opener for {path}: {error}");
         }
     };
     let start = Instant::now();
     let error = loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                return format!("Sent {path} to the system file browser.");
+                return format!("Sent {path} to the system {browser}.");
             }
             Ok(Some(status)) => {
                 return format!(
-                    "Could not open {path} in the file browser ({status}). Check your default file browser."
+                    "Could not open {path} in the {browser} ({status}). Check your default {browser}."
                 );
             }
             Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(50)),
-            Ok(None) => break format!("The file browser opener timed out for {path}. Try again."),
+            Ok(None) => break format!("The {browser} opener timed out for {path}. Try again."),
             Err(error) => {
-                break format!("Could not check the file browser opener for {path}: {error}");
+                break format!("Could not check the {browser} opener for {path}: {error}");
             }
         }
     };

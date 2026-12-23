@@ -120,6 +120,7 @@ pub enum Action {
     ),
     ApplyPipes(ConfirmedProfile),
     ApplyDrop(ConfirmedProfile),
+    ApplyPaperX(ConfirmedProfile),
     ApplyScene(WallpaperProfile),
     PerMonitor(Box<Action>),
     RemoveAssignment(String),
@@ -128,6 +129,7 @@ pub enum Action {
     UseAsScreensaver(PathBuf),
     SetScreensaverEnabled(bool),
     StartScreensaverNow(Vec<String>),
+    StartPaperXScreensaver(store::Engine),
     Retry,
 }
 impl Action {
@@ -141,12 +143,14 @@ impl Action {
 
     pub(crate) fn can_exit_quiet(&self) -> bool {
         match self {
-            Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_) | Self::ApplyScene(_) => {
-                true
-            }
+            Self::Apply(..)
+            | Self::ApplyPipes(_)
+            | Self::ApplyDrop(_)
+            | Self::ApplyPaperX(_)
+            | Self::ApplyScene(_) => true,
             Self::PerMonitor(inner) => matches!(
                 **inner,
-                Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_)
+                Self::Apply(..) | Self::ApplyPipes(_) | Self::ApplyDrop(_) | Self::ApplyPaperX(_)
             ),
             _ => false,
         }
@@ -322,6 +326,7 @@ pub struct Report {
     pub restored: Option<RestoredDraft>,
     pub restored_pipes: Option<ConfirmedProfile>,
     pub restored_drop: Option<ConfirmedProfile>,
+    pub restored_paperx: Option<ConfirmedProfile>,
     // Saved engine, independent of playback and one-shot draft restoration.
     pub saved_drop: bool,
     pub saved_pipes: bool,
@@ -475,11 +480,13 @@ pub struct Controller {
     renderer_matches_saved: bool,
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
+    pub paperx_renderer: Option<PathBuf>,
     manual_screensaver: screensaver::Manual,
     saved: Option<SavedProfile>,
     restored: Option<RestoredDraft>,
     restored_pipes: Option<ConfirmedProfile>,
     restored_drop: Option<ConfirmedProfile>,
+    restored_paperx: Option<ConfirmedProfile>,
     preset_preflight: Option<std::thread::JoinHandle<io::Result<()>>>,
     #[cfg(test)]
     before_preset_metadata: Option<BeforeProfileOperation>,
@@ -604,11 +611,13 @@ impl Controller {
             renderer_matches_saved: false,
             pipes_renderer: None,
             drop_renderer: None,
+            paperx_renderer: None,
             manual_screensaver: Default::default(),
             saved: None,
             restored: None,
             restored_pipes: None,
             restored_drop: None,
+            restored_paperx: None,
             preset_preflight: None,
             #[cfg(test)]
             before_preset_metadata: None,
@@ -650,6 +659,15 @@ impl Controller {
     }
     fn stop_renderers(&mut self) -> bool {
         let running = self.active.is_running();
+        // Independent paperx supervisors can reap concurrently. Start all TERM
+        // deadlines before waiting on any one output's producer shutdown.
+        if let Some(slots) = self.active.named_mut() {
+            for slot in slots.values_mut() {
+                if let OwnedRenderer::PaperX(renderer) = &mut slot.renderer {
+                    renderer.native.begin_shutdown();
+                }
+            }
+        }
         self.take_renderer();
         let names = self
             .active
@@ -713,6 +731,7 @@ impl Controller {
                 | Action::RemoveAssignment(_)
                 | Action::Apply(..)
                 | Action::ApplyDrop(_)
+                | Action::ApplyPaperX(_)
                 | Action::ApplyPipes(_)
                 | Action::ApplyScene(_)
                 | Action::MoveAudio(_)
@@ -729,7 +748,7 @@ impl Controller {
                 Action::Apply(_, DisplayTarget::Named(target), _, audio, ..) => {
                     target != owner && *audio == AudioMode::Off
                 }
-                Action::ApplyPipes(p) | Action::ApplyDrop(p) => {
+                Action::ApplyPipes(p) | Action::ApplyDrop(p) | Action::ApplyPaperX(p) => {
                     matches!(&p.selected_output, DisplayTarget::Named(target) if target != owner)
                         && p.engine.audio_mode() == AudioMode::Off
                 }
@@ -972,6 +991,10 @@ impl Controller {
         Ok(saved)
     }
     fn set_draft(&mut self, profile: &ConfirmedProfile) -> Result<Option<u8>, String> {
+        if matches!(profile.engine, store::Engine::PaperX { .. }) {
+            self.restored_paperx = Some(profile.clone());
+            return Ok(None);
+        }
         if matches!(profile.engine, store::Engine::Drop { .. }) {
             if self.drop_renderer.is_some() {
                 self.restored_drop = Some(profile.clone());
@@ -1013,6 +1036,9 @@ impl Controller {
             .as_ref()
             .and_then(|s| s.profile.single())
             .and_then(|p| crate::drop::settings(&p.engine).ok());
+        if self.restored_paperx.is_some() && self.paperx_renderer.is_none() {
+            return Ok(crate::paperx::MISSING.into());
+        }
         if saved_drop.is_some() && self.drop_renderer.is_none() {
             return Ok(if self.quiet().blocks_playback() {
                 format!("{} {}", self.quiet().status(), crate::drop::MISSING)
@@ -1094,11 +1120,7 @@ impl Controller {
         self.quiet.refresh(&self.dir, true);
         self.reconcile_quiet()
     }
-    fn start_screensaver_now(
-        &self,
-        outputs: Vec<String>,
-        quiet_epoch: u64,
-    ) -> Result<String, String> {
+    fn start_screensaver_now(&self, action: Action, quiet_epoch: u64) -> Result<String, String> {
         if self.quiet().blocks_playback() {
             return Err(screensaver::MANUAL_QUIET_NOTICE.into());
         }
@@ -1108,7 +1130,19 @@ impl Controller {
         if quiet_epoch != self.quiet.epoch {
             return Err("Quiet mode changed. Start the screensaver again when ready.".into());
         }
-        self.manual_screensaver.start(&self.bin, &self.dir, outputs)
+        match action {
+            Action::StartScreensaverNow(outputs) => {
+                self.manual_screensaver.start(&self.bin, &self.dir, outputs)
+            }
+            Action::StartPaperXScreensaver(engine) => self.manual_screensaver.start_paperx(
+                self.paperx_renderer
+                    .as_deref()
+                    .ok_or(crate::paperx::MISSING)?,
+                &self.dir,
+                &engine,
+            ),
+            _ => unreachable!(),
+        }
     }
     fn set_quiet(&mut self, enabled: bool) -> Result<String, String> {
         if self.quiet() == Quiet::Unavailable {
@@ -1383,7 +1417,7 @@ impl Controller {
             }
             Action::SetQuiet(enabled) => self.set_quiet(enabled),
             Action::ExitQuietThen(_) => unreachable!("only Apply actions can be wrapped"),
-            Action::StartScreensaverNow(_) => {
+            Action::StartScreensaverNow(_) | Action::StartPaperXScreensaver(_) => {
                 unreachable!("handled without touching wallpaper state")
             }
             Action::Resume | Action::ResumeFromQuiet => {
@@ -1520,7 +1554,9 @@ impl Controller {
             action => (action, false),
         };
         let profile = match action {
-            Action::ApplyPipes(profile) | Action::ApplyDrop(profile) => {
+            Action::ApplyPipes(profile)
+            | Action::ApplyDrop(profile)
+            | Action::ApplyPaperX(profile) => {
                 // The decoded engine determines the adapter; validation is also
                 // done before stopping the current child on Restore and Retry.
                 profile.validate()?;
@@ -1735,7 +1771,7 @@ impl Controller {
         let was_running = self.active.is_running();
         let was_native = matches!(
             self.active.shared(),
-            Some(OwnedRenderer::Drop(_) | OwnedRenderer::Pipes(_))
+            Some(OwnedRenderer::Drop(_) | OwnedRenderer::Pipes(_) | OwnedRenderer::PaperX(_))
         );
         let mut may_restore = false;
         let mut native_stop = None;
@@ -1785,7 +1821,9 @@ impl Controller {
                         was_native
                             || matches!(
                                 c.profile.engine,
-                                store::Engine::Drop { .. } | store::Engine::Pipes { .. }
+                                store::Engine::Drop { .. }
+                                    | store::Engine::Pipes { .. }
+                                    | store::Engine::PaperX { .. }
                             )
                     }) =>
             {
@@ -2209,8 +2247,11 @@ impl Controller {
         };
         let paper = match &c.profile.engine {
             store::Engine::PaperToy { .. } => Some(wire::shader(&c.profile)?),
-            store::Engine::Pipes { .. } | store::Engine::Drop { .. } => None,
+            store::Engine::Pipes { .. }
+            | store::Engine::Drop { .. }
+            | store::Engine::PaperX { .. } => None,
         };
+        let paperx = matches!(c.profile.engine, store::Engine::PaperX { .. });
         let drop_settings = crate::drop::settings(&c.profile.engine).ok();
         if drop_settings.is_some() && self.drop_renderer.is_none() {
             return Err(crate::drop::MISSING.into());
@@ -2265,6 +2306,12 @@ impl Controller {
         };
         let native = if paper.is_some() {
             None
+        } else if paperx {
+            crate::paperx::args(&c.profile).map_err(|e| e.to_string())?;
+            Some((
+                self.paperx_renderer.clone().ok_or(crate::paperx::MISSING)?,
+                crate::paperx::TITLE,
+            ))
         } else if let Some(settings) = drop_settings {
             // Validate arguments even for a pending microphone prompt. Actual
             // renderer startup still takes the separate consent flag below.
@@ -2406,15 +2453,21 @@ impl Controller {
                 emit(progress);
                 if let ActiveSet::Shared(Some(slot)) = &mut self.active {
                     let mut guard = self.quiet.guard(&self.dir);
-                    native_live =
+                    let update =
                         Slot::update_native(&mut slot.renderer, &slot.applied, &c.profile, || {
                             guard()?;
                             if stop.requested() || self.stop.load(Ordering::Acquire) {
                                 return Err(io::ErrorKind::Interrupted.into());
                             }
                             Ok(())
-                        })
-                        .is_ok();
+                        });
+                    if let Err(error) = &update
+                        && paperx
+                        && crate::paperx::kept_previous(error)
+                    {
+                        return Err(format!("{error}. The previous wallpaper is unchanged."));
+                    }
+                    native_live = update.is_ok();
                 }
                 if !native_live {
                     // A partial update is not a confirmed snapshot. Never
@@ -2472,7 +2525,14 @@ impl Controller {
                     progress.save_stop = native_stop.clone();
                     emit(progress);
                 }
-                let started = if drop_settings.is_some() {
+                let started = if paperx {
+                    let mut quiet_guard = self.quiet.guard(&self.dir);
+                    crate::paperx::PaperXRenderer::start(&bin, &c.profile, &self.stop, || {
+                        quiet_guard()?;
+                        check_stop()
+                    })
+                    .map(|r| r.map(OwnedRenderer::PaperX))
+                } else if drop_settings.is_some() {
                     let mut quiet_guard = self.quiet.guard(&self.dir);
                     crate::drop::DropRenderer::start(
                         &bin,
@@ -2670,6 +2730,7 @@ impl Controller {
             restored: self.restored.take(),
             restored_pipes: self.restored_pipes.take(),
             restored_drop: self.restored_drop.take(),
+            restored_paperx: self.restored_paperx.take(),
             restored_brightness: self.restored_brightness.take(),
             confirmed_apply: self.confirmed_apply.take(),
             ..self.status_report(id, text, quiet_event)
@@ -2790,12 +2851,16 @@ impl Controller {
                 }
             }
             let text = match job {
-                Ok(Job(_, Action::StartScreensaverNow(outputs), quiet_epoch)) => {
+                Ok(Job(
+                    _,
+                    action @ (Action::StartScreensaverNow(_) | Action::StartPaperXScreensaver(_)),
+                    quiet_epoch,
+                )) => {
                     if let Some(text) = self.refresh_quiet() {
                         emit(self.report(id, text, true));
                     }
                     let text = self
-                        .start_screensaver_now(outputs, quiet_epoch)
+                        .start_screensaver_now(action, quiet_epoch)
                         .unwrap_or_else(|e| e);
                     emit(Report {
                         text,

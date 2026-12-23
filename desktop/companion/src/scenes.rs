@@ -299,6 +299,45 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn paperx_scene_and_existing_glsl_scene_round_trip_together() {
+        let dir = directory();
+        let path = dir.path();
+        let glsl: WallpaperProfile = shader().into();
+        let paperx: WallpaperProfile = crate::paperx::fixture("bsod").into();
+        let old_scene = |wallpaper| Scene {
+            name: "Before round 4".into(),
+            wallpaper,
+        };
+        let old = toml::to_string(&Document {
+            scenes: vec![old_scene(glsl.clone())],
+        })
+        .unwrap();
+        Scenes::save(path, &old).unwrap();
+        assert_eq!(
+            Scenes::read(path)
+                .unwrap()
+                .get("before round 4")
+                .unwrap()
+                .wallpaper,
+            glsl
+        );
+        let both = toml::to_string(&Document {
+            scenes: vec![
+                old_scene(glsl.clone()),
+                Scene {
+                    name: "Matrix".into(),
+                    wallpaper: paperx.clone(),
+                },
+            ],
+        })
+        .unwrap();
+        Scenes::save(path, &both).unwrap();
+        let result = Scenes::read(path).unwrap();
+        assert_eq!(result.get("before round 4").unwrap().wallpaper, glsl);
+        assert_eq!(result.get("matrix").unwrap().wallpaper, paperx);
+    }
+
+    #[test]
     fn exact_snapshot_round_trips_all_policies_and_engines_without_touching_launcher() {
         let dir = directory();
         let dir = dir.path();

@@ -94,8 +94,8 @@ The Community check validates all offline shaders and saves silent, Test beat,
 compares the same shader time in both live modes to separate the audio response
 from ordinary animation.
 
-The Nix desktop build runs the companion's locked Rust tests. Run the separate
-profile-store lock with `cargo test --locked --manifest-path
+The Nix desktop build runs the companion and profile-store locked Rust tests.
+Run just the profile-store tests with `cargo test --locked --manifest-path
 desktop/profile-store/Cargo.toml`. `tests/home-manager.nix` takes a
 Home Manager flake and the RunePaper flake as `homeManager` and `papertoy`
 respectively and evaluates the generated package, service and marker choices
@@ -151,3 +151,21 @@ and stereo links. It
 also checks Quit with a running wallpaper and a stalled preview, and verifies
 that disabled discovery doesn't write the saved profile. Pass `--older-drop`
 with a pre-stream executable to verify still preview and legacy wallpaper startup.
+
+To verify XScreenSaver, supply a paperx package with `--live-control`:
+
+```sh
+python3 tests/paperx-package.py --package "$desktop" --renderer "$renderer" \
+  --paperx "$paperx/bin/paperx" --evidence "$new_paperx_evidence_dir"
+```
+
+The private Sway fixture sets `RUNEPAPER_PAPERX`. It checks the catalog and
+opaque animated frame stream without a display, live playback and same-PID
+hack swaps, Saved Scenes handoffs, no audio streams, and reaping of paperx,
+Xvfb, and hack children. It also starts RunePaper without paperx, checks that
+the saved wallpaper is not rewritten, and uses `wl-copy` and `wl-paste` to
+exercise compiler diagnostics and successful local GLSL import. A private
+default HTTPS handler checks that **Open Shadertoy** hands off only the fixed
+URL without starting a browser. A private tray then interrupts real two-output
+HACK warm-ups with Pause, Quiet and Quit; each check requires all current and
+warming producers to be reaped before the fixture cleans up.

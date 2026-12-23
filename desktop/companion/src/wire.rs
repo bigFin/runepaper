@@ -230,18 +230,19 @@ pub enum OwnedRenderer {
     PaperToy(Renderer),
     Pipes(crate::pipes::PipesRenderer),
     Drop(crate::drop::DropRenderer),
+    PaperX(crate::paperx::PaperXRenderer),
 }
 impl OwnedRenderer {
     pub fn papertoy(&self) -> Option<&Renderer> {
         match self {
             Self::PaperToy(r) => Some(r),
-            Self::Pipes(_) | Self::Drop(_) => None,
+            Self::Pipes(_) | Self::Drop(_) | Self::PaperX(_) => None,
         }
     }
     pub fn papertoy_mut(&mut self) -> Option<&mut Renderer> {
         match self {
             Self::PaperToy(r) => Some(r),
-            Self::Pipes(_) | Self::Drop(_) => None,
+            Self::Pipes(_) | Self::Drop(_) | Self::PaperX(_) => None,
         }
     }
     pub fn audio(&self) -> Option<store::AudioMode> {
@@ -249,6 +250,7 @@ impl OwnedRenderer {
             Self::PaperToy(r) => Some(r.audio),
             Self::Pipes(r) => Some(r.1),
             Self::Drop(r) => Some(r.audio),
+            Self::PaperX(_) => Some(store::AudioMode::Off),
         }
     }
     pub fn output(&self) -> &DisplayTarget {
@@ -256,6 +258,7 @@ impl OwnedRenderer {
             Self::PaperToy(r) => &r.output,
             Self::Pipes(r) => r.output(),
             Self::Drop(r) => &r.native.output,
+            Self::PaperX(r) => &r.native.output,
         }
     }
     pub fn poll_output_lost(
@@ -266,6 +269,9 @@ impl OwnedRenderer {
             Self::PaperToy(r) => r.poll_output_lost(guard),
             Self::Pipes(r) => Ok(r.event()? == Some(crate::native::Status::WaitingForOutput)),
             Self::Drop(r) => Ok(r.native.event()? == Some(crate::native::Status::WaitingForOutput)),
+            Self::PaperX(r) => {
+                Ok(r.native.event()? == Some(crate::native::Status::WaitingForOutput))
+            }
         }
     }
 }

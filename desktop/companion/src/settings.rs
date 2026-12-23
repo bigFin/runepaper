@@ -1,5 +1,7 @@
 mod milkdrop;
+mod xscreen;
 pub(crate) use milkdrop::DropDraft;
+pub(crate) use xscreen::Draft as PaperXDraft;
 
 use crate::catalog::{Command, Listing};
 use crate::controller::{
@@ -111,8 +113,16 @@ pub(super) enum Workspace {
     Community,
     Shadertoy,
     Import,
+    LocalGlsl,
     Pipes,
     Drop,
+    PaperX,
+}
+
+impl Workspace {
+    fn is_native(self) -> bool {
+        matches!(self, Self::Pipes | Self::Drop | Self::PaperX)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,6 +175,7 @@ pub(super) struct MonitorDraft {
     workspace: Workspace,
     pipes: PipesDraft,
     drop: DropDraft,
+    paperx: xscreen::Draft,
     shader: Option<PathBuf>,
     confirmed: Option<PathBuf>,
     bundle: Option<papertoy_profile_store::BundleRef>,
@@ -346,6 +357,11 @@ pub struct Settings {
     pub(super) mashup_export_pending: bool,
     pub(super) mashup_export_notice: String,
     pub(crate) drop_draft: DropDraft,
+    pub(crate) paperx_renderer: Option<PathBuf>,
+    pub(crate) paperx_catalog: Option<Result<Vec<crate::paperx::Hack>, String>>,
+    pub(crate) paperx_draft: xscreen::Draft,
+    pub(crate) glsl_import: crate::glsl_import::Panel,
+    pub(crate) glsl_import_activity: crate::glsl_import::Activity,
     pub(super) pipes: PipesDraft,
     pub(super) workspace: Workspace,
     pub(super) page: Page,
@@ -565,12 +581,16 @@ impl Settings {
     }
 
     fn take_monitor_draft(&mut self) -> MonitorDraft {
+        if self.workspace == Workspace::LocalGlsl {
+            self.switch_workspace(Workspace::Local);
+        }
         MonitorDraft {
             source_generation: std::mem::take(&mut self.source_generation),
             audio_edits: std::mem::take(&mut self.audio_edits),
             workspace: std::mem::take(&mut self.workspace),
             pipes: std::mem::take(&mut self.pipes),
             drop: std::mem::take(&mut self.drop_draft),
+            paperx: std::mem::take(&mut self.paperx_draft),
             shader: self.draft.take(),
             confirmed: self.confirmed_shader.take(),
             bundle: self.confirmed_bundle.take(),
@@ -593,6 +613,7 @@ impl Settings {
         self.workspace = d.workspace;
         self.pipes = d.pipes;
         self.drop_draft = d.drop;
+        self.paperx_draft = d.paperx;
         self.draft = d.shader;
         self.confirmed_shader = d.confirmed;
         self.confirmed_bundle = d.bundle;
@@ -611,6 +632,7 @@ impl Settings {
         if let Some(output) = &self.output {
             self.pipes.output = output.clone();
             self.drop_draft.output = output.clone();
+            self.paperx_draft.output = output.clone();
         }
         self.reset_preview();
         self.sync_editor(false);
@@ -666,6 +688,10 @@ impl Settings {
             Engine::Drop { .. } => {
                 draft.workspace = Workspace::Drop;
                 draft.drop = DropDraft::from_profile(profile).unwrap_or_default();
+            }
+            Engine::PaperX { settings } => {
+                draft.workspace = Workspace::PaperX;
+                draft.paperx = xscreen::Draft::new(settings, profile.selected_output);
             }
         }
         draft
@@ -731,6 +757,7 @@ impl Settings {
             }
             self.pipes.output = DisplayTarget::All;
             self.drop_draft.output = DisplayTarget::All;
+            self.paperx_draft.output = DisplayTarget::All;
         }
     }
 
@@ -781,6 +808,7 @@ impl Settings {
             Engine::PaperToy { audio, .. } => Some(MonitorAudio::PaperToy(*audio)),
             Engine::Drop { settings } => Some(MonitorAudio::Drop(settings.audio)),
             Engine::Pipes { audio, .. } => Some(MonitorAudio::Pipes(*audio)),
+            Engine::PaperX { .. } => None,
         }
     }
 
@@ -827,6 +855,7 @@ impl Settings {
             match inner.as_ref() {
                 Action::Apply(_, output, ..) => Some(output.label()),
                 Action::ApplyDrop(p) | Action::ApplyPipes(p) => Some(p.selected_output.label()),
+                Action::ApplyPaperX(p) => Some(p.selected_output.label()),
                 _ => None,
             }
         } else {
@@ -990,6 +1019,7 @@ impl Settings {
                 self.community.cancel_apply();
                 self.shadertoy.pause_validation();
                 self.common_import.cancel_pending();
+                self.glsl_import.cancel();
                 self.copy_focus = false;
             }
             self.page = next;
@@ -1010,9 +1040,7 @@ impl Settings {
         {
             return;
         }
-        if matches!(self.workspace, Workspace::Drop | Workspace::Pipes)
-            || matches!(next, Workspace::Drop | Workspace::Pipes)
-        {
+        if self.workspace.is_native() || next.is_native() {
             self.invalidate_microphone_prompt();
         }
         if next == Workspace::Drop {
@@ -1027,11 +1055,17 @@ impl Settings {
                 self.preview_needs_choice = false;
             }
         }
+        if next == Workspace::PaperX {
+            self.invalidate_microphone_prompt();
+            self.paperx_draft.touched = true;
+            self.request_preview();
+        }
         match self.workspace {
             Workspace::Community => self.community.leave(),
             Workspace::Shadertoy => self.shadertoy.leave(),
             Workspace::Import => self.common_import.leave(),
-            Workspace::Local | Workspace::Pipes | Workspace::Drop => (),
+            Workspace::LocalGlsl => self.glsl_import.leave(),
+            Workspace::Local | Workspace::Pipes | Workspace::Drop | Workspace::PaperX => (),
         }
         self.workspace = next;
         self.reset_preview();
@@ -1138,7 +1172,7 @@ impl Settings {
         }
         self.window_open = false;
         self.set_meter_window_visible(false);
-        if !matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
+        if !self.workspace.is_native() {
             self.switch_workspace(Workspace::Local);
         }
         self.copy_request = None;
@@ -1237,6 +1271,28 @@ impl Settings {
         self.reset_preview();
         self.sync_live_preview();
     }
+    pub(super) fn select_imported_shader(&mut self, path: PathBuf) {
+        self.switch_workspace(Workspace::Local);
+        self.library_search = Default::default();
+        self.library_favorites_only = false;
+        if self.listing.epoch == self.folders.epoch {
+            let files = &mut Arc::make_mut(&mut self.listing).files;
+            if let Err(index) = files.binary_search(&path) {
+                files.insert(index, path.clone());
+            }
+        }
+        self.choose_shader(path);
+        self.saved_shader_notice = format!(
+            "Saved {}. Wallpaper unchanged.",
+            self.draft
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+        self.sync_live_preview();
+        self.catalog_command(Command::Open);
+    }
     pub(super) fn mark_shader_removed(&mut self, recovery: &std::path::Path) {
         self.saved_shader_notice = format!(
             "Moved to {}. Show hidden folders in the file browser to restore it. Wallpaper unchanged.",
@@ -1264,7 +1320,16 @@ impl Settings {
         match self.workspace {
             Workspace::Shadertoy => return self.shadertoy.preview(),
             Workspace::Community => return self.community.preview(),
-            Workspace::Import => return None,
+            Workspace::Import | Workspace::LocalGlsl => return None,
+            Workspace::PaperX => {
+                return Some((
+                    Document::PaperX(
+                        self.paperx_renderer.clone()?,
+                        self.paperx_draft.preview_engine(),
+                    ),
+                    None,
+                ));
+            }
             Workspace::Pipes => {
                 return Some((
                     Document::Pipes(self.pipes_renderer.clone()?, self.pipes.engine().ok()?),
@@ -1324,7 +1389,7 @@ impl Settings {
         // switches all settle here. Only republish on a dirty-state change.
         self.sync_editor_tray();
         self.sync_meter_demand();
-        let native = matches!(self.workspace, Workspace::Pipes | Workspace::Drop);
+        let native = self.workspace.is_native();
         let target = if (native
             || self
                 .live_preview
@@ -1457,14 +1522,14 @@ impl Settings {
             && self.window_open
             && !self.folders.open
             && self.page == Page::Wallpaper
-            && (!matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+            && (!self.workspace.is_native()
                 || (self.playback != Playback::Paused
                     && !self.native_preview_pausing
                     && !self.native_preview_hidden))
     }
     pub(super) fn set_native_preview_visible(&mut self, visible: bool) {
         self.native_preview_hidden = !visible;
-        if matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
+        if self.workspace.is_native() {
             self.sync_live_preview();
         }
     }
@@ -1473,7 +1538,7 @@ impl Settings {
             self.shadertoy.submit_validation(self.validator.as_ref());
         }
         let target = if self.preview_visible()
-            && ((matches!(self.workspace, Workspace::Pipes | Workspace::Drop)
+            && ((self.workspace.is_native()
                 && (self.live_preview.is_none()
                     || self.still_only
                     || self.native_preview_fallback))
@@ -1839,23 +1904,22 @@ impl Settings {
         }
     }
     pub fn start_screensaver_now(&mut self) {
-        if self.quiet.blocks_playback() || self.quiet_starting {
-            self.manual_screensaver_notice = crate::screensaver::MANUAL_QUIET_NOTICE.into();
-            return;
-        }
         // Rune remembers its initial output list even in tray-only mode, but
         // it does not call on_displays until that list changes.
         let displays = rune::displays();
         if !displays.is_empty() {
             crate::displays::discover(&displays).install(self);
         }
+        self.queue_screensaver(Action::StartScreensaverNow(self.outputs.clone()));
+    }
+    fn queue_screensaver(&mut self, action: Action) {
+        if self.quiet.blocks_playback() || self.quiet_starting {
+            self.manual_screensaver_notice = crate::screensaver::MANUAL_QUIET_NOTICE.into();
+            return;
+        }
         self.manual_screensaver_notice = if self.worker.as_ref().is_some_and(|worker| {
             worker
-                .try_send(Job(
-                    self.generation,
-                    Action::StartScreensaverNow(self.outputs.clone()),
-                    self.quiet_epoch,
-                ))
+                .try_send(Job(self.generation, action, self.quiet_epoch))
                 .is_ok()
         }) {
             "Starting screensaver…".into()
@@ -2008,7 +2072,7 @@ impl Settings {
     }
     fn suspend_native_preview_for_pause(&mut self) {
         self.native_preview_pausing = true;
-        if matches!(self.workspace, Workspace::Pipes | Workspace::Drop) {
+        if self.workspace.is_native() {
             self.reset_preview();
         }
     }
@@ -2070,6 +2134,7 @@ impl Settings {
             self.output = Some(DisplayTarget::All);
             self.pipes.output = DisplayTarget::All;
             self.drop_draft.output = DisplayTarget::All;
+            self.paperx_draft.output = DisplayTarget::All;
         }
         self.running_outputs = r.running_outputs;
         self.audio_output = r.audio_output;
@@ -2093,7 +2158,14 @@ impl Settings {
         }
         // This is the current saved engine, not an acknowledgement of the
         // current draft. Even a later Pause report must clear a stale snapshot.
-        if !self.per_monitor && (r.saved_pipes || r.saved_drop) {
+        if !self.per_monitor
+            && (r.saved_pipes
+                || r.saved_drop
+                || r.wallpaper_profile
+                    .as_ref()
+                    .and_then(|p| p.single())
+                    .is_some_and(|p| matches!(p.engine, Engine::PaperX { .. })))
+        {
             if let Some(path) = self.confirmed_shader.take() {
                 self.draft.get_or_insert(path);
                 if self.workspace == Workspace::Local {
@@ -2207,6 +2279,17 @@ impl Settings {
             self.workspace = Workspace::Drop;
             self.reset_preview();
         }
+        if let Some(profile) = r.restored_paperx
+            && !self.per_monitor
+            && !self.paperx_draft.touched
+            && !self.draft_explicit
+            && self.workspace == Workspace::Local
+            && let Engine::PaperX { settings } = profile.engine
+        {
+            self.paperx_draft = xscreen::Draft::new(settings, profile.selected_output);
+            self.workspace = Workspace::PaperX;
+            self.reset_preview();
+        }
         if let Some((target, prefs, audio, recipe, controls, overrides, shader)) = r.restored {
             if !self.preference_edited(Preference::Target) {
                 self.output = Some(target);
@@ -2285,7 +2368,14 @@ impl Settings {
         if self.page != Page::Wallpaper || self.folders.open || self.apply_intent().is_none() {
             return;
         }
-        if self.workspace == Workspace::Drop {
+        if self.workspace == Workspace::PaperX {
+            if self.paperx_renderer.is_some() {
+                match self.paperx_draft.profile() {
+                    Ok(profile) => self.send_wallpaper(Action::ApplyPaperX(profile)),
+                    Err(message) => self.status(message.into()),
+                }
+            }
+        } else if self.workspace == Workspace::Drop {
             match self.drop_draft.profile() {
                 Ok(profile) => self.send_wallpaper(Action::ApplyDrop(profile)),
                 Err(message) => self.status(message),
@@ -2329,6 +2419,9 @@ impl Settings {
                 Workspace::Local => self.local_apply_ready(),
                 Workspace::Pipes => self.pipes.profile().is_ok(),
                 Workspace::Drop => self.drop_draft.profile().is_ok(),
+                Workspace::PaperX => {
+                    self.paperx_renderer.is_some() && self.paperx_draft.profile().is_ok()
+                }
                 _ => false,
             }
     }
@@ -2741,7 +2834,7 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         && !s.folders.open
         && matches!(
             s.workspace,
-            Workspace::Local | Workspace::Pipes | Workspace::Drop
+            Workspace::Local | Workspace::Pipes | Workspace::Drop | Workspace::PaperX
         )
     {
         let intent = s.apply_intent();
@@ -3089,7 +3182,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         Page::Wallpaper => unreachable!(),
                     }),
             )
-    } else if s.workspace == Workspace::Import {
+    } else if matches!(s.workspace, Workspace::Import | Workspace::LocalGlsl) {
         col().scroll(ScrollSpec::default()).child(
             col()
                 .w_full()
@@ -3097,11 +3190,15 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .py(space::S3)
                 .gap(space::S2)
                 .child(scenes_bar(s, k).max_w(520.))
-                .child(crate::common_import::view(s, k)),
+                .child(if s.workspace == Workspace::Import {
+                    crate::common_import::view(s, k)
+                } else {
+                    crate::glsl_import::view(s, k)
+                }),
         )
     } else if !matches!(
         s.workspace,
-        Workspace::Local | Workspace::Pipes | Workspace::Drop
+        Workspace::Local | Workspace::Pipes | Workspace::Drop | Workspace::PaperX
     ) {
         col().scroll(ScrollSpec::default()).child(
             col()
@@ -3119,10 +3216,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         .child(library_source(s, k))
                         .child(live_preview_toggle(s, k)),
                 )
-                .children(
-                    (s.pipes_renderer.is_some() || s.drop_renderer.is_some())
-                        .then(|| native_sources(s, k)),
-                )
+                .child(native_sources(s, k))
                 .child(scenes_bar(s, k).max_w(520.))
                 .child(if s.workspace == Workspace::Community {
                     crate::community::view(s, k, width >= LIBRARY_SPLIT_WIDTH)
@@ -3135,6 +3229,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         let (library, details) = match s.workspace {
             Workspace::Pipes => (pipes_library(s, k), pipes_details(s, k)),
             Workspace::Drop => (milkdrop::library(s, k), milkdrop::details(s, k)),
+            Workspace::PaperX => (xscreen::library(s, k), xscreen::details(s, k)),
             _ => (library(s, k, wide), details(s, k, height)),
         };
         if wide {
@@ -3142,19 +3237,17 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .px(gutter)
                 .py(space::S2)
                 .gap(space::S3)
-                .child(
-                    if matches!(s.workspace, Workspace::Pipes | Workspace::Drop) {
-                        col()
-                            .key("native-library-scroll")
-                            .w(296.)
-                            .min_w(296.)
-                            .min_h(0.)
-                            .scroll(ScrollSpec::default())
-                            .child(library)
-                    } else {
-                        library.w(296.).min_w(296.).h_full().min_h(0.)
-                    },
-                )
+                .child(if s.workspace.is_native() {
+                    col()
+                        .key("native-library-scroll")
+                        .w(296.)
+                        .min_w(296.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec::default())
+                        .child(library)
+                } else {
+                    library.w(296.).min_w(296.).h_full().min_h(0.)
+                })
                 .child(
                     meter_viewport(col(), s, Page::Wallpaper)
                         .key("details-scroll")
@@ -3349,6 +3442,7 @@ fn native_sources(s: &Settings, k: &Kit) -> El {
         .child(caption(k, "Engines"))
         .children(s.pipes_renderer.is_some().then(|| pipes_choice(s, k)))
         .children(s.drop_renderer.is_some().then(|| milkdrop::choice(s, k)))
+        .child(xscreen::choice(s, k))
 }
 
 fn pipes_choice(s: &Settings, k: &Kit) -> El {
@@ -3626,7 +3720,7 @@ fn pipes_details(s: &Settings, k: &Kit) -> El {
 }
 
 fn live_preview_toggle(s: &Settings, k: &Kit) -> El {
-    let native = matches!(s.workspace, Workspace::Pipes | Workspace::Drop);
+    let native = s.workspace.is_native();
     let disabled = s
         .live_preview
         .as_ref()
@@ -3698,6 +3792,7 @@ fn preview_card(s: &Settings, k: &Kit, preview_width: f32) -> El {
     let native = match s.workspace {
         Workspace::Pipes => Some(("3D Pipes preview", "Preview 3D Pipes")),
         Workspace::Drop => Some(("MilkDrop preview", "Preview MilkDrop")),
+        Workspace::PaperX => Some(("XScreenSaver preview", "Preview XScreenSaver")),
         _ => None,
     };
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
@@ -3845,9 +3940,7 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
         .min_w(0.)
         .gap(space::S2)
         .child(library_source(s, k))
-        .children(
-            (s.pipes_renderer.is_some() || s.drop_renderer.is_some()).then(|| native_sources(s, k)),
-        )
+        .child(native_sources(s, k))
         .child(scenes_bar(s, k))
         .child(
             row()
@@ -3958,6 +4051,15 @@ fn library(s: &Settings, k: &Kit, wide: bool) -> El {
             tx.scroll_into_view("shader-name");
         }));
     }
+    library_actions = library_actions.child(
+        Button::new("Import GLSL / Shadertoy")
+            .control_size(ControlSize::Small)
+            .disabled(s.editor.open && s.editor.dirty())
+            .on_press_tx(crate::glsl_import::open)
+            .build(k)
+            .key("Import GLSL / Shadertoy")
+            .press_on_return(),
+    );
     library_actions = library_actions.child(compact_button(
         k,
         "Import Image + Common",
@@ -4306,6 +4408,14 @@ fn experimental(s: &Settings, k: &Kit) -> El {
             Workspace::Drop,
             "Install paperdrop, then reopen RunePaper with --drop-renderer PATH or set programs.papertoy.dropPackage.",
         ),
+        (
+            "paperx",
+            "paperx · XScreenSaver",
+            &s.paperx_renderer,
+            "Open XScreenSaver",
+            Workspace::PaperX,
+            crate::paperx::MISSING,
+        ),
     ] {
         engines = engines.child(
             col()
@@ -4453,10 +4563,13 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let pipes = s.workspace == Workspace::Pipes;
     let drop = s.workspace == Workspace::Drop;
+    let paperx = s.workspace == Workspace::PaperX;
     let draft = if pipes {
         "3D Pipes"
     } else if drop {
         "MilkDrop"
+    } else if paperx {
+        &s.paperx_draft.hack
     } else {
         s.selected().map_or("None", |p| shader_label(s, p))
     };
@@ -4464,10 +4577,12 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
         s.pipes.output.label()
     } else if drop {
         s.drop_draft.output.label()
+    } else if paperx {
+        s.paperx_draft.output.label()
     } else {
         s.output.as_ref().map_or("None", DisplayTarget::label)
     };
-    let audio_summary = if !pipes && !drop && s.supports_wallpaper_audio {
+    let audio_summary = if !s.workspace.is_native() && s.supports_wallpaper_audio {
         format!(
             " · Draft audio: {}",
             crate::audio_preferences::label(s.draft_audio_mode())
@@ -4493,6 +4608,8 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
                 "Display: {target} · Draft audio: {}",
                 crate::audio_preferences::label(s.drop_draft.audio())
             )
+        } else if paperx {
+            format!("Display: {target} · XScreenSaver")
         } else {
             format!(
                 "Display: {target} · Brightness: {}%{audio_summary}",
@@ -4501,6 +4618,7 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
         }));
     if !pipes
         && !drop
+        && !paperx
         && let Some(missing) = s.draft.as_ref().filter(|_| s.available().is_none())
     {
         draft = draft.child(caption(&format!(

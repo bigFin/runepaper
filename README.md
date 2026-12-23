@@ -140,6 +140,28 @@ confirmation. RunePaper hides the MilkDrop source if paperdrop is unavailable an
 MilkDrop profile unchanged. **Experimental → External Engines** shows which
 executables RunePaper found and how to configure missing engines.
 
+## Optional XScreenSaver wallpapers
+
+Install [paperx](https://github.com/bigFin/paperx) on `PATH`, or set
+`RUNEPAPER_PAPERX` to its executable before starting RunePaper. An empty
+override disables discovery. The **XScreenSaver (paperx)** tab explains what to
+install if the executable is missing. No paperx package is required by RunePaper.
+
+Search the catalog by hack name, ID, or description, or use **Random** to choose
+another match. You can set the wallpaper's FPS and render scale per monitor,
+save it in a Scene, and swap hacks without restarting a compatible renderer.
+Preview and **Start XScreenSaver now** do not change the wallpaper or capture audio.
+
+## Import a local GLSL shader
+
+In **Wallpaper → Local**, select **Import GLSL / Shadertoy**. Paste a standalone
+GLSL shader or choose a `.glsl` or `.frag` file, then enter a name and select
+**Validate & Save GLSL**. RunePaper checks the source locally, saves it to the
+writable shader library without replacing existing files, and selects it for
+preview. **Open Shadertoy** hands the site's fixed address to your default
+browser; RunePaper does not fetch the page or shader code. Local import does
+not import external textures or buffer passes.
+
 ## Optional runtime updates
 
 If you have a trusted external updater, set `RUNEPAPER_UPDATER` to its

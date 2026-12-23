@@ -27,6 +27,7 @@ pub enum Request {
     Validate(Arc<str>),
     Import(Arc<[u8]>, Arc<AtomicBool>),
     Project(Arc<crate::common_import::Project>),
+    LocalGlsl(crate::glsl_import::Work),
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
     ExportMashup(crate::drop::MashupExport),
@@ -42,13 +43,7 @@ impl StillPreview {
     pub fn new(document: crate::live_preview::Document, source: Option<&[u8]>) -> Self {
         Self {
             ready_at: Instant::now()
-                + if source.is_some()
-                    || matches!(
-                        document,
-                        crate::live_preview::Document::Pipes(..)
-                            | crate::live_preview::Document::Drop(..)
-                    )
-                {
+                + if source.is_some() || document.is_native() {
                     crate::live_preview::EDIT_DEBOUNCE
                 } else {
                     Duration::ZERO
@@ -352,11 +347,22 @@ pub(crate) fn run_job(
 }
 
 pub(crate) fn bounded(
+    cmd: Command,
+    source: &[u8],
+    deadline: Instant,
+    output_limit: usize,
+    cancelled: Option<&AtomicBool>,
+) -> io::Result<Reply> {
+    bounded_with_stop(cmd, source, deadline, output_limit, cancelled, false)
+}
+
+fn bounded_with_stop(
     mut cmd: Command,
     source: &[u8],
     deadline: Instant,
     output_limit: usize,
     cancelled: Option<&AtomicBool>,
+    graceful_stop: bool,
 ) -> io::Result<Reply> {
     check_cancellation(cancelled)?;
     let mut child = cmd
@@ -370,7 +376,9 @@ pub(crate) fn bounded(
         .process_group(0)
         .spawn()?;
     let result = exchange(&mut child, source, deadline, output_limit, cancelled);
-    if result.is_err() {
+    if result.is_err()
+        && !(graceful_stop && crate::native::wait_for_term(&mut child, crate::paperx::TERM_GRACE))
+    {
         // Own group, not the wallpaper process. The leader has not been reaped.
         unsafe {
             libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -586,23 +594,61 @@ pub fn preview_drop(request: &StillPreview) -> Result<Vec<u8>, String> {
                 reply.status
             )));
         }
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(output)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("Expected a regular PNG file"));
-        }
-        let mut bytes = Vec::new();
-        file.take((PREVIEW_BYTES * 2 + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > PREVIEW_BYTES * 2 {
-            return Err(io::Error::other("PNG exceeds the preview size limit"));
-        }
-        native_png(bytes, "MilkDrop")
+        read_native_png(&output, "MilkDrop")
     };
     run().map_err(|e| format!("MilkDrop preview unavailable: {e}."))
+}
+
+pub fn preview_paperx(request: &StillPreview) -> Result<Vec<u8>, String> {
+    let crate::live_preview::Document::PaperX(bin, engine) = &request.document else {
+        return Err("Expected an XScreenSaver preview.".into());
+    };
+    let run = || -> io::Result<Vec<u8>> {
+        wait_for_preview(request)?;
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("still.png");
+        let mut cmd = Command::new(bin);
+        crate::native::headless(&mut cmd);
+        cmd.arg("--export-still-png")
+            .arg(&output)
+            .args(crate::paperx::style(engine)?)
+            .args(["--width", "384", "--height", "216"]);
+        let reply = bounded_with_stop(
+            cmd,
+            &[],
+            Instant::now() + PREVIEW_TIMEOUT,
+            0,
+            Some(&request.cancelled),
+            true,
+        )?;
+        if !reply.status.success() {
+            return Err(io::Error::other(format!(
+                "paperx export exited with {}: {}",
+                reply.status,
+                String::from_utf8_lossy(&reply.diagnostics).trim()
+            )));
+        }
+        read_native_png(&output, "XScreenSaver")
+    };
+    run().map_err(|e| format!("XScreenSaver preview unavailable: {e}."))
+}
+
+fn read_native_png(output: &Path, title: &str) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(output)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Expected a regular PNG file"));
+    }
+    let mut bytes = Vec::new();
+    file.take((PREVIEW_BYTES * 2 + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > PREVIEW_BYTES * 2 {
+        return Err(io::Error::other("PNG exceeds the preview size limit"));
+    }
+    native_png(bytes, title)
 }
 
 fn native_png(bytes: Vec<u8>, name: &str) -> io::Result<Vec<u8>> {

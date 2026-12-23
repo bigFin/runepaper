@@ -441,6 +441,8 @@ impl DropRenderer {
             stop,
             guard,
             Duration::from_secs(8),
+            &[2],
+            crate::native::DEFAULT_TERM_GRACE,
         )?;
         Ok(native.map(|native| Self {
             native,

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Listing {
     pub files: Vec<PathBuf>,
     pub tidelines: BTreeSet<PathBuf>,

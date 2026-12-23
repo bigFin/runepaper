@@ -10,6 +10,8 @@ use thiserror::Error;
 
 mod drop;
 pub use drop::*;
+mod paperx;
+pub use paperx::*;
 pub mod snapshots;
 pub use snapshots::{SnapshotError, install_bundle, load_bundle, verify_bundle};
 
@@ -433,6 +435,7 @@ impl Engine {
             Self::PaperToy { audio, .. } => audio.mode,
             Self::Drop { settings } => settings.audio,
             Self::Pipes { audio, .. } => *audio,
+            Self::PaperX { .. } => AudioMode::Off,
         }
     }
 
@@ -441,6 +444,7 @@ impl Engine {
             Self::PaperToy { audio, .. } => *audio = AudioSettings::default(),
             Self::Drop { settings } => settings.audio = AudioMode::Off,
             Self::Pipes { audio, .. } => *audio = AudioMode::Off,
+            Self::PaperX { .. } => (),
         }
     }
 }
@@ -540,6 +544,11 @@ pub enum Engine {
     Drop {
         #[serde(default)]
         settings: DropSettings,
+    },
+    #[serde(rename = "paperx")]
+    PaperX {
+        #[serde(default)]
+        settings: PaperXSettings,
     },
     Pipes {
         theme: PipesTheme,
@@ -794,6 +803,17 @@ impl ConfirmedProfile {
             );
         }
         match &self.engine {
+            Engine::PaperX { settings } => {
+                settings.validate()?;
+                if !self.render.is_default() || !self.overrides.is_empty() {
+                    return Err("XScreenSaver uses its own FPS and render scale controls.");
+                }
+                if let DisplayTarget::Named(name) = &self.selected_output
+                    && !valid_output(name)
+                {
+                    return Err("Expected one literal output name.");
+                }
+            }
             Engine::Drop { settings } => {
                 settings.validate()?;
                 if self.render.resolution.is_some()

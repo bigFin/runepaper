@@ -6216,6 +6216,108 @@ fn milkdrop_live_microphone_reuses_only_the_running_stream() {
 }
 
 #[test]
+fn paperx_matched_rejection_keeps_the_previous_child_and_snapshot() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+        let apply = |hack| {
+            let mut p = crate::paperx::fixture(hack);
+            if monitor {
+                p.selected_output = DisplayTarget::Named("DP-1".into());
+                Action::PerMonitor(Box::new(Action::ApplyPaperX(p)))
+            } else {
+                Action::ApplyPaperX(p)
+            }
+        };
+        c.work(Job(1, apply("glmatrix"), 0)).unwrap();
+        let pidfile = root.join("paperx-pid");
+        let pid = fs::read_to_string(&pidfile).unwrap();
+        let saved = c.dir.join("launcher.toml");
+        let prior = fs::read(&saved).unwrap();
+        let rejected = c.work(Job(2, apply("bad"), 0)).unwrap_err();
+        assert!(rejected.contains("UnknownHack"), "{rejected}");
+        assert_eq!(fs::read(&saved).unwrap(), prior);
+        assert_eq!(fs::read_to_string(pidfile).unwrap(), pid);
+        assert!(Path::new("/proc").join(pid).exists());
+        assert!(c.work(Job(3, apply("bsod"), 0)).is_ok());
+    }
+}
+
+#[test]
+fn paperx_hot_swap_rolls_back_on_save_error_and_can_be_stopped_during_rollback() {
+    for monitor in [false, true] {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut c = multi_fixture(root);
+            c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+            let apply = move |hack| {
+                let mut profile = crate::paperx::fixture(hack);
+                if monitor {
+                    profile.selected_output = DisplayTarget::Named("DP-1".into());
+                }
+                let action = Action::ApplyPaperX(profile);
+                if monitor {
+                    Action::PerMonitor(Box::new(action))
+                } else {
+                    action
+                }
+            };
+            c.work(Job(1, apply("glmatrix"), 0)).unwrap();
+            let pid = Path::new("/proc").join(fs::read_to_string(root.join("paperx-pid")).unwrap());
+            let saved = c.dir.join("launcher.toml");
+            let previous = fs::read(&saved).unwrap();
+            let _hook = store::test_hooks::before_next_replace(&c.dir, || {
+                Err(io::Error::other("force HACK rollback"))
+            });
+            if cancel {
+                fs::write(root.join("stall-rollback"), "").unwrap();
+            }
+            let (sender, reports) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = c.work_reporting(Job(2, apply("bsod"), 0), &mut |report| {
+                    let _ = sender.send(report);
+                });
+                (c, result)
+            });
+            let mut stopped_at = None;
+            if cancel {
+                let stop = loop {
+                    let report = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if report.text.contains("Saving wallpaper") {
+                        break report.save_stop.unwrap();
+                    }
+                };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !fs::read_to_string(root.join("paperx-control"))
+                    .is_ok_and(|log| log.contains("HACK 2 glmatrix\n"))
+                {
+                    assert!(Instant::now() < deadline, "rollback never reached paperx");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stopped_at = Some(Instant::now());
+                stop.request(false);
+            }
+            let (c, result) = worker.join().unwrap();
+            assert_eq!(fs::read(saved).unwrap(), previous);
+            assert_eq!(
+                fs::read_to_string(root.join("paperx-control")).unwrap(),
+                "HACK 1 bsod\nHACK 2 glmatrix\n"
+            );
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(pid.exists(), !cancel);
+            assert_eq!(c.paused, cancel);
+            assert!(c.current_audio_owner().is_none());
+            if let Some(start) = stopped_at {
+                assert!(start.elapsed() < Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+#[test]
 fn milkdrop_live_save_failure_reverses_fx_without_restarting() {
     for monitor in [false, true] {
         let dir = tempfile::tempdir().unwrap();

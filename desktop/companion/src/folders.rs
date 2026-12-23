@@ -148,6 +148,9 @@ impl Folders {
     pub fn set_file_browser_handle(&mut self, handle: AppHandle<Settings>) {
         self.file_browser_handle = Some(handle);
     }
+    pub(crate) fn opener_handle(&self) -> Option<AppHandle<Settings>> {
+        self.file_browser_handle.clone()
+    }
     pub fn file_browser_notice(&self) -> &str {
         &self.file_browser.notice
     }

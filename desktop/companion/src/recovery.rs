@@ -221,6 +221,17 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 h.update(&bytes.to_le_bytes());
             }
         },
+        Engine::PaperX { settings } => {
+            h.update(&[3]);
+            let papertoy_profile_store::PaperXSettings {
+                hack,
+                fps,
+                render_scale,
+            } = settings;
+            text(&mut h, hack);
+            h.update(&fps.to_le_bytes());
+            h.update(&f32::from(*render_scale).to_le_bytes());
+        }
         Engine::Drop { settings } => {
             use papertoy_profile_store::{AudioMode, DropPreset, DropSettings};
             let DropSettings {

@@ -150,6 +150,8 @@ impl PipesRenderer {
             stop,
             guard,
             timeout,
+            &[2],
+            crate::native::DEFAULT_TERM_GRACE,
         )
         .map(|renderer| renderer.map(|r| Self(r, profile.engine.audio_mode(), 0)))
     }
@@ -379,7 +381,10 @@ mod tests {
                     let mut cmd = Command::new(bin);
                     cmd.arg("--export-still-png");
                     protect_child(&mut cmd);
-                    let child = crate::native::OwnedChild(cmd.spawn().unwrap());
+                    let child = crate::native::OwnedChild::new(
+                        cmd.spawn().unwrap(),
+                        crate::native::DEFAULT_TERM_GRACE,
+                    );
                     assert_eq!(stalled_preview_pid(root), child.0.id());
                     child
                 })

@@ -46,6 +46,7 @@ impl Slot {
         match &self.renderer {
             OwnedRenderer::Drop(r) => r.can_update(&self.applied, profile),
             OwnedRenderer::Pipes(r) => r.can_update(&self.applied, profile),
+            OwnedRenderer::PaperX(r) => r.can_update(&self.applied, profile),
             _ => false,
         }
     }
@@ -58,6 +59,7 @@ impl Slot {
         match renderer {
             OwnedRenderer::Drop(r) => r.update(previous, next, guard),
             OwnedRenderer::Pipes(r) => r.update(previous, next, guard),
+            OwnedRenderer::PaperX(r) => r.update(previous, next, guard),
             _ => Err(io::ErrorKind::Unsupported.into()),
         }
     }
@@ -273,6 +275,7 @@ impl Controller {
                         mode: *audio,
                         ..Default::default()
                     },
+                    Engine::PaperX { .. } => unreachable!("paperx has no audio"),
                 };
                 owner.disable_audio();
                 match &mut assignments
@@ -292,6 +295,9 @@ impl Controller {
                     }
                     Engine::Drop { settings } => settings.audio = audio.mode,
                     Engine::Pipes { audio: target, .. } => *target = audio.mode,
+                    Engine::PaperX { .. } => {
+                        return Err("XScreenSaver does not capture audio.".into());
+                    }
                 }
             }
             Action::CopyShared => {
@@ -336,6 +342,13 @@ impl Controller {
         restore: bool,
     ) -> Result<Prepared, String> {
         let (payload, plan) = match &profile.engine {
+            Engine::PaperX { .. } => {
+                self.paperx_renderer
+                    .as_ref()
+                    .ok_or(crate::paperx::MISSING)?;
+                crate::paperx::args(&profile).map_err(|e| e.to_string())?;
+                (None, ApplyPlan::StartOrReplace)
+            }
             Engine::PaperToy { .. } => {
                 let shader = wire::shader(&profile)?;
                 (
@@ -425,6 +438,16 @@ impl Controller {
                     _ => return Err(format!("Unexpected startup reply: {status:#x}")),
                 }
             }
+            Engine::PaperX { .. } => crate::paperx::PaperXRenderer::start(
+                self.paperx_renderer
+                    .as_deref()
+                    .ok_or(crate::paperx::MISSING)?,
+                &profile,
+                &self.stop,
+                guard,
+            )
+            .map_err(|e| e.to_string())?
+            .map(OwnedRenderer::PaperX),
             Engine::Drop { .. } => crate::drop::DropRenderer::start(
                 self.drop_renderer.as_deref().unwrap(),
                 &profile,
@@ -771,7 +794,7 @@ impl Controller {
                             && slot.can_update_native(&p.profile)
                         {
                             let mut guard = self.quiet.guard(&self.dir);
-                            let updated = Slot::update_native(
+                            let update = Slot::update_native(
                                 &mut slot.renderer,
                                 &slot.applied,
                                 &p.profile,
@@ -782,10 +805,17 @@ impl Controller {
                                     }
                                     Ok(())
                                 },
-                            )
-                            .is_ok();
+                            );
                             drop(guard);
-                            if updated {
+                            if let Err(error) = &update
+                                && matches!(p.profile.engine, Engine::PaperX { .. })
+                                && crate::paperx::kept_previous(error)
+                            {
+                                return Err(format!(
+                                    "{error}. The previous wallpaper on {key} is unchanged."
+                                ));
+                            }
+                            if update.is_ok() {
                                 native_trials.insert(key, p.profile);
                                 continue;
                             }

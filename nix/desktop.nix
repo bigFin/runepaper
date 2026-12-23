@@ -31,6 +31,7 @@
         ../desktop/companion/community
         ../desktop/companion/examples
         ../desktop/profile-store/Cargo.toml
+        ../desktop/profile-store/Cargo.lock
         ../desktop/profile-store/src
       ];
     };
@@ -43,6 +44,9 @@
     };
     cargoBuildFlags = ["--locked"];
     cargoTestFlags = ["--locked"];
+    # The subprocess/lifecycle tests already exercise concurrency explicitly.
+    # Running unrelated fixtures together can exhaust their short deadlines.
+    dontUseCargoParallelTests = true;
     nativeBuildInputs = [runePkgs.pkg-config];
     buildInputs = with runePkgs; [wayland libxkbcommon];
     nativeCheckInputs = [runePkgs.python3];
@@ -65,6 +69,10 @@
         --replace-fail '../../../rune/assets/' '../../../rune-0.0.1/assets/'
       chmod +x companion/src/controller/mock_renderer.py
       patchShebangs --build companion/src/controller/mock_renderer.py
+    '';
+    # Cargo does not run unit tests for path dependencies when testing the companion.
+    postCheck = ''
+      cargo test --locked --offline -j "$NIX_BUILD_CORES" --manifest-path profile-store/Cargo.toml
     '';
   };
   entry = makeDesktopItem {

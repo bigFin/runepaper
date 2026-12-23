@@ -30,12 +30,13 @@ pub enum Document {
     Community(&'static str),
     Pipes(PathBuf, papertoy_profile_store::Engine),
     Drop(PathBuf, papertoy_profile_store::Engine),
+    PaperX(PathBuf, papertoy_profile_store::Engine),
     Shadertoy { id: String, digest: blake3::Hash },
     New,
 }
 impl Document {
     pub(super) fn is_native(&self) -> bool {
-        matches!(self, Self::Pipes(..) | Self::Drop(..))
+        matches!(self, Self::Pipes(..) | Self::Drop(..) | Self::PaperX(..))
     }
 
     fn native_command(&self) -> io::Result<Option<(Command, &'static [u8])>> {
@@ -50,6 +51,12 @@ impl Document {
                 bin,
                 crate::pipes::style(engine)?,
                 b"paperpipes-live/1 384 216 rgba8\n",
+                false,
+            ),
+            Self::PaperX(bin, engine) => (
+                bin,
+                crate::paperx::style(engine)?.to_vec(),
+                crate::paperx::PREVIEW_HEADER,
                 false,
             ),
             _ => return Ok(None),
@@ -168,6 +175,65 @@ impl Control {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn paperx_only_accepts_exact_header_and_complete_opaque_rgba_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("paperx");
+        let shebang = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        let (control, _) = Control::channel();
+        let generation = control
+            .set(Some((
+                Document::PaperX(bin.clone(), crate::paperx::fixture("glmatrix").engine),
+                None,
+                Mode::Silent,
+            )))
+            .unwrap();
+        for (header, pixels, expected) in [
+            (
+                "paperx-live/1 384 216 rgba8",
+                "bytes((3, 2, 1, 255)) * (384 * 216)",
+                true,
+            ),
+            ("paperx-live/2 384 216 rgba8", "b''", false),
+            ("paperx-live/1 216 384 rgba8", "b''", false),
+            ("paperx-live/1 384 216 rgb8", "b''", false),
+            ("paperx-live/1 384 216 rgba8", "b'1234'", false),
+            (
+                "paperx-live/1 384 216 rgba8",
+                "bytes((3, 2, 1, 1)) * (384 * 216)",
+                false,
+            ),
+        ] {
+            fs::write(&bin, format!(r#"{shebang}
+import sys
+assert sys.argv[1:] == ['--preview-live', '--width', '384', '--height', '216', '--fps', '20', '--hack', 'glmatrix']
+header = {header:?}.encode() + b'\n'
+sys.stdout.buffer.write(header[:5]); sys.stdout.flush()
+sys.stdout.buffer.write(header[5:] + {pixels}); sys.stdout.flush()
+"#)).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            let seen = std::cell::Cell::new(false);
+            let result = stream(
+                Path::new("unused"),
+                &generation,
+                || !seen.get(),
+                |frame| {
+                    assert_eq!(&frame.pixels[..4], &[3, 2, 1, 255]);
+                    assert!(frame.meter.is_none());
+                    seen.set(true);
+                },
+            );
+            assert_eq!(
+                (result.is_ok(), seen.get()),
+                (expected, expected),
+                "{header} / {pixels}: {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn native_streams_require_exact_header_and_complete_opaque_frames() {
@@ -442,10 +508,13 @@ sys.stdout.buffer.write((root / 'frame').read_bytes())
     }
 }
 
-struct Sandbox(Child);
+struct Sandbox(Child, bool);
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        if self.1 && crate::native::wait_for_term(&mut self.0, crate::paperx::TERM_GRACE) {
+            return;
+        }
         // We have not reaped the group leader. Bubblewrap also kills the
         // sandbox when its parent dies, even across its own session boundary.
         unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
@@ -465,7 +534,14 @@ fn stream(
         .native_command()
         .map_err(|e| e.to_string())?
     {
-        return stream_command(command, header, &[], waiting, frame_ready);
+        return stream_command(
+            command,
+            header,
+            &[],
+            matches!(generation.document, Document::PaperX(..)),
+            waiting,
+            frame_ready,
+        );
     }
     let disk_source;
     let source: &[u8] = if let Some(source) = &generation.source {
@@ -496,13 +572,14 @@ fn stream(
         }
     };
     command.env_clear();
-    stream_command(command, header, source, waiting, frame_ready)
+    stream_command(command, header, source, false, waiting, frame_ready)
 }
 
 fn stream_command(
     mut command: Command,
     header: &[u8],
     source: &[u8],
+    graceful_stop: bool,
     mut waiting: impl FnMut() -> bool,
     mut frame_ready: impl FnMut(Frame),
 ) -> Result<(), String> {
@@ -517,6 +594,7 @@ fn stream_command(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot start live preview: {e}."))?,
+        graceful_stop,
     );
     let mut input = child.0.stdin.take();
     let mut output = child.0.stdout.take().unwrap();

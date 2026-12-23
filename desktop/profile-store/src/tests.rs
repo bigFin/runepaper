@@ -84,6 +84,83 @@ fn v3_round_trip_retains_editor_overrides_and_literal_all() {
 }
 
 #[test]
+fn paperx_defaults_and_toml_round_trip() {
+    let default = Engine::PaperX {
+        settings: PaperXSettings::default(),
+    };
+    assert_eq!(
+        toml::from_str::<Engine>("kind = 'paperx'").unwrap(),
+        default
+    );
+    let settings = PaperXSettings {
+        hack: "bsod".into(),
+        fps: 42,
+        render_scale: 0.625.into(),
+    };
+    let engine = Engine::PaperX { settings };
+    let encoded = toml::to_string(&engine).unwrap();
+    assert_eq!(toml::from_str::<Engine>(&encoded).unwrap(), engine);
+    assert_eq!(engine.audio_mode(), AudioMode::Off);
+    assert!(toml::from_str::<Engine>("kind = 'paperx'\n[settings]\naudio = 'microphone'").is_err());
+}
+
+#[test]
+fn paperx_clamps_numeric_settings_and_rejects_invalid_hack_ids() {
+    for (raw, expected_fps, expected_scale) in [
+        ("fps = -4\nrender_scale = 0.0", 1, 0.25),
+        ("fps = 1844674407\nrender_scale = 1.75", 60, 1.),
+        ("fps = 0\nrender_scale = nan", 1, 0.75),
+        ("render_scale = -inf", 30, 0.25),
+    ] {
+        let settings: PaperXSettings = toml::from_str(raw).unwrap();
+        assert_eq!(settings.fps, expected_fps);
+        assert_eq!(f32::from(settings.render_scale), expected_scale);
+        assert!(settings.validate().is_ok());
+    }
+    for id in [
+        "",
+        "../bsod",
+        "-flag",
+        "glmatrix\n",
+        "two words",
+        "GLMatrix",
+        "hack\0",
+    ] {
+        assert!(!valid_paperx_hack(id));
+    }
+}
+
+#[test]
+fn paperx_mixes_with_existing_v3_assignments_without_reencoding_them() {
+    let root = tempdir().unwrap();
+    let mut p = independent_fixture();
+    save_wallpaper(root.path(), None, &p).unwrap();
+    let before = fs::read_to_string(root.path().join(PROFILE_FILENAME)).unwrap();
+    let prior: toml::Value = toml::from_str(&before).unwrap();
+    let observed = load(root.path()).unwrap().unwrap();
+    let WallpaperProfile::Independent { assignments, .. } = &mut p else {
+        panic!()
+    };
+    assignments.insert(
+        "DP-9".into(),
+        Assignment {
+            render: Default::default(),
+            engine: Engine::PaperX {
+                settings: PaperXSettings::default(),
+            },
+        },
+    );
+    save_wallpaper(root.path(), Some(&observed), &p).unwrap();
+    let after: toml::Value =
+        toml::from_str(&fs::read_to_string(root.path().join(PROFILE_FILENAME)).unwrap()).unwrap();
+    assert_eq!(after["version"].as_integer(), Some(3));
+    for (output, assignment) in prior["last_confirmed"]["assignments"].as_table().unwrap() {
+        assert_eq!(&after["last_confirmed"]["assignments"][output], assignment);
+    }
+    assert_eq!(load(root.path()).unwrap().unwrap().profile, p);
+}
+
+#[test]
 fn v3_rejects_empty_maps_invalid_literals_and_multiple_audio_owners() {
     let root = tempdir().unwrap();
     for connector in ["", " DP-1", "DP-1 ", "-DP-1", "DP=1", "DP,1", "DP\n1"] {
