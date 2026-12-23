@@ -5,6 +5,8 @@ on Linux Wayland. It pairs a [Rune](https://github.com/anomalyco/rune) desktop
 interface with [PaperToy](https://github.com/bigFin/papertoy) for layer-shell
 shader rendering.
 
+![RunePaper running an audio-reactive holographic dodecahedron shader over a misty conifer wallpaper on Wayland with Sitka Shell and the animated RunePaper export watermark](docs/images/runepaper-demo.gif)
+
 ![RunePaper running on Wayland with Sitka shell, Gemmarium Turbulent live as wallpaper, and Fractal Pyramid open in the silent preview and inline GLSL editor](docs/images/runepaper-desktop.jpg)
 
 ## Quick start (Nix)
