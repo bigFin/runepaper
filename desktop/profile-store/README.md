@@ -116,3 +116,9 @@ GLSL requires a nonempty, NUL-free `shader_source` of at most 1 MiB, an absolute
 ## Verification
 
 Run `cargo fmt --check`, `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` from this directory (add `--offline` to test and Clippy if dependencies are cached). Tests use real temporary directories and subprocesses for stale confirmations, lock contention and death before rename. The directory-sync failure is injected, not a power-loss test. No compositor, renderer or live settings are used.
+Version 3 `launcher.toml` optionally accepts a top-level `[playlist]` table:
+`enabled` defaults to `false`, `source` to `"favorites"` (or `"scenes"`), and
+`interval_minutes` to `15` (clamped to 1–1440). The table is preserved by
+wallpaper saves and is not part of wallpaper recovery identity. Settings saves
+its choices to `render-preferences.toml` as a local override, so editing the
+playlist works before the first wallpaper Apply without changing recovery state.

@@ -5,6 +5,41 @@ use crate::emblem::{EMBLEM_SIZE, FrameScratch, Geometry, LOOP_DURATION_SECS};
 type Pixel = [u8; 4];
 const SAMPLES: usize = 4;
 
+/// Flatten PaperToy's offline RGBA over an opaque backdrop. The pinned
+/// renderer's final shader scales RGB by the global opacity (1 for export),
+/// not by the individual fragment's alpha. Premultiply each partially
+/// transparent pixel here so its RGB contributes only in proportion to alpha.
+pub(crate) fn composite_background(frame: &mut [u8], background: &[u8]) {
+    debug_assert_eq!(frame.len(), background.len());
+    for (shader, bg) in frame.chunks_exact_mut(4).zip(background.chunks_exact(4)) {
+        match shader[3] {
+            255 => (),
+            0 => shader.copy_from_slice(bg),
+            alpha => {
+                let alpha = u16::from(alpha);
+                for c in 0..3 {
+                    shader[c] = over_opaque(u16::from(shader[c]) * alpha, bg[c], 255 - alpha);
+                }
+                shader[3] = 255;
+            }
+        }
+    }
+}
+
+// Keep the premultiplied source in 255ths to round only once.
+fn over_opaque(premultiplied: u16, backdrop: u8, inverse_alpha: u16) -> u8 {
+    ((premultiplied + u16::from(backdrop) * inverse_alpha + 127) / 255) as u8
+}
+
+#[test]
+fn premultiplied_shader_over_background() {
+    assert_eq!(over_opaque(96 * 255, 100, 127), 146);
+    let mut shader = [255, 10, 30, 0, 192, 64, 0, 128, 1, 2, 3, 255];
+    let bg = [100, 200, 75, 255].repeat(3);
+    composite_background(&mut shader, &bg);
+    assert_eq!(shader, [100, 200, 75, 255, 146, 132, 37, 255, 1, 2, 3, 255]);
+}
+
 pub(crate) struct Watermark {
     stride: usize,
     x: usize,
@@ -101,8 +136,8 @@ impl Watermark {
                 let alpha = u32::from(dest[3]);
                 let out_alpha = u32::from(src[3]) * 255 + alpha * remaining;
                 for c in 0..3 {
-                    // The renderer's frame is straight alpha, even for a shader
-                    // that outputs transparency. Keep it straight for ffmpeg.
+                    // Preserve the legacy watermark-only path. With a background
+                    // the frame is already opaque, and the same math applies.
                     let color =
                         u32::from(src[c]) * 255 * 255 + u32::from(dest[c]) * alpha * remaining;
                     dest[c] = ((color + out_alpha / 2) / out_alpha) as u8;

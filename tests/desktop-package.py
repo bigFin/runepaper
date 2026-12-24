@@ -338,6 +338,7 @@ PanelWindow {
         first = renderer(owner, '--no-audio')
         pids.append(first)
         if a.with_tray:
+            until('Next disabled without two favorites', lambda: tray_action('Next in Playlist', enabled=False))
             seen_frames = set()
             def tray_spinning():
                 (w, h, frame), = json.loads(d.run(*sni, 'IconPixmap'))['data']
@@ -690,9 +691,23 @@ PanelWindow {
             if a.with_tray:
                 # Prepare a microphone scene without starting a recording.
                 silent_scene = scene_file.read_text()
-                scene_file.write_text(silent_scene + '\n' + silent_scene.replace(
+                voice_scene = silent_scene.replace(
                     'name = "Night Shift"', 'name = "Voice Check"').replace(
-                    'mode = "off"', 'mode = "microphone"'))
+                    'mode = "off"', 'mode = "microphone"')
+                # Keep the original Night Shift first for the existing recall
+                # journey; its playlist successors are Voice Check and Zenith.
+                alternate_scene = silent_scene.replace('name = "Night Shift"', 'name = "Zenith Shift"').replace(
+                    str(lib / 'Cyan.glsl'), str(shader)).replace(cyan.decode(), magenta.decode())
+                require(alternate_scene != silent_scene and magenta.decode() in alternate_scene, 'failed to build alternate scene')
+                scene_file.write_text(silent_scene + '\n' + voice_scene + '\n' + alternate_scene)
+                # One minute is a supported hand-edited interval; leave auto
+                # disabled until after the existing scene tests finish.
+                preferences = saved.with_name('render-preferences.toml')
+                with preferences.open('a' if preferences.exists() else 'w') as config:
+                    if config.tell() == 0:
+                        config.write('version = 1\n')
+                    config.write('\n[playlist]\nenabled = false\nsource = "scenes"\ninterval_minutes = 1\n')
+                preferences.chmod(0o600)
             owner = launch('restart-with-scene')
             pids.append(owner)
             S['status'](d, 'scene-restart-quiet-banner', 'Quiet mode is on')
@@ -701,8 +716,9 @@ PanelWindow {
             if a.with_tray:
                 disabled = until('scene disabled in Quiet', lambda: tray_action('Scene: Night Shift', enabled=False))
                 d.run(*disabled)
+                d.run(*until('playlist disabled in Quiet', lambda: tray_action('Next in Playlist', enabled=False)))
                 require(quiet.read_text() == 'on\n' and not wallpaper_children(owner) and not streams(),
-                        'disabled tray Scene bypassed Quiet')
+                        'disabled tray Scene or Playlist bypassed Quiet')
             click_scene_widget(d, 'reopen-scenes', ['scenes'])
             click_scene_widget(d, 'recall-scene', ['load', 'apply', 'exit', 'quiet'])
             expect_color('scene-recall', 'Cyan')
@@ -745,6 +761,59 @@ PanelWindow {
                     F['window'](d, owner)
                 receipt(d, 'tray scenes load, respect Quiet, ask for microphone, and recall while hidden',
                         revision=prior['revision'], file=str(scene_file))
+
+                with A['watch'](d, 'tray-playlist-silent', silent=True):
+                    hide()
+                    until('Settings hidden before playlist Next', lambda: not F['toplevels'](d))
+                    next_in_tray = lambda: d.run(*until('playlist Next enabled', lambda: tray_action('Next in Playlist')))
+                    next_in_tray()  # Night Shift -> Voice Check (consent required).
+                    F['window'](d, owner)
+                    S['status'](d, 'playlist-mic-consent', 'Allow microphone capture for this wallpaper?')
+                    require(saved.read_bytes() == raw and wallpaper_children(owner) == [child] and not streams(),
+                            'playlist Next started a microphone scene without consent')
+                    F['push'](d, 'playlist-mic-cancel', 'Cancel')
+                    hide()
+                    until('Settings hidden before silent playlist Next', lambda: not F['toplevels'](d))
+                    next_in_tray()  # Cancelled Voice Check -> Zenith Shift.
+                    F['pixels'](d, 'playlist-tray-magenta', F['PEER'], F['COLORS']['Magenta'])
+                    until('silent playlist Next committed', lambda: tomllib.loads(saved.read_text())['revision'] == prior['revision'] + 1)
+                    require(not F['toplevels'](d) and wallpaper_children(owner) == [child],
+                            'same-engine playlist switch opened Settings or replaced the renderer')
+                    d.run(*until('open playlist settings', lambda: tray_action('Open settings')))
+                    F['window'](d, owner)
+                    F['push'](d, 'open-playlist-card', 'Auto-Cycle Playlist')
+                    F['push'](d, 'playlist-next-now', 'Next now')  # Zenith Shift -> Night Shift.
+                    expect_color('playlist-next-now-cyan', 'Cyan')
+                    require(wallpaper_children(owner) == [child], 'Next now did not hot-swap the shader')
+
+                    ctrl_key(d, 'p')
+                    until('playlist pause reaped wallpaper', lambda: not live(child))
+                    d.run(*until('playlist disabled during pause', lambda: tray_action('Next in Playlist', enabled=False)))
+                    paused = saved.read_bytes()
+                    F['push'](d, 'enable-playlist-rotation', 'Enable auto-cycle')
+                    until('enabled playlist preference persisted', lambda: tomllib.loads(preferences.read_text())['playlist'] ==
+                          dict(enabled=True, source='scenes', interval_minutes=1))
+                    require(saved.read_bytes() == paused and not wallpaper_children(owner),
+                            'enabling playlist during pause started or rewrote wallpaper')
+                    began = time.monotonic()
+                    ctrl_key(d, 'p')
+                    child = renderer(owner, '--no-audio', output=None)
+                    pids.append(child)
+                    hide()
+                    until('Settings hidden for automatic rotation', lambda: not F['toplevels'](d))
+                    def auto_rotated():
+                        data = tomllib.loads(saved.read_text())
+                        return data['revision'] == prior['revision'] + 3 and data
+                    automatic = until('one-minute playlist rotated past the microphone scene', auto_rotated, timeout=80)
+                    elapsed = time.monotonic() - began
+                    F['pixels'](d, 'playlist-auto-magenta', F['PEER'], F['COLORS']['Magenta'])
+                    require(elapsed >= 59 and wallpaper_children(owner) == [child] and
+                            not F['toplevels'](d) and not streams(), 'automatic rotation was early, replaced the renderer, or opened capture/Settings')
+                    raw = saved.read_bytes()
+                    d.run(*until('reopen Settings after auto-cycle', lambda: tray_action('Open settings')))
+                    F['window'](d, owner)
+                receipt(d, 'playlist Next, Pause, Quiet, microphone consent and automatic hot-swap verified',
+                        revision=automatic['revision'], elapsed_seconds=round(elapsed, 2), renderer=child)
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])

@@ -172,6 +172,13 @@ static CATALOG: &[Shader] = &[
     },
 ];
 
+pub(super) fn favorite_source(id: &str) -> Option<&'static str> {
+    CATALOG
+        .iter()
+        .find(|shader| shader.id == id)
+        .map(|shader| shader.source)
+}
+
 fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
     let query = query.trim().to_lowercase();
     CATALOG.iter().filter(move |shader| {

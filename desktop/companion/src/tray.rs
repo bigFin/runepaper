@@ -194,6 +194,14 @@ pub fn create(
                 app.update(|s, _| s.start_screensaver_now())
             }
             TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
+            TrayEvent::Menu(id) if id == "playlist-next" => {
+                let window = app.clone();
+                app.update(move |s, _| {
+                    if s.playlist_next(false) {
+                        raise(&window, None);
+                    }
+                });
+            }
             TrayEvent::Menu(id) if id.starts_with(SCENE_PREFIX) => {
                 let window = app.clone();
                 app.update(move |s, _| quick_switch(s, &id, || raise(&window, None)));

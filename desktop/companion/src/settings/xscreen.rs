@@ -18,6 +18,10 @@ impl Default for Draft {
 }
 
 impl Draft {
+    pub(crate) fn hack(&self) -> &str {
+        &self.hack
+    }
+
     pub(crate) fn new(settings: PaperXSettings, output: DisplayTarget) -> Self {
         Self {
             hack: settings.hack,

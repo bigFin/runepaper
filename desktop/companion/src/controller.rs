@@ -38,6 +38,8 @@ type BeforeProfileOperation = Box<dyn FnOnce(&Path) + Send>;
 
 pub enum ShaderSource {
     Library(PathBuf),
+    Favorite(PathBuf),
+    CommunityFavorite(PathBuf, &'static str),
     Imported(PathBuf, blake3::Hash),
     Confirmed,
     ConfirmedOn(String),
@@ -122,6 +124,7 @@ pub enum Action {
     ApplyDrop(ConfirmedProfile),
     ApplyPaperX(ConfirmedProfile),
     ApplyScene(WallpaperProfile),
+    PlaylistNext(Box<Action>, bool),
     PerMonitor(Box<Action>),
     RemoveAssignment(String),
     MoveAudio(String),
@@ -137,7 +140,10 @@ impl Action {
         self.can_exit_quiet()
             || matches!(
                 self,
-                Self::MoveAudio(_) | Self::CopyShared | Self::RemoveAssignment(_)
+                Self::MoveAudio(_)
+                    | Self::CopyShared
+                    | Self::RemoveAssignment(_)
+                    | Self::PlaylistNext(..)
             )
     }
 
@@ -211,6 +217,21 @@ pub enum Quiet {
     Off,
     On,
     Unavailable,
+}
+
+pub(super) fn playlist_playing(quiet: Quiet, running: bool) -> bool {
+    quiet == Quiet::Off && running
+}
+
+pub(super) fn playlist_microphone(wallpaper: &WallpaperProfile) -> bool {
+    match wallpaper {
+        WallpaperProfile::Independent { assignments, .. } => assignments
+            .values()
+            .any(|a| a.engine.audio_mode().uses_microphone()),
+        WallpaperProfile::Shared(p) | WallpaperProfile::LegacyNamed(p) => {
+            p.engine.audio_mode().uses_microphone()
+        }
+    }
 }
 impl Quiet {
     pub fn blocks_playback(self) -> bool {
@@ -316,6 +337,7 @@ pub struct Report {
     pub meter_renderer: Option<u64>,
     pub wallpaper_profile: Option<WallpaperProfile>,
     pub wallpaper_v3: bool,
+    pub playlist: Option<store::Playlist>,
     pub running_outputs: BTreeSet<String>,
     pub audio_output: Option<String>,
     pub id: u64,
@@ -734,6 +756,7 @@ impl Controller {
                 | Action::ApplyPaperX(_)
                 | Action::ApplyPipes(_)
                 | Action::ApplyScene(_)
+                | Action::PlaylistNext(..)
                 | Action::MoveAudio(_)
                 | Action::ConfirmMicrophone(_)
                 | Action::Resume
@@ -1485,6 +1508,46 @@ impl Controller {
             }
             Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
             Action::SetScreensaverEnabled(enabled) => self.set_screensaver_enabled(enabled),
+            Action::PlaylistNext(action, automatic) => {
+                if !playlist_playing(self.quiet(), self.active.is_running() && !self.paused) {
+                    return Err("Playlist needs active wallpaper and Quiet mode off.".into());
+                }
+                let action = *action;
+                let microphone = match &action {
+                    Action::ApplyScene(wallpaper) => playlist_microphone(wallpaper),
+                    Action::Apply(_, _, _, audio, ..) => audio.uses_microphone(),
+                    Action::PerMonitor(inner) => match **inner {
+                        Action::Apply(_, _, _, audio, ..) => audio.uses_microphone(),
+                        _ => return Err("Invalid playlist item.".into()),
+                    },
+                    _ => return Err("Invalid playlist item.".into()),
+                };
+                if automatic && microphone {
+                    return Err("Playlist skipped an item that requires microphone capture.".into());
+                }
+                let gate = self.playback_gate()?;
+                let candidate = self.prepare_apply(&gate, id, action, emit)?;
+                self.check_quiet_transaction()?;
+                if automatic
+                    && candidate
+                        .independent
+                        .as_ref()
+                        .is_some_and(Change::uses_microphone)
+                {
+                    return Err(
+                        "Playlist skipped a configuration that includes microphone capture.".into(),
+                    );
+                }
+                // A manual favorite follows the same rule as a tray Scene,
+                // even if the current renderer could reuse its capture stream.
+                if microphone && !candidate.scene {
+                    self.microphone_prompt = Some((id, candidate));
+                    return Err(
+                        "Open Settings to confirm microphone capture for this wallpaper.".into(),
+                    );
+                }
+                self.submit(&gate, id, Submission::Request(candidate), emit)
+            }
             Action::CopyShared | Action::RemoveAssignment(_) | Action::MoveAudio(_) => {
                 let gate = self.playback_gate()?;
                 self.edit_assignments(&gate, id, action, emit)
@@ -1584,13 +1647,18 @@ impl Controller {
                     _ => None,
                 };
                 let content = match shader {
-                    ShaderSource::Library(path) | ShaderSource::Imported(path, _) => {
-                        let read = if expected.is_some() || crate::bundle::path(&path) {
+                    ShaderSource::Library(ref path)
+                    | ShaderSource::Imported(ref path, _)
+                    | ShaderSource::Favorite(ref path) => {
+                        let read = if expected.is_some()
+                            || crate::bundle::path(path)
+                            || matches!(shader, ShaderSource::Favorite(_))
+                        {
                             wire::read_library_source
                         } else {
                             wire::read_source
                         };
-                        let source = read(&path).map_err(|e| {
+                        let source = read(path).map_err(|e| {
                             format!(
                                 "Cannot read {}: {e}. Check the file and apply again.",
                                 path.display()
@@ -1600,7 +1668,7 @@ impl Controller {
                             return Err("Imported shader changed before Apply. Review the local file and try again.".into());
                         }
                         let origin = path.to_str().ok_or("Shader path must be UTF-8")?.to_owned();
-                        if crate::bundle::path(&path) {
+                        if crate::bundle::path(path) {
                             // The current wallpaper may still be recording. Keep
                             // its stop controls live across every snapshot sync.
                             let install = self.save_while_watching(
@@ -1632,6 +1700,12 @@ impl Controller {
                                 shader_source: String::from_utf8(source)
                                     .map_err(|e| e.to_string())?,
                             }
+                        }
+                    }
+                    ShaderSource::CommunityFavorite(path, shader_source) => {
+                        store::PaperToyContent::Glsl {
+                            shader_path: path.to_str().ok_or("Shader path must be UTF-8")?.into(),
+                            shader_source: shader_source.into(),
                         }
                     }
                     ShaderSource::Confirmed
@@ -2763,6 +2837,7 @@ impl Controller {
             meter_renderer: self.meter_renderer(),
             wallpaper_profile: self.saved.as_ref().map(|saved| saved.profile.clone()),
             wallpaper_v3: self.saved.as_ref().is_some_and(SavedProfile::is_v3),
+            playlist: self.saved.as_ref().and_then(|s| s.playlist),
             running_outputs: self
                 .active
                 .named()

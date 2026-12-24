@@ -1,5 +1,5 @@
 //! Local render intent. No source bytes, renderer state, or launcher revisions.
-use papertoy_profile_store::{MAX_IDENTIFIER_BYTES, RenderPreferences};
+use papertoy_profile_store::{MAX_IDENTIFIER_BYTES, Playlist, RenderPreferences};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -178,6 +178,8 @@ pub(crate) struct Document {
     screensaver: Option<Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock_still: Option<LockStill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) playlist: Option<Playlist>,
 }
 
 impl Default for Document {
@@ -188,6 +190,7 @@ impl Default for Document {
             wallpaper: None,
             screensaver: None,
             lock_still: None,
+            playlist: None,
         }
     }
 }

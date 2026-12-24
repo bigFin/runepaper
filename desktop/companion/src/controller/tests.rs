@@ -50,6 +50,54 @@ fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
     )
 }
 
+#[test]
+fn playlist_worker_rechecks_quiet_pause_and_microphone_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = quiet_fixture(root);
+    let run = |id, c: &mut Controller, audio, automatic| {
+        let action = audio_apply(root, audio, 100);
+        c.work(Job(
+            id,
+            Action::PlaylistNext(Box::new(action), automatic),
+            c.quiet.epoch,
+        ))
+    };
+    c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
+        .unwrap();
+    let original = c.saved.clone();
+    for audio in [AudioMode::Microphone, AudioMode::SystemAndMicrophone] {
+        assert!(run(2, &mut c, audio, true).unwrap_err().contains("skipped"));
+        assert!(c.microphone_prompt.is_none());
+        assert_eq!(c.saved, original);
+        assert!(
+            run(3, &mut c, audio, false)
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        assert!(c.microphone_prompt.is_some());
+        assert_eq!(c.saved, original);
+        c.work(Job(4, Action::CancelMicrophone, c.quiet.epoch))
+            .unwrap();
+    }
+    c.work(Job(5, Action::Pause, c.quiet.epoch)).unwrap();
+    assert!(
+        run(6, &mut c, AudioMode::Off, true)
+            .unwrap_err()
+            .contains("active wallpaper")
+    );
+    assert!(!c.active.is_running());
+    c.work(Job(7, Action::SetQuiet(true), c.quiet.epoch))
+        .unwrap();
+    assert!(
+        run(8, &mut c, AudioMode::Off, false)
+            .unwrap_err()
+            .contains("Quiet")
+    );
+    assert_eq!(c.saved, original);
+    assert!(!c.active.is_running());
+}
+
 fn monitor_apply(
     root: &Path,
     output: &str,

@@ -6,6 +6,7 @@ pub(crate) use xscreen::Draft as PaperXDraft;
 use crate::catalog::{Command, Listing};
 use crate::controller::{
     Action, Controller, Job, Playback, Quiet, Report, ShaderSource, SharedShader, name,
+    playlist_microphone, playlist_playing,
 };
 use crate::favorites::{self, Favorites};
 use crate::live_preview::{Document, Frame, Generation, Mode};
@@ -16,11 +17,12 @@ use crate::updater::{self, Request as UpdateRequest, UpdateState};
 use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{
     AudioMode, AudioRecipe, AudioSettings, ConfirmedProfile, DisplayTarget, Engine, PipesCamera,
-    PipesFinish, PipesJoints, PipesTheme, RenderPreferences, WallpaperProfile,
+    PipesFinish, PipesJoints, PipesTheme, Playlist, PlaylistSource, RenderPreferences,
+    WallpaperProfile,
 };
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, TextInput};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -378,6 +380,12 @@ pub struct Settings {
     pub(super) scene_name: rune::TextEdit,
     pub(super) scenes_open: bool,
     pub(super) scenes_notice: String,
+    pub(super) playlist_clock: Option<Sender<Option<Instant>>>,
+    pub(super) playlist_deadline: std::cell::Cell<Option<Instant>>,
+    pub(super) playlist_launcher: Option<Playlist>,
+    pub(super) playlist_cursor: Option<String>,
+    pub(super) playlist_open: bool,
+    pub(super) playlist_notice: String,
     pub(super) library_favorites_only: bool,
     pub(super) editor: crate::editor::Editor,
     pub validator: Option<SyncSender<Request>>,
@@ -486,6 +494,30 @@ pub struct Settings {
     pub login: crate::login::Login,
     pub login_notice: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaylistItem<'a> {
+    Scene(&'a WallpaperProfile),
+    Local(&'a Path),
+    Community(&'a str, &'static str),
+}
+
+// This absolute path is provenance in the saved shader snapshot, not a file
+// to read or create. Keep it separate from actual Library paths so two items
+// with the same name (or even the same source bytes) remain distinguishable.
+const PLAYLIST_COMMUNITY_ORIGIN: &str = "/.runepaper-community";
+
+impl PlaylistItem<'_> {
+    fn origin(self) -> Option<PathBuf> {
+        match self {
+            Self::Scene(_) => None,
+            Self::Local(path) => Some(path.into()),
+            Self::Community(id, _) => {
+                Some(Path::new(PLAYLIST_COMMUNITY_ORIGIN).join(format!("{id}.glsl")))
+            }
+        }
+    }
+}
+
 impl Settings {
     pub fn maybe_check_updates(&mut self) -> bool {
         self.updater.is_some()
@@ -1672,6 +1704,7 @@ impl Settings {
         self.favorites_notice = result
             .err()
             .map_or_else(String::new, |e| format!("Could not save Favorites: {e}"));
+        self.refresh_tray();
     }
     fn queue_scene(
         worker: Option<&mut favorites::SaveQueue<crate::scenes::SceneWrite>>,
@@ -1753,14 +1786,7 @@ impl Settings {
         let Some(wallpaper) = self.scenes.get(key).map(|scene| scene.wallpaper.clone()) else {
             return false;
         };
-        let microphone = match &wallpaper {
-            WallpaperProfile::Independent { assignments, .. } => assignments
-                .values()
-                .any(|a| a.engine.audio_mode().uses_microphone()),
-            WallpaperProfile::Shared(p) | WallpaperProfile::LegacyNamed(p) => {
-                p.engine.audio_mode().uses_microphone()
-            }
-        };
+        let microphone = playlist_microphone(&wallpaper);
         let generation = self.generation;
         self.prepare_scene_apply();
         // Never wrap in ExitQuietThen. The controller also rejects stale Quiet epochs.
@@ -1772,6 +1798,222 @@ impl Settings {
         self.community.cancel_apply();
         self.shadertoy.pause_validation();
         self.common_import.cancel_apply();
+    }
+
+    fn playlist(&self) -> Playlist {
+        self.render_preferences
+            .prefs
+            .playlist
+            .or(self.playlist_launcher)
+            .unwrap_or_default()
+    }
+
+    fn edit_playlist(&mut self, edit: impl FnOnce(&mut Playlist)) {
+        let mut next = self.playlist();
+        edit(&mut next);
+        if self.playlist() == next {
+            return;
+        }
+        match self
+            .render_preferences
+            .save(|doc| doc.playlist = Some(next))
+        {
+            Ok(()) => {
+                self.playlist_cursor = None;
+                self.set_playlist_deadline(None);
+                self.playlist_notice.clear();
+            }
+            Err(e) => self.playlist_notice = e,
+        }
+        self.refresh_tray();
+    }
+
+    fn playlist_entries(&self) -> impl Iterator<Item = (&str, PlaylistItem<'_>)> {
+        let source = self.playlist().source;
+        self.scenes
+            .entries()
+            .filter_map(move |(id, scene)| {
+                (source == PlaylistSource::Scenes)
+                    .then_some((id.as_str(), PlaylistItem::Scene(&scene.wallpaper)))
+            })
+            .chain(self.favorites.entries().filter_map(move |id| {
+                if source != PlaylistSource::Favorites {
+                    return None;
+                }
+                let item = if let Some(path) = id.strip_prefix("local:") {
+                    let path = Path::new(path);
+                    if !path.is_absolute()
+                        || path.starts_with(PLAYLIST_COMMUNITY_ORIGIN)
+                        || path.to_string_lossy().chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    PlaylistItem::Local(path)
+                } else {
+                    let name = id.strip_prefix("community:")?;
+                    PlaylistItem::Community(name, crate::community::favorite_source(name)?)
+                };
+                Some((id, item))
+            }))
+    }
+
+    pub(super) fn playlist_next_enabled(&self) -> bool {
+        playlist_playing(self.quiet, self.playback == Playback::Running)
+            && self.tray_scene_enabled()
+            && {
+                let mut items = self.playlist_entries();
+                items
+                    .next()
+                    .is_some_and(|(_, first)| items.any(|(_, item)| item != first))
+            }
+    }
+
+    fn set_playlist_deadline(&self, deadline: Option<Instant>) {
+        if self.playlist_deadline.replace(deadline) != deadline
+            && let Some(clock) = &self.playlist_clock
+        {
+            let _ = clock.send(deadline);
+        }
+    }
+
+    fn sync_playlist_clock(&self, now: Instant) {
+        let config = self.playlist();
+        if !config.enabled || !self.playlist_next_enabled() {
+            self.set_playlist_deadline(None);
+        } else if self.playlist_deadline.get().is_none() {
+            self.set_playlist_deadline(Some(
+                now + Duration::from_secs(u64::from(config.interval_minutes) * 60),
+            ));
+        }
+    }
+
+    pub(super) fn playlist_tick(&mut self, deadline: Instant, now: Instant) {
+        if self.playlist_deadline.get() == Some(deadline) && now >= deadline {
+            self.set_playlist_deadline(None);
+            if self.playlist().enabled {
+                self.playlist_next(true);
+            }
+            self.sync_playlist_clock(now);
+        }
+    }
+
+    /// Same return contract as tray Scene recall: reveal the normal prompt.
+    pub(super) fn playlist_next(&mut self, automatic: bool) -> bool {
+        if !self.playlist_next_enabled() || self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let Some(wallpaper) = self.saved_wallpaper.as_ref() else {
+            return false;
+        };
+        let output = match wallpaper {
+            WallpaperProfile::Independent { .. } => self
+                .running_outputs
+                .first()
+                .cloned()
+                .map(DisplayTarget::Named),
+            _ => wallpaper.single().map(|p| p.selected_output.clone()),
+        };
+        let per_monitor = matches!(wallpaper, WallpaperProfile::Independent { .. });
+        let spec = if let (
+            WallpaperProfile::Independent { assignments, .. },
+            Some(DisplayTarget::Named(output)),
+        ) = (wallpaper, &output)
+        {
+            assignments.get(output).map(|a| a.launch(output))
+        } else {
+            wallpaper.single().cloned()
+        };
+        let current = |item: PlaylistItem<'_>| match item {
+            PlaylistItem::Scene(scene) => scene == wallpaper,
+            favorite => spec
+                .as_ref()
+                .and_then(|s| crate::wire::shader(s).ok())
+                .is_some_and(|s| favorite.origin().as_deref() == Some(Path::new(s.shader_path))),
+        };
+        let entries: Vec<_> = self.playlist_entries().collect();
+        let anchor = self
+            .playlist_cursor
+            .as_deref()
+            .and_then(|key| entries.iter().position(|(id, _)| *id == key))
+            .or_else(|| entries.iter().position(|(_, item)| current(*item)));
+        let start = anchor.map_or(0, |i| i + 1);
+        let picked = entries
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(entries.len())
+            .find_map(|(key, item)| {
+                if current(*item) {
+                    return None;
+                }
+                let (action, mic) = match item {
+                    PlaylistItem::Scene(scene) => {
+                        let mic = playlist_microphone(scene);
+                        if automatic && mic {
+                            return None;
+                        }
+                        (Action::ApplyScene((*scene).clone()), mic)
+                    }
+                    favorite => {
+                        let origin = favorite.origin()?;
+                        // Preserve audio preference lookup for a Community
+                        // shader at its usual Local filename, not the marker.
+                        let preferences_path = match favorite {
+                            PlaylistItem::Community(id, _) => {
+                                self.library.join(format!("{id}.glsl"))
+                            }
+                            _ => origin.clone(),
+                        };
+                        let spec = spec.as_ref()?;
+                        let (audio, recipe, controls) = crate::audio_preferences::resolve(
+                            self.audio_preferences.global().unwrap_or_default(),
+                            self.audio_preferences.item(&preferences_path),
+                        );
+                        if automatic && audio.uses_microphone() {
+                            return None;
+                        }
+                        let shader = match favorite {
+                            PlaylistItem::Community(_, source) => {
+                                ShaderSource::CommunityFavorite(origin, source)
+                            }
+                            _ => ShaderSource::Favorite(origin),
+                        };
+                        // Keep the running connector, render shape and brightness so
+                        // compatible favorites use the existing managed shader trial.
+                        let brightness = crate::wire::shader(spec).map_or(100, |s| s.brightness);
+                        let action = Action::Apply(
+                            shader,
+                            output.clone()?,
+                            spec.render,
+                            audio,
+                            recipe,
+                            controls,
+                            spec.overrides.clone(),
+                            brightness,
+                        );
+                        (
+                            if per_monitor {
+                                Action::PerMonitor(Box::new(action))
+                            } else {
+                                action
+                            },
+                            audio.uses_microphone(),
+                        )
+                    }
+                };
+                Some(((*key).to_owned(), action, mic))
+            });
+        let Some((key, action, microphone)) = picked else {
+            return false;
+        };
+        self.prepare_scene_apply();
+        let generation = self.generation;
+        self.send(Action::PlaylistNext(Box::new(action), automatic));
+        if generation == self.generation {
+            return false;
+        }
+        self.playlist_cursor = Some(key);
+        microphone
     }
 
     fn apply_scene(&mut self, key: &str) {
@@ -1823,6 +2065,7 @@ impl Settings {
         }
     }
     pub fn refresh_tray(&self) {
+        self.sync_playlist_clock(Instant::now());
         self.tray_editor_dirty.set(self.editor_blocks_scenes());
         #[cfg(test)]
         if let Some(observer) = &self.tray_menu_observer {
@@ -1858,6 +2101,11 @@ impl Settings {
             self.playback_switch_disabled(),
             self.live_microphone().is_some(),
             self.save_stop.is_some(),
+        );
+        menu.insert(
+            menu.len() - 2,
+            rune::TrayItem::action("playlist-next", "Next in Playlist")
+                .enabled(self.playlist_next_enabled()),
         );
         let mut scenes = crate::tray::scene_items(self).peekable();
         if scenes.peek().is_some() {
@@ -2128,6 +2376,11 @@ impl Settings {
         );
         self.saved_wallpaper = r.wallpaper_profile.clone();
         self.wallpaper_v3 = r.wallpaper_v3;
+        let previous_playlist = self.playlist();
+        self.playlist_launcher = r.playlist;
+        if quiet_changed || previous_playlist != self.playlist() {
+            self.set_playlist_deadline(None);
+        }
         if self.wallpaper_v3 && !self.per_monitor {
             // A peer can migrate the record while Settings is still editing
             // a legacy target. Shared v3 never submits a literal connector.
@@ -3027,6 +3280,72 @@ pub(super) fn shortcut(s: &mut Settings, event: &rune::KeyEvent, tx: &mut Tx) ->
     true
 }
 
+fn playlist_card(s: &Settings, k: &Kit) -> El {
+    const INTERVALS: [u32; 4] = [5, 15, 30, 60];
+    let config = s.playlist();
+    banner_surface(k)
+        .child(
+            Checkbox::new(config.enabled)
+                .label("Enable auto-cycle")
+                .on_toggle(|s: &mut Settings| s.edit_playlist(|p| p.enabled = !p.enabled))
+                .build(k)
+                .key("playlist-enabled"),
+        )
+        .child(caption(k, "Source"))
+        .child(
+            SegmentedControl::new(
+                &["Favorites", "Saved Scenes"],
+                Some(usize::from(config.source == PlaylistSource::Scenes)),
+            )
+            .label("Playlist source")
+            .fit()
+            .on_pick(|s: &mut Settings, i, _| {
+                s.edit_playlist(|p| {
+                    p.source = [PlaylistSource::Favorites, PlaylistSource::Scenes][i]
+                })
+            })
+            .build(k)
+            .key("playlist-source"),
+        )
+        .child(caption(
+            k,
+            &format!("Interval · {} min", config.interval_minutes),
+        ))
+        .child(
+            SegmentedControl::new(
+                &["5m", "15m", "30m", "60m"],
+                INTERVALS.iter().position(|m| *m == config.interval_minutes),
+            )
+            .label("Playlist interval")
+            .fit()
+            .on_pick(|s: &mut Settings, i, _| {
+                s.edit_playlist(|p| p.interval_minutes = INTERVALS[i])
+            })
+            .build(k)
+            .key("playlist-interval"),
+        )
+        .child(caption(
+            k,
+            "Auto-cycle needs active wallpaper and skips items that use a microphone.",
+        ))
+        .child(
+            row().child(
+                Button::new("Next now")
+                    .disabled(!s.playlist_next_enabled())
+                    .on_press(|s: &mut Settings| {
+                        s.playlist_next(false);
+                    })
+                    .build(k)
+                    .key("playlist-next")
+                    .press_on_return(),
+            ),
+        )
+        .children(
+            (!s.playlist_notice.is_empty())
+                .then(|| caption(k, &s.playlist_notice).live_region(LiveRegion::Polite)),
+        )
+}
+
 fn scenes_bar(s: &Settings, k: &Kit) -> El {
     let count = s.scenes.entries().len();
     let header = Button::new(&format!(
@@ -3044,7 +3363,17 @@ fn scenes_bar(s: &Settings, k: &Kit) -> El {
         .key("scenes-bar")
         .w_full()
         .gap(space::S1)
-        .child(row().child(header));
+        .child(
+            row().flex_wrap().gap(space::S1).child(header).child(
+                Button::new("Auto-Cycle Playlist")
+                    .on_press(|s: &mut Settings| s.playlist_open = !s.playlist_open)
+                    .build(k)
+                    .key("playlist-toggle")
+                    .expanded(s.playlist_open)
+                    .press_on_return(),
+            ),
+        )
+        .children(s.playlist_open.then(|| playlist_card(s, k)));
     if !s.scenes_open {
         return bar;
     }
@@ -4708,6 +5037,215 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_timer_suspends_in_quiet_or_pause_and_skips_microphone_scenes() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+        let (clock, plans) = std::sync::mpsc::channel();
+        let mut first = crate::scenes::tests::shader();
+        let Engine::PaperToy { audio, .. } = &mut first.engine else {
+            unreachable!()
+        };
+        audio.mode = AudioMode::Off;
+        let mut mic = first.clone();
+        let Engine::PaperToy { audio, .. } = &mut mic.engine else {
+            unreachable!()
+        };
+        audio.mode = AudioMode::Microphone;
+        let mut next = first.clone();
+        next.render.fps_cap = Some(37);
+        let mut s = Settings {
+            generation: 1,
+            worker: Some(worker),
+            playlist_clock: Some(clock),
+            playlist_launcher: Some(Playlist {
+                enabled: true,
+                source: PlaylistSource::Scenes,
+                interval_minutes: 5,
+            }),
+            playback: Playback::Running,
+            saved_wallpaper: Some(first.clone().into()),
+            ..Settings::default()
+        };
+        for (name, profile) in [("A", first), ("B", mic.clone()), ("C", next.clone())] {
+            s.scenes.insert(name, profile.into(), |_| Ok(())).unwrap();
+        }
+        let now = Instant::now();
+        s.sync_playlist_clock(now);
+        let deadline = now + Duration::from_secs(300);
+        assert_eq!(plans.try_recv(), Ok(Some(deadline)));
+        s.playlist_tick(deadline, deadline - Duration::from_secs(1));
+        assert!(jobs.try_recv().is_err());
+        for quiet in [Quiet::On, Quiet::Unavailable] {
+            s.quiet = quiet;
+            s.sync_playlist_clock(now);
+            assert!(!s.playlist_next_enabled());
+            assert!(!s.playlist_next(false));
+            s.playlist_tick(deadline, deadline);
+            assert!(jobs.try_recv().is_err());
+        }
+        s.quiet = Quiet::Off;
+        s.playback = Playback::Paused;
+        s.sync_playlist_clock(now);
+        assert!(!s.playlist_next_enabled());
+        s.playback = Playback::Running;
+        s.sync_playlist_clock(now + Duration::from_secs(1));
+        let resumed = deadline + Duration::from_secs(1);
+        s.playlist_tick(deadline, resumed);
+        assert!(jobs.try_recv().is_err(), "old deadline survived pause");
+        s.playlist_tick(resumed, resumed);
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job(2, Action::PlaylistNext(action, true), _))
+            if matches!(*action, Action::ApplyScene(ref wallpaper) if wallpaper == &next))
+        );
+        s.status_kind = StatusKind::Notice;
+        s.playlist_cursor = None;
+        assert!(
+            s.playlist_next(false),
+            "manual mic Next must reveal Settings"
+        );
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job(3, Action::PlaylistNext(action, false), _))
+            if matches!(*action, Action::ApplyScene(ref wallpaper) if wallpaper == &mic))
+        );
+    }
+
+    #[test]
+    fn favorites_playlist_uses_local_and_bundled_sources_and_wraps() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+        let library = PathBuf::from("/shaders");
+        let local = library.join("Selected.glsl");
+        let mut current = crate::scenes::tests::shader();
+        let Engine::PaperToy {
+            content: papertoy_profile_store::PaperToyContent::Glsl { shader_path, .. },
+            ..
+        } = &mut current.engine
+        else {
+            unreachable!()
+        };
+        *shader_path = local.display().to_string();
+        let mut s = Settings {
+            generation: 1,
+            worker: Some(worker),
+            library: library.clone(),
+            playback: Playback::Running,
+            saved_wallpaper: Some(current.clone().into()),
+            ..Settings::default()
+        };
+        s.favorites
+            .toggle(favorites::local(&local), |_| Ok(()))
+            .unwrap();
+        assert!(!s.playlist_next_enabled());
+        s.favorites
+            .toggle(favorites::community("DriftField"), |_| Ok(()))
+            .unwrap();
+        let community_origin = Path::new(PLAYLIST_COMMUNITY_ORIGIN).join("DriftField.glsl");
+        assert!(s.playlist_next_enabled());
+        assert!(!s.playlist_next(false));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job(2, Action::PlaylistNext(action, false), _))
+            if matches!(*action, Action::Apply(ShaderSource::CommunityFavorite(ref path, source), ..)
+                if *path == community_origin && !source.is_empty()))
+        );
+        s.status_kind = StatusKind::Notice;
+        let Engine::PaperToy {
+            content: papertoy_profile_store::PaperToyContent::Glsl { shader_path, .. },
+            ..
+        } = &mut current.engine
+        else {
+            unreachable!()
+        };
+        *shader_path = community_origin.display().to_string();
+        s.saved_wallpaper = Some(current.into());
+        assert!(!s.playlist_next(false));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job(3, Action::PlaylistNext(action, false), _))
+            if matches!(*action, Action::Apply(ShaderSource::Favorite(ref path), ..) if *path == local))
+        );
+    }
+
+    #[test]
+    fn same_name_community_and_local_favorites_alternate_manually_and_on_the_timer() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(2);
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("DriftField.glsl");
+        let local_source = "void mainImage(out vec4 c, in vec2 p) { c = vec4(0., 1., 1., 1.); }";
+        std::fs::write(&local, local_source).unwrap();
+        let bundled = crate::community::favorite_source("DriftField").unwrap();
+        assert_ne!(bundled, local_source);
+        let snapshot = |path: &Path, source: &str| {
+            let mut profile = crate::scenes::tests::shader();
+            let Engine::PaperToy { content, .. } = &mut profile.engine else {
+                unreachable!()
+            };
+            *content = papertoy_profile_store::PaperToyContent::Glsl {
+                shader_path: path.to_str().unwrap().into(),
+                shader_source: source.into(),
+            };
+            WallpaperProfile::from(profile)
+        };
+        let mut s = Settings {
+            worker: Some(worker),
+            generation: 1,
+            library: temp.path().into(),
+            playback: Playback::Running,
+            playlist_launcher: Some(Playlist {
+                enabled: true,
+                ..Playlist::default()
+            }),
+            saved_wallpaper: Some(snapshot(&local, local_source)),
+            ..Settings::default()
+        };
+        s.favorites
+            .toggle(favorites::local(&local), |_| Ok(()))
+            .unwrap();
+        s.favorites
+            .toggle(favorites::community("DriftField"), |_| Ok(()))
+            .unwrap();
+        for automatic in [false, true] {
+            for expect_community in [true, false, true, false] {
+                assert!(s.playlist_next_enabled());
+                if automatic {
+                    s.sync_playlist_clock(Instant::now());
+                    let deadline = s.playlist_deadline.get().unwrap();
+                    s.playlist_tick(deadline, deadline);
+                } else {
+                    assert!(!s.playlist_next(false));
+                }
+                let Job(id, Action::PlaylistNext(action, timed), epoch) = jobs.try_recv().unwrap()
+                else {
+                    panic!("expected PlaylistNext")
+                };
+                assert_eq!(timed, automatic);
+                let (origin, source) = match *action {
+                    Action::Apply(ShaderSource::CommunityFavorite(origin, source), ..)
+                        if expect_community =>
+                    {
+                        assert_eq!(origin.file_name(), local.file_name());
+                        assert_ne!(origin, local);
+                        assert_eq!(source, bundled);
+                        (origin, source)
+                    }
+                    Action::Apply(ShaderSource::Favorite(origin), ..) if !expect_community => {
+                        assert_eq!(origin, local);
+                        (origin, local_source)
+                    }
+                    _ => panic!("did not alternate between Community and Local favorites"),
+                };
+                s.report(Report {
+                    id,
+                    quiet_epoch: epoch,
+                    playlist: s.playlist_launcher,
+                    wallpaper_profile: Some(snapshot(&origin, source)),
+                    playback: Playback::Running,
+                    ..Default::default()
+                });
+                // A saved snapshot, not a remembered button click, decides
+                // which entry is current after a restart or playlist edit.
+                s.playlist_cursor = None;
+            }
+        }
+    }
 
     fn shortcut_runtime(s: Settings) -> rune::Runtime<Settings> {
         let mut rt = rune::App::new(rune::AppSpec::new(

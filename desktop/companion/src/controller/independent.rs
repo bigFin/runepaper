@@ -74,6 +74,12 @@ pub(super) struct Change {
     target: Option<String>,
 }
 
+impl Change {
+    pub(super) fn uses_microphone(&self) -> bool {
+        super::playlist_microphone(&self.wallpaper)
+    }
+}
+
 struct Prepared {
     startup: Option<wire::PreparedStart>,
     profile: ConfirmedProfile,

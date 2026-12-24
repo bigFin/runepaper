@@ -159,6 +159,10 @@ impl Favorites {
         self.shaders.contains(id)
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = &str> {
+        self.shaders.iter().map(String::as_str)
+    }
+
     pub fn toggle(
         &mut self,
         id: String,

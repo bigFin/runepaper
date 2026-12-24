@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Explicit offline export. This worker neither owns nor commands wallpaper playback.
-use crate::{bundle, controller, native, settings::Settings, watermark::Watermark, wire};
+use crate::{bundle, controller, native, paperx, settings::Settings, watermark::Watermark, wire};
 use papertoy_profile_store::{AudioControls, AudioRecipe};
-use rune::{El, LiveRegion, TextEdit, row, text};
+use rune::{El, FileDialogOptions, LiveRegion, TextEdit, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, SegmentedControl, TextInput};
 use std::{
     ffi::OsString,
@@ -20,7 +20,7 @@ use std::{
         mpsc::SyncSender,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PRESETS: [(&str, &str); 4] = [
@@ -42,6 +42,7 @@ enum Choice {
     Glsl,
     Pipes,
     Drop,
+    PaperX,
 }
 
 impl Choice {
@@ -50,6 +51,7 @@ impl Choice {
             Self::Glsl => "GLSL Shader",
             Self::Pipes => "3D Pipes",
             Self::Drop => "MilkDrop",
+            Self::PaperX => paperx::TITLE,
         }
     }
     fn stem(self) -> &'static Path {
@@ -57,6 +59,7 @@ impl Choice {
             Self::Glsl => "shader",
             Self::Pipes => "3d-pipes",
             Self::Drop => "milkdrop",
+            Self::PaperX => "xscreensaver",
         })
     }
     fn choices(s: &Settings) -> Vec<Self> {
@@ -66,6 +69,9 @@ impl Choice {
         }
         if s.drop_renderer.is_some() {
             available.push(Self::Drop);
+        }
+        if s.paperx_renderer.is_some() {
+            available.push(Self::PaperX);
         }
         available
     }
@@ -102,6 +108,7 @@ pub(super) struct Request {
     sound: Sound,
     brightness: u8,
     watermark: bool,
+    background: Option<PathBuf>,
     dest: PathBuf,
     default_dest: bool,
     pub cancelled: Arc<AtomicBool>,
@@ -110,6 +117,7 @@ pub(super) struct Request {
 pub struct Studio {
     choice: Choice,
     wav: TextEdit,
+    background: TextEdit,
     duration: TextEdit,
     output: TextEdit,
     preset: usize,
@@ -127,6 +135,7 @@ impl Default for Studio {
         Self {
             choice: Choice::Glsl,
             wav: TextEdit::default(),
+            background: TextEdit::default(),
             duration: TextEdit::new("10"),
             output: TextEdit::default(),
             preset: 0,
@@ -200,8 +209,20 @@ fn check_path_text(text: &str, kind: &str) -> io::Result<()> {
 
 fn request(s: &Settings) -> Result<Request, String> {
     let studio = &s.video_export;
-    check_path_text(&studio.wav.text, "WAV").map_err(|e| e.to_string())?;
+    let wav = if studio.choice == Choice::PaperX {
+        ""
+    } else {
+        check_path_text(&studio.wav.text, "WAV").map_err(|e| e.to_string())?;
+        studio.wav.text.trim()
+    };
     check_path_text(&studio.output.text, "MP4 output").map_err(|e| e.to_string())?;
+    let background = if studio.choice == Choice::Glsl {
+        check_path_text(&studio.background.text, "Background image").map_err(|e| e.to_string())?;
+        let path = studio.background.text.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    } else {
+        None
+    };
     if studio.choice == Choice::Glsl && s.editor.open && s.editor.dirty() {
         return Err("Save or discard your Local edits before exporting.".into());
     }
@@ -221,9 +242,15 @@ fn request(s: &Settings) -> Result<Request, String> {
             bin: s.drop_renderer.clone().ok_or(crate::drop::MISSING)?,
             style: crate::drop::style(&s.drop_draft.engine(true)?).map_err(|e| e.to_string())?,
         },
+        Choice::PaperX => Source::Native {
+            choice: Choice::PaperX,
+            bin: s.paperx_renderer.clone().ok_or(paperx::MISSING)?,
+            style: paperx::export_style(s.paperx_draft.hack())
+                .map_err(|e| e.to_string())?
+                .into(),
+        },
     };
     let size = PRESETS[studio.preset].1;
-    let wav = studio.wav.text.trim();
     let (sound, brightness) = if wav.is_empty() {
         let duration = studio
             .duration
@@ -266,6 +293,7 @@ fn request(s: &Settings) -> Result<Request, String> {
         sound,
         brightness,
         watermark: studio.watermark,
+        background,
         dest,
         default_dest,
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -291,6 +319,36 @@ fn start(s: &mut Settings) {
         }
         Err(error) => s.video_export.status = error,
     }
+}
+
+fn browse_background(s: &mut Settings, tx: &mut Tx) {
+    if s.video_export.pending.is_some() || s.video_export.choice != Choice::Glsl {
+        return;
+    }
+    tx.open_file(
+        FileDialogOptions {
+            title: "Choose a background image".into(),
+            ..Default::default()
+        }
+        .filter(
+            "Background images",
+            &["png", "jpg", "jpeg", "webp", "PNG", "JPG", "JPEG", "WEBP"],
+        ),
+        |s: &mut Settings, result, _| {
+            let studio = &mut s.video_export;
+            if studio.pending.is_some() || studio.choice != Choice::Glsl {
+                return;
+            }
+            match result {
+                Ok(Some(path)) => match path.to_str() {
+                    Some(path) => studio.background = TextEdit::new(path),
+                    None => studio.status = "The background image path must be UTF-8.".into(),
+                },
+                Ok(None) => (),
+                Err(e) => studio.status = format!("Cannot choose a background image: {e}"),
+            }
+        },
+    );
 }
 
 fn renderer_args(r: &Request, shader: Option<&Path>, wav: Option<&Path>) -> Vec<OsString> {
@@ -407,15 +465,43 @@ fn open_wav(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn open_background(path: &Path) -> io::Result<(File, &'static str)> {
+    check_path_text(&path.to_string_lossy(), "Background image")?;
+    let invalid =
+        || io::Error::other("Choose a regular .png, .jpg, .jpeg or .webp background image.");
+    let codec = if extension(path, "png") {
+        "png"
+    } else if extension(path, "jpg") || extension(path, "jpeg") {
+        "mjpeg"
+    } else if extension(path, "webp") {
+        "webp"
+    } else {
+        return Err(invalid());
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| stage("Cannot open background image", e))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    if metadata.len() > 64 * 1024 * 1024 {
+        return Err(io::Error::other("Background image exceeds 64 MiB."));
+    }
+    Ok((file, codec))
+}
+
 fn stage(what: &str, error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{what}: {error}"))
 }
 
-fn command(bin: &Path, wav: Option<&File>) -> Command {
+fn command(bin: &Path, input: Option<&File>) -> Command {
     let mut cmd = Command::new(bin);
     native::headless(&mut cmd);
     cmd.stdin(Stdio::null()).stderr(Stdio::null());
-    if let Some(file) = wav {
+    if let Some(file) = input {
         let fd = file.as_raw_fd();
         // SAFETY: fcntl is async-signal-safe. The worker holds the file through
         // both spawns; only these children inherit it, through /proc/self/fd.
@@ -434,6 +520,7 @@ fn command(bin: &Path, wav: Option<&File>) -> Command {
 #[derive(Default)]
 struct Pipeline {
     renderer: Option<Child>,
+    paperx: bool,
     encoder: Option<Child>,
     compositor: Option<Compositor>,
 }
@@ -484,17 +571,19 @@ impl Drop for Pipeline {
         if let Some(compositor) = &self.compositor {
             compositor.stop.store(true, Ordering::Release);
         }
-        // Signal both before waiting on either, even if one never reads its pipe.
-        for child in [&mut self.renderer, &mut self.encoder]
-            .into_iter()
-            .flatten()
-        {
+        // Stop the encoder before waiting: it may not be draining the pipe.
+        if let Some(child) = &mut self.encoder {
             let _ = child.kill();
         }
-        for child in [&mut self.renderer, &mut self.encoder]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(child) = &mut self.renderer {
+            // PaperX supervises Xvfb and the hack in their own process groups.
+            // Let it reap them on SIGTERM (or on a closed stdout pipe).
+            if !self.paperx || !native::wait_for_term(child, paperx::TERM_GRACE) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(child) = &mut self.encoder {
             let _ = child.wait();
         }
         if let Some(compositor) = self.compositor.take() {
@@ -503,26 +592,149 @@ impl Drop for Pipeline {
     }
 }
 
+fn dimensions(r: &Request) -> (usize, usize) {
+    let (width, height) = r.size.split_once('x').expect("video preset WxH");
+    (width.parse().unwrap(), height.parse().unwrap())
+}
+
+fn decode_background(
+    ffmpeg: &Path,
+    file: File,
+    codec: &str,
+    r: &Request,
+    stop: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    let (w, h) = dimensions(r);
+    // Restrict ffmpeg to the open image, with no sequence expansion or probing
+    // of playlists/other formats. Decode one frame before starting playback.
+    let child = command(ffmpeg, Some(&file))
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-max_alloc",
+            "134217728",
+            "-filter_threads",
+            "2",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "image2",
+            "-pattern_type",
+            "none",
+            "-threads",
+            "2",
+            "-max_pixels",
+            "67108864",
+            "-c:v",
+            codec,
+            "-i",
+        ])
+        .arg(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .args([
+            "-vf",
+            &format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=rgba"),
+            "-frames:v",
+            "1",
+            "-c:v",
+            "rawvideo",
+            "-threads:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // Reuse the same kill-and-reap guard, including on Cancel/Quit during decoding.
+    let mut decode = Pipeline {
+        encoder: Some(child),
+        renderer: None,
+        paperx: false,
+        compositor: None,
+    };
+    let mut rgba = decode.encoder.as_mut().unwrap().stdout.take().unwrap();
+    nonblocking(rgba.as_raw_fd())?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let check = || {
+        check_stop(r, stop)?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Background image decoding timed out.",
+            ));
+        }
+        Ok(())
+    };
+    let mut pixels = vec![0; w * h * 4 + 1];
+    let mut count = 0;
+    loop {
+        check()?;
+        match rgba.read(&mut pixels[count..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                count += n;
+                if count == pixels.len() {
+                    return Err(io::Error::other(
+                        "Background decoder returned extra pixels.",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    while !decode.poll("background image")? {
+        check()?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    if count != w * h * 4 {
+        return Err(io::Error::other(
+            "Background decoder did not return one complete image.",
+        ));
+    }
+    pixels.truncate(count);
+    // MP4 has no alpha. Flatten any transparent parts of the image onto black
+    // once, here, rather than multiplying the same background on every frame.
+    for p in pixels.chunks_exact_mut(4) {
+        let alpha = u16::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+        }
+        p[3] = 255;
+    }
+    Ok(pixels)
+}
+
 struct Compositor {
     stop: Arc<AtomicBool>,
     worker: JoinHandle<io::Result<()>>,
 }
 
 impl Compositor {
-    fn start(mut source: ChildStdout, mut dest: ChildStdin, r: &Request) -> io::Result<Self> {
-        let (width, height) = r.size.split_once('x').expect("video preset WxH");
-        let (width, height): (usize, usize) = (width.parse().unwrap(), height.parse().unwrap());
+    fn start(
+        mut source: ChildStdout,
+        mut dest: ChildStdin,
+        r: &Request,
+        background: Option<Vec<u8>>,
+    ) -> io::Result<Self> {
+        let (width, height) = dimensions(r);
+        let animate = r.watermark;
         let fps = r.fps;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let worker = thread::Builder::new()
-            .name("video-watermark".into())
+            .name("video-compositor".into())
             .spawn(move || {
                 let source_fd = source.as_raw_fd();
                 let dest_fd = dest.as_raw_fd();
                 nonblocking(source_fd)?;
                 nonblocking(dest_fd)?;
-                let mut watermark = Watermark::new(width, height);
+                let mut watermark = animate.then(|| Watermark::new(width, height));
                 let mut frame = vec![0; width * height * 4];
                 let mut frame_idx = 0;
                 loop {
@@ -546,7 +758,12 @@ impl Compositor {
                         }
                         filled += count;
                     }
-                    watermark.composite(&mut frame, frame_idx, fps);
+                    if let Some(background) = &background {
+                        crate::watermark::composite_background(&mut frame, background);
+                    }
+                    if let Some(watermark) = &mut watermark {
+                        watermark.composite(&mut frame, frame_idx, fps);
+                    }
                     let mut written = 0;
                     while written < frame.len() {
                         let count = transfer(dest_fd, libc::POLLOUT, &stopping, || {
@@ -648,6 +865,9 @@ pub(super) fn run(
         ));
     }
     let dir = r.dest.parent().expect("absolute MP4 path has a parent");
+    // Reject bad image paths before creating export directories or staging
+    // files. Pass this exact descriptor to the decoder, not the original path.
+    let background = r.background.as_deref().map(open_background).transpose()?;
     let wav = match &r.sound {
         Sound::Wav(path, ..) => Some(open_wav(path)?),
         Sound::Silent(_) => None,
@@ -674,9 +894,28 @@ pub(super) fn run(
         .tempfile_in(dir)
         .map_err(|e| stage("Cannot create output in destination folder", e))?;
     check_stop(r, stop)?;
+    let background = background
+        .map(|(file, codec)| {
+            decode_background(ffmpeg, file, codec, r, stop).map_err(|e| {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    e
+                } else {
+                    stage("Cannot decode background image", e)
+                }
+            })
+        })
+        .transpose()?;
+    check_stop(r, stop)?;
 
     // Declare the pipeline last so both children are reaped before temporary files are removed.
     let mut pipeline = Pipeline::default();
+    pipeline.paperx = matches!(
+        r.source,
+        Source::Native {
+            choice: Choice::PaperX,
+            ..
+        }
+    );
     let mut child = command(renderer, wav.as_ref())
         .args(renderer_args(
             r,
@@ -702,13 +941,13 @@ pub(super) fn run(
             .spawn()
             .map_err(|e| stage("Cannot start ffmpeg", e))
     };
-    if r.watermark {
+    if r.watermark || background.is_some() {
         let mut child = start_encoder(Stdio::piped())?;
         let input = child.stdin.take().expect("piped stdin");
         pipeline.encoder = Some(child);
         pipeline.compositor = Some(
-            Compositor::start(frames, input, r)
-                .map_err(|e| stage("Cannot start watermark compositor", e))?,
+            Compositor::start(frames, input, r, background)
+                .map_err(|e| stage("Cannot start video compositor", e))?,
         );
     } else {
         pipeline.encoder = Some(start_encoder(frames.into())?);
@@ -745,6 +984,8 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
             || "No Local shader selected. Choose one in Wallpaper → Local.".into(),
             |name| format!("Selected Local shader: {}", name.to_string_lossy()),
         )
+    } else if studio.choice == Choice::PaperX {
+        format!("Selected XScreenSaver hack: {}", s.paperx_draft.hack())
     } else {
         format!("Selected source: {} wallpaper draft", studio.choice.label())
     };
@@ -787,9 +1028,13 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
         card.child(SegmentedControl::new(&labels, choices.iter().position(|&c| c == studio.choice))
             .label("Video source").fit().on_pick(move |s: &mut Settings, i, _| s.video_export.choice = choices[i])
             .build(k).key("video-source"))
-        .child(label("Renders offline. Uses only the WAV you choose, never live desktop audio or a microphone."))
-        .child(TextInput::new(&studio.wav).label("WAV file path (optional)")
-            .placeholder("Leave blank for a silent video").on_edit(|s: &mut Settings| &mut s.video_export.wav).build(k).key("video-wav"))
+        .child(label(if studio.choice == Choice::PaperX {
+            "XScreenSaver renders offline and always exports silent video."
+        } else {
+            "Renders offline. Uses only the WAV you choose, never live desktop audio or a microphone."
+        }))
+        .children((studio.choice != Choice::PaperX).then(|| TextInput::new(&studio.wav).label("WAV file path (optional)")
+            .placeholder("Leave blank for a silent video").on_edit(|s: &mut Settings| &mut s.video_export.wav).build(k).key("video-wav")))
         .child(label("Resolution"))
         .child(SegmentedControl::new(&PRESETS.map(|(label, _)| label), Some(studio.preset))
             .label("Video resolution").fit()
@@ -800,7 +1045,13 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
         .child(Checkbox::new(studio.watermark).label("Animated RunePaper watermark").disabled(busy)
             .on_toggle(|s: &mut Settings| s.video_export.watermark = !s.video_export.watermark)
             .build(k).key("video-watermark"))
-        .children(studio.wav.text.trim().is_empty().then(|| TextInput::new(&studio.duration)
+        .children((studio.choice == Choice::Glsl).then(|| row().gap(8.).flex_wrap()
+            .child(TextInput::new(&studio.background).label("Background image (optional)")
+                .placeholder("Background image (optional)").disabled(busy)
+                .on_edit(|s: &mut Settings| &mut s.video_export.background).build(k).key("video-background"))
+            .child(Button::new("Browse for image…").variant(ButtonVariant::Neutral).disabled(busy)
+                .on_press_tx(browse_background).build(k).key("video-background-browse").press_on_return())))
+        .children((studio.choice == Choice::PaperX || studio.wav.text.trim().is_empty()).then(|| TextInput::new(&studio.duration)
             .label("Silent duration in seconds (1–600)").width(Some(120.))
             .on_edit(|s: &mut Settings| &mut s.video_export.duration).build(k).key("video-duration")))
         .child(TextInput::new(&studio.output).label("Output MP4 path")
@@ -846,10 +1097,65 @@ mod tests {
             sound: Sound::Silent(10),
             brightness: 87,
             watermark: false,
+            background: None,
             dest: dir.join("movie.mp4"),
             default_dest: false,
             cancelled: Arc::default(),
         }
+    }
+
+    #[test]
+    fn paperx_export_uses_the_selected_hack_and_only_studio_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings {
+            profile_dir: dir.path().into(),
+            ..Settings::default()
+        };
+        s.video_export.choice = Choice::PaperX;
+        assert!(!Choice::choices(&s).contains(&Choice::PaperX));
+        assert!(request(&s).err().unwrap().contains("unavailable"));
+        s.paperx_renderer = Some(dir.path().join("paperx"));
+        assert!(Choice::choices(&s).contains(&Choice::PaperX));
+        s.paperx_draft = crate::settings::PaperXDraft::new(
+            papertoy_profile_store::PaperXSettings {
+                hack: "abstractile".into(),
+                fps: 24,
+                ..Default::default()
+            },
+            papertoy_profile_store::DisplayTarget::Named("DP-1".into()),
+        );
+        // Paths left in the other source's draft must not affect PaperX.
+        s.video_export.wav = TextEdit::new("stale\n.wav");
+        s.video_export.background = TextEdit::new("stale\n.png");
+        s.video_export.duration = TextEdit::new("3");
+        s.video_export.rate = 1;
+        s.video_export.preset = 1;
+        s.video_export.watermark = true;
+        let r = request(&s).unwrap();
+        assert!(matches!(r.sound, Sound::Silent(3)) && r.background.is_none() && r.watermark);
+        assert_eq!(
+            r.dest,
+            dir.path().join("exports/xscreensaver-1080x1920.mp4")
+        );
+        assert_eq!(
+            renderer_args(&r, None, None),
+            [
+                "--render-frames",
+                "1080x1920",
+                "--fps",
+                "60",
+                "--raw-rgba",
+                "--duration",
+                "3",
+                "--hack",
+                "abstractile",
+            ]
+        );
+        let args = encoder_args(&r, None, &r.dest);
+        assert!(!args.iter().any(|arg| arg == "aac" || arg == "-shortest"));
+        s.video_export.duration = TextEdit::new("601");
+        assert!(request(&s).err().unwrap().contains("duration"));
+        assert!(paperx::export_style("--bad hack").is_err());
     }
 
     #[test]
@@ -1176,6 +1482,168 @@ mod tests {
     }
 
     #[test]
+    fn background_rejects_controls_and_non_regular_files_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let directory = root.join("folder.png");
+        fs::create_dir(&directory).unwrap();
+        let fifo = root.join("blocked.jpg");
+        let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let device = root.join("device.webp");
+        symlink("/dev/null", &device).unwrap();
+        let regular = root.join("normal.JPEG");
+        fs::write(&regular, b"ordinary file").unwrap();
+        let (mut opened, codec) = open_background(&regular).unwrap();
+        assert_eq!(codec, "mjpeg");
+        fs::rename(&regular, root.join("old.jpeg")).unwrap();
+        fs::write(&regular, b"replacement").unwrap();
+        let mut original = String::new();
+        opened.read_to_string(&mut original).unwrap();
+        assert_eq!(original, "ordinary file");
+        let invalid = [
+            directory,
+            fifo,
+            device,
+            root.join("missing.png"),
+            root.join("bad\n.png"),
+            root.join("unsupported.gif"),
+        ];
+        let spawn = mock(root, "never-start", "(root / 'started').touch()");
+        let mut r = fixture(root);
+        for path in invalid {
+            assert!(open_background(&path).is_err(), "accepted {path:?}");
+            r.background = Some(path);
+            assert!(run(&spawn, &spawn, &r, &AtomicBool::new(false)).is_err());
+            assert!(!root.join("started").exists());
+            no_temp(root);
+        }
+        let mut s = Settings::default();
+        s.video_export.background = TextEdit::new("\tfoo.png");
+        assert!(
+            request(&s)
+                .err()
+                .unwrap()
+                .contains("must not contain control characters")
+        );
+    }
+
+    #[test]
+    fn background_symlink_to_valid_png_is_rejected_before_any_staging_or_spawn() {
+        use std::os::fd::FromRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let image = root.join("valid.png");
+        let bytes = include_bytes!("art/papertoy-tray.png");
+        assert!(rune::image::png_rgba8(bytes).is_ok());
+        fs::write(&image, bytes).unwrap();
+        assert!(open_background(&image).is_ok());
+        let link = root.join("background.png");
+        symlink(&image, &link).unwrap();
+        let tool = mock(root, "never-start", "(root / 'started').touch()");
+        let mut r = fixture(root);
+        r.background = Some(link);
+        fs::write(&r.dest, b"previous movie").unwrap();
+        let inode = fs::metadata(&r.dest).unwrap().ino();
+
+        // Watch for even a transient MP4 staging file, not just leftovers.
+        let directory = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        let mut watch = unsafe { File::from_raw_fd(fd) };
+        assert!(
+            unsafe {
+                libc::inotify_add_watch(fd, directory.as_ptr(), libc::IN_CREATE | libc::IN_MOVED_TO)
+            } >= 0
+        );
+
+        let error = run(&tool, &tool, &r, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("Cannot open background image"));
+        assert!(!root.join("started").exists());
+        assert_eq!(
+            watch.read(&mut [0; 4096]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        no_temp(root);
+        assert_eq!(fs::metadata(&r.dest).unwrap().ino(), inode);
+        assert_eq!(fs::read(&r.dest).unwrap(), b"previous movie");
+    }
+
+    #[test]
+    fn background_decoder_and_composited_pipeline_are_reaped_on_cancel_and_quit() {
+        for (decoding, quit, watermark) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut r = fixture(root);
+            r.size = "320x240";
+            r.watermark = watermark;
+            let image = root.join("background.png");
+            fs::write(&image, b"fixture").unwrap();
+            r.background = Some(image);
+            fs::write(&r.dest, b"existing movie").unwrap();
+            let dest = r.dest.clone();
+            let renderer = mock(
+                root,
+                "renderer",
+                "(root / 'renderer-pid').write_text(str(os.getpid()))\nwhile True: time.sleep(1)",
+            );
+            let decoder = if decoding {
+                "(root / 'decoder-pid').write_text(str(os.getpid()))\n    while True: time.sleep(1)"
+            } else {
+                "sys.stdout.buffer.write(bytes([32, 64, 128, 255]) * (320 * 240))\n    sys.exit(0)"
+            };
+            let encoder = mock(
+                root,
+                "ffmpeg",
+                &format!(
+                    "if '-pattern_type' in sys.argv:\n    {decoder}\n(root / 'encoder-pid').write_text(str(os.getpid()))\nwhile True: time.sleep(1)"
+                ),
+            );
+            let mut s = Settings::default();
+            s.video_export.pending = Some(r.cancelled.clone());
+            let (live, done) = std::sync::mpsc::channel();
+            s.quit_workers = Some(done);
+            let stop = s.stop.clone();
+            let worker = thread::spawn(move || {
+                let _live = live;
+                run(&renderer, &encoder, &r, &stop)
+            });
+            let pids = if decoding {
+                vec![ready(&root.join("decoder-pid"))]
+            } else {
+                vec![
+                    ready(&root.join("renderer-pid")),
+                    ready(&root.join("encoder-pid")),
+                ]
+            };
+            if quit {
+                crate::quit(&mut s);
+            } else {
+                s.video_export.cancel();
+            }
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(
+                pids.iter()
+                    .all(|pid| !Path::new("/proc").join(pid).exists())
+            );
+            if decoding {
+                assert!(!root.join("renderer-pid").exists());
+            }
+            assert_eq!(fs::read(dest).unwrap(), b"existing movie");
+            no_temp(root);
+        }
+    }
+
+    #[test]
     fn wav_and_output_paths_reject_controls_before_trimming_and_in_worker() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1411,6 +1879,83 @@ mod tests {
                 assert!(!Path::new("/proc").join(pid).exists());
             }
             assert!(!dest.exists());
+            no_temp(root);
+        }
+    }
+
+    #[test]
+    fn paperx_cancel_and_quit_allow_the_supervisor_to_reap_its_child() {
+        for quit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let renderer = mock(
+                root,
+                "paperx",
+                r#"
+import subprocess
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+def cleanup(*args):
+    time.sleep(2.05)
+    child.terminate()
+    child.wait()
+    (root / 'reaped').touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, cleanup)
+(root / 'hack-pid').write_text(str(child.pid))
+(root / 'paperx-pid').write_text(str(os.getpid()))
+while True: signal.pause()
+"#,
+            );
+            let encoder = mock(
+                root,
+                "encoder",
+                "pathlib.Path(sys.argv[-1]).write_bytes(b'partial')\n(root / 'encoder-pid').write_text(str(os.getpid()))\nwhile True: signal.pause()",
+            );
+            let mut r = fixture(root);
+            r.source = Source::Native {
+                choice: Choice::PaperX,
+                bin: renderer.clone(),
+                style: vec!["--hack".into(), "abstractile".into()],
+            };
+            r.watermark = quit;
+            fs::write(&r.dest, b"existing movie").unwrap();
+            let dest = r.dest.clone();
+            let mut s = Settings {
+                paperx_renderer: Some(renderer.clone()),
+                ..Settings::default()
+            };
+            s.video_export.pending = Some(r.cancelled.clone());
+            let (alive, done) = std::sync::mpsc::channel();
+            s.quit_workers = Some(done);
+            let stop = s.stop.clone();
+            let worker = thread::spawn(move || {
+                let _alive = alive;
+                run(&renderer, &encoder, &r, &stop)
+            });
+            let pids =
+                ["paperx-pid", "hack-pid", "encoder-pid"].map(|name| ready(&root.join(name)));
+            if quit {
+                crate::quit(&mut s);
+                assert!(
+                    root.join("reaped").exists(),
+                    "Quit returned before the supervisor could reap its child"
+                );
+            } else {
+                s.video_export.cancel();
+            }
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(
+                root.join("reaped").exists(),
+                "renderer was killed without its shutdown grace"
+            );
+            assert!(
+                pids.iter()
+                    .all(|pid| !Path::new("/proc").join(pid).exists())
+            );
+            assert_eq!(fs::read(dest).unwrap(), b"existing movie");
             no_temp(root);
         }
     }

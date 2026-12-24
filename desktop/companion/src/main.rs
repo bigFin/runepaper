@@ -167,6 +167,7 @@ fn quit(s: &mut Settings) {
     let video_pending = s.video_export.shutdown();
     s.set_meter_window_visible(false);
     s.stop.store(true, Ordering::Release);
+    s.playlist_clock.take();
     s.manual_screensaver.shutdown();
     s.worker.take();
     s.update_worker.take();
@@ -247,6 +248,30 @@ fn start_live_preview(
             eprintln!("PaperToy: Live preview unavailable; using still previews: {error}");
             None
         }
+    }
+}
+
+fn run_playlist_clock(
+    plans: std::sync::mpsc::Receiver<Option<std::time::Instant>>,
+    mut fired: impl FnMut(std::time::Instant),
+) {
+    use std::{sync::mpsc::RecvTimeoutError, time::Instant};
+    let mut deadline = None::<Instant>;
+    loop {
+        deadline = match deadline {
+            None => match plans.recv() {
+                Ok(plan) => plan,
+                Err(_) => break,
+            },
+            Some(at) => match plans.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(plan) => plan,
+                Err(RecvTimeoutError::Timeout) => {
+                    fired(at);
+                    None
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
     }
 }
 
@@ -387,6 +412,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let favorites_dir = profile_dir.clone();
     let (scenes_tx, scenes_rx) = favorites::save_channel();
     let scenes_dir = profile_dir.clone();
+    let (playlist_clock, playlist_plans) = std::sync::mpsc::channel();
     let app = App::new(AppSpec {
         min_size: Some((540., 350.)),
         fonts: rune_theme_opencode::FONTS,
@@ -409,6 +435,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             favorites_worker: Some(favorites_tx),
             scenes: scenes::Scenes::loading(),
             scenes_worker: Some(scenes_tx),
+            playlist_clock: Some(playlist_clock),
             profile_dir,
             pipes_renderer,
             pipes,
@@ -509,6 +536,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .name("papertoy-activation".into())
         .spawn(move || session::serve(listener, |token| tray::raise(&opener, token)))?;
     let events = app.handle();
+    let playlist_ui = app.handle();
+    let playlist_worker = std::thread::Builder::new()
+        .name("papertoy-playlist-clock".into())
+        .spawn(move || {
+            run_playlist_clock(playlist_plans, |at| {
+                playlist_ui.update(move |s, _| s.playlist_tick(at, std::time::Instant::now()));
+            })
+        })?;
     let favorites_ui = app.handle();
     let favorites_stop = stop.clone();
     // The read is never joined. On Quit only queued saves get a short grace
@@ -820,6 +855,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let result = app.try_run().map_err(io::Error::other);
     stop.store(true, Ordering::Release);
+    playlist_worker
+        .join()
+        .map_err(|_| "playlist clock panicked")?;
     if let Some(worker) = updater {
         worker.join().map_err(|_| "updater worker panicked")?;
     }

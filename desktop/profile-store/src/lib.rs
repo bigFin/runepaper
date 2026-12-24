@@ -341,7 +341,39 @@ struct ProfileV1 {
 pub struct SavedProfile {
     pub revision: i64,
     pub profile: WallpaperProfile,
+    pub playlist: Option<Playlist>,
     v3: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlaylistSource {
+    #[default]
+    Favorites,
+    Scenes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Playlist {
+    pub enabled: bool,
+    pub source: PlaylistSource,
+    #[serde(deserialize_with = "playlist_minutes")]
+    pub interval_minutes: u32,
+}
+
+fn playlist_minutes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(i64::deserialize(d)?.clamp(1, 1440) as u32)
+}
+
+impl Default for Playlist {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: PlaylistSource::Favorites,
+            interval_minutes: 15,
+        }
+    }
 }
 
 impl SavedProfile {
@@ -353,6 +385,7 @@ impl SavedProfile {
         Self {
             revision,
             profile,
+            playlist: prior.and_then(|p| p.playlist),
             v3,
         }
     }
@@ -921,6 +954,16 @@ struct DocumentV2<T> {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentV3<T> {
+    version: i64,
+    revision: i64,
+    last_confirmed: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    playlist: Option<Playlist>,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 enum ProfileV3 {
     Shared {
@@ -1015,22 +1058,22 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
     let version = toml::from_str::<Header>(text)
         .map_err(|e| corrupt(&e.to_string()))?
         .version;
-    let (revision, profile) = match version {
+    let (revision, profile, playlist) = match version {
         1 => {
             let doc: DocumentV1 = toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
             let profile = ConfirmedProfile::from(doc.last_confirmed);
             if profile.legacy_glsl().is_none() {
                 return Err(corrupt("unsupported v1 audio settings"));
             }
-            (doc.revision, profile.into())
+            (doc.revision, profile.into(), None)
         }
         2 => {
             let doc: DocumentV2<ConfirmedProfile> =
                 toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
-            (doc.revision, doc.last_confirmed.into())
+            (doc.revision, doc.last_confirmed.into(), None)
         }
         3 => {
-            let doc: DocumentV2<ProfileV3> =
+            let doc: DocumentV3<ProfileV3> =
                 toml::from_str(text).map_err(|e| corrupt(&e.to_string()))?;
             let profile = match doc.last_confirmed {
                 ProfileV3::Shared {
@@ -1051,7 +1094,7 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
                     overrides,
                 },
             };
-            (doc.revision, profile)
+            (doc.revision, profile, doc.playlist)
         }
         _ => return Err(StoreError::UnsupportedVersion(version)),
     };
@@ -1062,6 +1105,7 @@ fn read_locked(path: &Path) -> Result<Option<SavedProfile>, StoreError> {
     Ok(Some(SavedProfile {
         revision,
         profile,
+        playlist,
         v3: version == 3,
     }))
 }
@@ -1234,9 +1278,10 @@ fn encode(
                 #[serde(skip_serializing_if = "OutputOverrides::is_empty")]
                 overrides: &'a OutputOverrides,
             }
-            toml::to_string(&DocumentV2 {
+            toml::to_string(&DocumentV3 {
                 version: 3,
                 revision,
+                playlist: expected.and_then(|p| p.playlist),
                 last_confirmed: Shared {
                     mode: "shared",
                     render: p.render,
@@ -1268,9 +1313,10 @@ fn encode(
                 #[serde(skip_serializing_if = "OutputOverrides::is_empty")]
                 overrides: &'a OutputOverrides,
             }
-            toml::to_string(&DocumentV2 {
+            toml::to_string(&DocumentV3 {
                 version: 3,
                 revision,
+                playlist: expected.and_then(|p| p.playlist),
                 last_confirmed: Independent {
                     mode: "independent",
                     assignments,

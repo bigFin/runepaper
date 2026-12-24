@@ -100,7 +100,15 @@ pub fn settings(engine: &Engine) -> io::Result<&PaperXSettings> {
 pub fn style(engine: &Engine) -> io::Result<[String; 2]> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
-    Ok(["--hack".into(), s.hack.clone()])
+    export_style(&s.hack)
+}
+
+/// Offline exports use the selected hack, not wallpaper display or tuning.
+pub(crate) fn export_style(hack: &str) -> io::Result<[String; 2]> {
+    if !valid_paperx_hack(hack) {
+        return Err(io::Error::other("Invalid XScreenSaver hack ID"));
+    }
+    Ok(["--hack".into(), hack.into()])
 }
 
 fn tuning(engine: &Engine) -> io::Result<Vec<String>> {

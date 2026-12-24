@@ -1,5 +1,46 @@
 use super::*;
 
+#[test]
+fn v3_playlists_are_optional_clamped_and_preserved_across_wallpaper_saves() {
+    let root = tempdir().unwrap();
+    let wallpaper = independent_fixture();
+    save_wallpaper(root.path(), None, &wallpaper).unwrap();
+    let path = root.path().join(PROFILE_FILENAME);
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(!original.contains("[playlist]"));
+    assert_eq!(load(root.path()).unwrap().unwrap().playlist, None);
+    for (input, expected) in [
+        ("", Playlist::default()),
+        (
+            "enabled = true\nsource = 'scenes'\ninterval_minutes = 9000",
+            Playlist {
+                enabled: true,
+                source: PlaylistSource::Scenes,
+                interval_minutes: 1440,
+            },
+        ),
+        (
+            "interval_minutes = -2",
+            Playlist {
+                interval_minutes: 1,
+                ..Playlist::default()
+            },
+        ),
+    ] {
+        fs::write(&path, format!("{original}\n[playlist]\n{input}\n")).unwrap();
+        let observed = load(root.path()).unwrap().unwrap();
+        assert_eq!(observed.profile, wallpaper);
+        assert_eq!(observed.playlist, Some(expected));
+        let mut shared = profile("new shader");
+        shared.selected_output = DisplayTarget::All;
+        let shared = WallpaperProfile::Shared(shared);
+        let rev = save_wallpaper(root.path(), Some(&observed), &shared).unwrap();
+        let next = load(root.path()).unwrap().unwrap();
+        assert_eq!(next, SavedProfile::for_save(rev, shared, Some(&observed)));
+        assert_eq!(next.playlist, Some(expected));
+    }
+}
+
 fn independent_fixture() -> WallpaperProfile {
     WallpaperProfile::Independent {
         assignments: BTreeMap::from([

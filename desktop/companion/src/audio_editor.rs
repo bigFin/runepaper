@@ -662,9 +662,9 @@ mod tests {
             ShaderSource::Confirmed => assert!(confirmed),
             ShaderSource::Imported(..)
             | ShaderSource::ConfirmedOn(_)
-            | ShaderSource::SharedSnapshot(_) => {
-                panic!("unexpected source")
-            }
+            | ShaderSource::SharedSnapshot(_)
+            | ShaderSource::Favorite(_)
+            | ShaderSource::CommunityFavorite(..) => panic!("unexpected source"),
         }
         let args = crate::wire::launch_args(&ConfirmedProfile {
             selected_output,
