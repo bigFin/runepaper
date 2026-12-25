@@ -98,13 +98,14 @@ PUBLISHED_FLAGS = {'--glow'}
 
 def edit_published_style(d, label, *, reset=False):
     package['scroll_details'](d, -30, sidebar=True)
-    joints = 'Gear' if d.args.r7 else 'Crystal'
+    r7 = getattr(d.args, 'r7', False)
+    joints = 'Gear' if r7 else 'Crystal'
     push(d, label + '-joints', 'Teapot' if reset else joints)
     package['scroll_details'](d, 10, sidebar=True)
     package['click_scene_widget'](d, label + '-glow', ['glow'])
     type_field_below(d, label + '-camera-speed', 'Camera speed', '1' if reset else '1.5')
     type_field_below(d, label + '-radius', 'Pipe radius', '1' if reset else '1.25')
-    if d.args.r7:
+    if r7:
         type_field_below(d, label + '-pulse', 'Energy pulse', '0' if reset else '1.2')
 
 

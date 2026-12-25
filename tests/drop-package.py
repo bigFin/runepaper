@@ -111,10 +111,17 @@ def choose_deck_b(d, label, value):
     for scrolled in range(0, 18, 2):
         if scrolled:
             package['scroll_details'](d, 2, sidebar=True)
-            time.sleep(.25)
+            time.sleep(.5)
         point = locate()
         if point:
-            break
+            # The larger catalog can keep this pane scrolling after input.
+            # Do not click a position sampled while the row is still moving.
+            time.sleep(.35)
+            settled = locate()
+            if settled and abs(point[1] - settled[1]) <= 2:
+                point = settled
+                break
+            point = None
     require(point is not None, 'could not find Deck B mode row in the sidebar')
     F['click'](d, *point)
     receipt(d, label, control=f'Deck B: {value}', click=point)
@@ -198,6 +205,12 @@ def browse_and_mashup(d, cli, extra, bare):
     require(len(listing) == len(set(listing)) and len(listing) >= 24
             and {aurora, lotus, '19-everforest-canopy.milk'} <= set(listing), str(listing))
     receipt(d, 'external starter catalog', executable=str(d.args.drop), presets=listing)
+    if getattr(d.args, 'r7', False):
+        catalog = json.loads(subprocess.check_output(
+            [d.args.drop, '--list-bundled-presets-json'], env={**d.env, **extra},
+            cwd=d.cwd, stdin=subprocess.DEVNULL, timeout=2))
+        require(len(catalog) == 48 and [item['name'] for item in catalog] == listing,
+                'Expected 48 JSON starters in published catalog order')
 
     # Observe the real helper's launch without substituting any PNG or renderer.
     proxy = d.root / 'trace-paperdrop'
@@ -249,6 +262,8 @@ def browse_and_mashup(d, cli, extra, bare):
         preview('all-starters', 0, {})
         pipes['preview_animation'](d, 'drop-live-settings-frames')
         probes = [row['argv'] for row in entries() if row['argv'][0].startswith('--list-bundled-presets')]
+        if getattr(d.args, 'r7', False):
+            require(probes == [['--list-bundled-presets-json']], f'R7 catalog fallback: {probes}')
         require(probes in ([['--list-bundled-presets-json']],
                            [['--list-bundled-presets-json'], ['--list-bundled-presets']]),
                 f'Settings did not discover the bundled catalog once: {probes}')
@@ -286,11 +301,15 @@ def browse_and_mashup(d, cli, extra, bare):
         named = {'kind': 'bundled-preset', 'name': '01-everforest-pulse.milk'}
         require(confirm_drop(d, owner.pid, saved, 2, 'live-deck-a', named, lotus, dual) == first,
                 'PRESET restarted the renderer')
+        since = len(entries())
         choose_deck_b(d, 'disable-deck-b-live', 'Off')
+        preview('deck-b-off-draft', since, {'--bundled-preset': named['name']})
         push(d, 'apply-deck-b-off', 'Apply wallpaper')
         require(confirm_drop(d, owner.pid, saved, 3, 'live-deck-b-off', named, None, dual) == first,
                 'DECK_B off restarted the renderer')
+        since = len(entries())
         choose_deck_b(d, 'enable-deck-b-live', 'Starter')
+        preview('deck-b-restored-draft', since, {'--bundled-preset': named['name'], **deck_b})
         push(d, 'apply-deck-b-restored', 'Apply wallpaper')
         require(confirm_drop(d, owner.pid, saved, 4, 'live-deck-b-restored', named, lotus, dual) == first,
                 'DECK_B starter restarted the renderer')
