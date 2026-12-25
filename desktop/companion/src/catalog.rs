@@ -14,6 +14,7 @@ pub struct Listing {
     pub files: Vec<PathBuf>,
     pub tidelines: BTreeSet<PathBuf>,
     pub labels: BTreeMap<PathBuf, String>,
+    pub metadata: BTreeMap<PathBuf, Vec<String>>,
     pub unavailable: BTreeSet<PathBuf>,
     pub epoch: u64,
     pub scanned: bool,
@@ -83,6 +84,63 @@ fn scan(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+fn source_metadata(path: &Path) -> io::Result<Vec<String>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut fields = Vec::new();
+    let text = if crate::bundle::path(path) {
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+        if !crate::bundle::is_bundle(&header) || len == 0 || len > 2 << 20 {
+            return Ok(fields);
+        }
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes)?;
+        let graph: crate::bundle::Manifest = serde_json::from_slice(&bytes)?;
+        fields.push(
+            if graph.buffers.is_empty() {
+                "single-pass bundle"
+            } else {
+                "multi-buffer feedback bundle"
+            }
+            .into(),
+        );
+        graph.image.source
+    } else {
+        let mut bytes = Vec::new();
+        file.take(8192).read_to_end(&mut bytes)?;
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    for line in text.lines().take(48) {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(comment) = line.strip_prefix("//") else {
+            break;
+        };
+        let Some((key, value)) = comment.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if matches!(
+            key.trim().to_ascii_lowercase().as_str(),
+            "title" | "author" | "tag" | "tags"
+        ) && !value.is_empty()
+            && value.len() <= 400
+        {
+            fields.push(value.into());
+        }
+    }
+    Ok(fields)
+}
+
 pub enum Command {
     Roots(u64, Vec<PathBuf>),
     EditCopy(Arc<PathBuf>),
@@ -126,6 +184,11 @@ fn list(roots: &[PathBuf], epoch: u64) -> Listing {
                 for p in files {
                     if matches_tidelines(&p).unwrap_or(false) {
                         listing.tidelines.insert(p.clone());
+                    }
+                    if let Ok(metadata) = source_metadata(&p)
+                        && !metadata.is_empty()
+                    {
+                        listing.metadata.insert(p.clone(), metadata);
                     }
                     let name = crate::controller::name(&p).to_owned();
                     *names.entry(name.clone()).or_default() += 1;

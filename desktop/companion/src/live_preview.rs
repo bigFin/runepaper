@@ -30,7 +30,7 @@ pub enum Document {
     Community(&'static str),
     Pipes(PathBuf, papertoy_profile_store::Engine),
     Drop(PathBuf, papertoy_profile_store::Engine),
-    PaperX(PathBuf, papertoy_profile_store::Engine),
+    PaperX(PathBuf, papertoy_profile_store::Engine, bool),
     Shadertoy { id: String, digest: blake3::Hash },
     New,
 }
@@ -53,11 +53,11 @@ impl Document {
                 b"paperpipes-live/1 384 216 rgba8\n",
                 false,
             ),
-            Self::PaperX(bin, engine) => (
+            Self::PaperX(bin, engine, test_beat) => (
                 bin,
                 crate::paperx::style(engine)?.to_vec(),
                 crate::paperx::PREVIEW_HEADER,
-                false,
+                *test_beat,
             ),
             _ => return Ok(None),
         };
@@ -187,7 +187,11 @@ mod tests {
         let (control, _) = Control::channel();
         let generation = control
             .set(Some((
-                Document::PaperX(bin.clone(), crate::paperx::fixture("glmatrix").engine),
+                Document::PaperX(
+                    bin.clone(),
+                    crate::paperx::fixture("glmatrix").engine,
+                    false,
+                ),
                 None,
                 Mode::Silent,
             )))

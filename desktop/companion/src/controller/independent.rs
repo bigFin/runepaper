@@ -42,6 +42,11 @@ pub(super) struct Slot {
 }
 
 impl Slot {
+    pub(super) fn keeps_confirmed(&self, profile: &ConfirmedProfile) -> bool {
+        self.applied == *profile
+            && !matches!(&self.renderer, OwnedRenderer::Drop(r) if r.is_transient())
+    }
+
     pub(super) fn can_update_native(&self, profile: &ConfirmedProfile) -> bool {
         match &self.renderer {
             OwnedRenderer::Drop(r) => r.can_update(&self.applied, profile),
@@ -69,6 +74,7 @@ impl Slot {
 pub(super) struct Change {
     wallpaper: WallpaperProfile,
     authorized_only: bool,
+    restore_only: Option<String>,
     // An explicit Apply may start its named target even when the saved
     // settings are identical. A metadata edit such as Remove never does.
     target: Option<String>,
@@ -88,6 +94,85 @@ struct Prepared {
 }
 
 impl Controller {
+    pub(super) fn pause_connector(&mut self, key: &str) -> Result<String, String> {
+        if self.remove_slot(key).is_none() {
+            return Err("No independent wallpaper is running on this monitor.".into());
+        }
+        self.authorized_connectors.remove(key);
+        self.disconnected.remove(key);
+        self.pending_reconnect.remove(key);
+        self.paused = !self.active.is_running();
+        Ok(format!("Paused wallpaper on {key}."))
+    }
+
+    pub(super) fn resume_connector(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        wallpaper: WallpaperProfile,
+        key: &str,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<String, String> {
+        let WallpaperProfile::Independent { assignments, .. } = &wallpaper else {
+            unreachable!()
+        };
+        let assignment = assignments
+            .get(key)
+            .ok_or("No saved assignment for this monitor.")?;
+        let profile = assignment.launch(key);
+        if self.keeps_connector(key, &profile) {
+            return Ok("Wallpaper is already running.".into());
+        }
+        if assignment.engine.audio_mode().uses_microphone() {
+            return Err(crate::control::MIC_MESSAGE.into());
+        }
+        let mut candidate = self.independent_candidate(wallpaper, true, None)?;
+        candidate.profile = profile;
+        candidate.independent.as_mut().unwrap().restore_only = Some(key.into());
+        self.submit(gate, id, Submission::Request(candidate), emit)
+    }
+
+    pub(super) fn keeps_connector(&self, key: &str, profile: &ConfirmedProfile) -> bool {
+        self.active
+            .named()
+            .any(|(name, slot)| name == key && slot.keeps_confirmed(profile))
+    }
+
+    pub(super) fn prepare_connector_scene(
+        &self,
+        id: u64,
+        wallpaper: &WallpaperProfile,
+        key: &str,
+    ) -> Result<Candidate, String> {
+        if self.recovery {
+            return Err("Profile needs recovery. Inspect the file, then Retry.".into());
+        }
+        if self
+            .active
+            .shared()
+            .is_some_and(|renderer| renderer.output() == &DisplayTarget::All)
+        {
+            return Err("Pause shared wallpaper or use independent assignments before recalling a scene on one monitor.".into());
+        }
+        let mut profile = match wallpaper {
+            WallpaperProfile::Independent { assignments, .. } => assignments
+                .get(key)
+                .ok_or("Scene has no assignment for this monitor.")?
+                .launch(key),
+            _ => wallpaper.single().unwrap().clone(),
+        };
+        profile.selected_output = DisplayTarget::Named(key.into());
+        let overrides = match wallpaper {
+            WallpaperProfile::Independent { overrides, .. } => overrides,
+            _ => &wallpaper.single().unwrap().overrides,
+        };
+        profile.overrides = overrides
+            .get(key)
+            .map(|value| BTreeMap::from([(key.into(), *value)]))
+            .unwrap_or_default();
+        self.apply_connector_candidate(profile, id, true)
+    }
+
     pub(super) fn remove_slot(&mut self, key: &str) -> Option<ConfirmedProfile> {
         let mut slot = self.active.named_mut()?.remove(key)?;
         if let Some(renderer) = slot.renderer.papertoy_mut()
@@ -171,10 +256,23 @@ impl Controller {
                 scene: false,
             });
         }
+        self.apply_connector_candidate(profile, id, false)
+    }
+
+    fn apply_connector_candidate(
+        &self,
+        profile: ConfirmedProfile,
+        id: u64,
+        replace_override: bool,
+    ) -> Result<Candidate, String> {
         let DisplayTarget::Named(key) = &profile.selected_output else {
             return Err("Choose a monitor first.".into());
         };
         let (mut assignments, mut overrides) = self.editable_assignments();
+        if replace_override {
+            // Named Scene recall owns just this connector's override, including absence.
+            overrides.remove(key);
+        }
         overrides.extend(profile.overrides.clone());
         if profile.engine.audio_mode() != AudioMode::Off {
             for (other, a) in &mut assignments {
@@ -223,6 +321,7 @@ impl Controller {
             independent: Some(Change {
                 wallpaper,
                 authorized_only: false,
+                restore_only: None,
                 target: None,
             }),
             expected: self.saved.clone(),
@@ -285,7 +384,11 @@ impl Controller {
                         audio_app: audio_app.clone(),
                         ..Default::default()
                     },
-                    Engine::PaperX { .. } => unreachable!("paperx has no audio"),
+                    Engine::PaperX { settings } => store::AudioSettings {
+                        mode: settings.audio_mode,
+                        audio_app: settings.audio_app.clone(),
+                        ..Default::default()
+                    },
                 };
                 owner.disable_audio();
                 match &mut assignments
@@ -317,8 +420,9 @@ impl Controller {
                         *target = audio.mode;
                         *audio_app = audio.audio_app;
                     }
-                    Engine::PaperX { .. } => {
-                        return Err("XScreenSaver does not capture audio.".into());
+                    Engine::PaperX { settings } => {
+                        settings.audio_mode = audio.mode;
+                        settings.audio_app = audio.audio_app;
                     }
                 }
             }
@@ -480,6 +584,7 @@ impl Controller {
                 &profile,
                 &self.stop,
                 guard,
+                confirmed,
             )
             .map_err(|e| e.to_string())?
             .map(OwnedRenderer::PaperX),
@@ -629,6 +734,13 @@ impl Controller {
         let mut resume_disconnected = BTreeSet::new();
         let mut microphone = None;
         for (key, assignment) in assignments {
+            if change
+                .restore_only
+                .as_ref()
+                .is_some_and(|target| target != key)
+            {
+                continue;
+            }
             if change.authorized_only
                 && (!self.authorized_connectors.contains(key)
                     || assignment.engine.audio_mode().uses_microphone())
@@ -655,9 +767,7 @@ impl Controller {
             // Automatic fallback only recovers missing playback; it leaves
             // an otherwise unchanged running slot alone.
             let can_keep = slot.is_some_and(|s| {
-                s.applied == launch
-                    && (change.authorized_only
-                        || !matches!(&s.renderer, OwnedRenderer::Drop(r) if r.is_transient()))
+                s.keeps_confirmed(&launch) || (change.authorized_only && s.applied == launch)
             });
             if can_keep && !c.scene {
                 requested.insert(key.clone());
@@ -922,13 +1032,14 @@ impl Controller {
                             && p.profile.engine.audio_mode().uses_microphone()
                             && matches!(
                                 p.profile.engine,
-                                Engine::Drop { .. } | Engine::Pipes { .. }
+                                Engine::Drop { .. } | Engine::Pipes { .. } | Engine::PaperX { .. }
                             )
                         {
-                            let title = if matches!(p.profile.engine, Engine::Drop { .. }) {
-                                "MilkDrop"
-                            } else {
-                                "3D Pipes"
+                            let title = match p.profile.engine {
+                                Engine::Drop { .. } => "MilkDrop",
+                                Engine::Pipes { .. } => "3D Pipes",
+                                Engine::PaperX { .. } => crate::paperx::TITLE,
+                                _ => unreachable!(),
                             };
                             c.profile = p.profile;
                             needs_fresh_consent = true;

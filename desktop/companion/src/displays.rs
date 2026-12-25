@@ -524,15 +524,11 @@ pub(super) fn wallpaper_targets(s: &Settings, k: &Kit) -> El {
             if count <= 1 {
                 panel = panel.child(caption("Use Pause to stop the last assignment."));
             }
-            if !s
-                .monitor_profile(selected)
-                .is_some_and(|p| matches!(p.engine, Engine::PaperX { .. }))
-                && keys.iter().any(|key| {
-                    key != selected
-                        && s.monitor_profile(key)
-                            .is_some_and(|p| p.engine.audio_mode() != AudioMode::Off)
-                })
-            {
+            if keys.iter().any(|key| {
+                key != selected
+                    && s.monitor_profile(key)
+                        .is_some_and(|p| p.engine.audio_mode() != AudioMode::Off)
+            }) {
                 let output = selected.clone();
                 panel = panel.child(
                     Button::new("Move audio here")

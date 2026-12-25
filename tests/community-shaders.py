@@ -16,6 +16,11 @@ CATALOG = {
     'LiquidObsidian', 'PrismCaustics', 'RuneDodeca', 'SacredGeometry',
     'SolarisRings', 'SynthGridHorizon', 'TideCaustics', 'VelvetAurora',
 }
+GRAPH_SOURCES = {
+    'InkCurrents', 'MossTuring', 'PhosphorTrails', 'RippleBasin',
+    'feedback-common', 'feedback-halo-b', 'ink-current-a', 'moss-turing-a',
+    'phosphor-trails-a', 'ripple-basin-a',
+}
 REACTIVE = CATALOG - {'DriftField', 'JadeRibbons', 'RuneDodeca', 'SolarisRings', 'TideCaustics'}
 BEAT = '016400000046008700640000'
 LIVE = (384, 216)
@@ -116,7 +121,8 @@ def main():
     args = p.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=False)
     catalog = Path(__file__).resolve().parents[1] / 'desktop/companion/community'
-    assert {f.stem for f in catalog.glob('*.glsl')} == CATALOG
+    # round9-package.py exercises these passes as complete compiled graphs.
+    assert {f.stem for f in catalog.glob('*.glsl')} == CATALOG | GRAPH_SOURCES
     sources = {name: (catalog / f'{name}.glsl').read_bytes() for name in sorted(CATALOG)}
 
     for name, source in sources.items():

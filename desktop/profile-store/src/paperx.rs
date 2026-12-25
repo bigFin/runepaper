@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::{AudioMode, BeatClockSettings, validate_audio_app};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const MAX_PAPERX_TRANSITION_MS: u16 = 2_000;
@@ -89,7 +90,7 @@ impl PaperXCategory {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PaperXSettings {
     pub hack: String,
@@ -104,7 +105,43 @@ pub struct PaperXSettings {
     pub excluded_hacks: Vec<String>,
     #[serde(skip_serializing_if = "PaperXRotation::is_fixed")]
     pub rotation: PaperXRotation,
+    #[serde(skip_serializing_if = "AudioMode::is_off")]
+    pub audio_mode: AudioMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_app: Option<String>,
+    #[serde(skip_serializing_if = "zero_fx")]
+    pub beat_pulse: f32,
+    #[serde(skip_serializing_if = "zero_fx")]
+    pub beat_glow: f32,
+    #[serde(skip_serializing_if = "zero_fx")]
+    pub vignette: f32,
+    #[serde(skip_serializing_if = "BeatClockSettings::is_default")]
+    pub beat_clock: BeatClockSettings,
 }
+fn zero_fx(value: &f32) -> bool {
+    *value == 0.
+}
+
+impl PartialEq for PaperXSettings {
+    fn eq(&self, other: &Self) -> bool {
+        // Invalid in-memory floats are still comparable. Persisted values must pass validate().
+        self.fx()
+            .into_iter()
+            .zip(other.fx())
+            .all(|(a, b)| a == b || a.to_bits() == b.to_bits())
+            && self.hack == other.hack
+            && self.fps == other.fps
+            && self.render_scale == other.render_scale
+            && self.transition_ms == other.transition_ms
+            && self.category == other.category
+            && self.excluded_hacks == other.excluded_hacks
+            && self.rotation == other.rotation
+            && self.audio_mode == other.audio_mode
+            && self.audio_app == other.audio_app
+            && self.beat_clock == other.beat_clock
+    }
+}
+impl Eq for PaperXSettings {}
 fn is_zero(value: &u16) -> bool {
     *value == 0
 }
@@ -121,11 +158,39 @@ impl Default for PaperXSettings {
             rotation: Default::default(),
             category: Default::default(),
             excluded_hacks: Vec::new(),
+            audio_mode: AudioMode::Off,
+            audio_app: None,
+            beat_pulse: 0.,
+            beat_glow: 0.,
+            vignette: 0.,
+            beat_clock: Default::default(),
         }
     }
 }
 impl PaperXSettings {
+    pub fn fx(&self) -> [f32; 3] {
+        [self.beat_pulse, self.beat_glow, self.vignette]
+    }
+
+    pub fn beat_clock_port(&self) -> Option<u16> {
+        match self.rotation {
+            PaperXRotation::BeatBars { port, .. } => Some(port),
+            _ => self.beat_clock.active_port(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
+        validate_audio_app(self.audio_mode, self.audio_app.as_deref())?;
+        if self.audio_mode == AudioMode::SystemAndMicrophone {
+            return Err("XScreenSaver supports one audio source at a time.");
+        }
+        self.beat_clock.validate()?;
+        if !self.audio_mode.is_off() && self.beat_clock_port().is_some() {
+            return Err("XScreenSaver audio and the beat clock cannot run together.");
+        }
+        if !self.fx().into_iter().all(|v| (0. ..=1.).contains(&v)) {
+            return Err("XScreenSaver effects must be finite values from 0 to 1.");
+        }
         if !valid_paperx_hack(&self.hack) {
             return Err("Invalid XScreenSaver hack ID.");
         }

@@ -125,6 +125,89 @@ pub struct Summary {
     pub buffers: usize,
     pub assets: usize,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Binding {
+    #[default]
+    None,
+    A,
+    B,
+    C,
+    D,
+    Audio,
+}
+
+impl Binding {
+    pub const OPTIONS: [Self; 6] = [Self::None, Self::A, Self::B, Self::C, Self::D, Self::Audio];
+    pub const LABELS: [&'static str; 6] = [
+        "None", "Buffer A", "Buffer B", "Buffer C", "Buffer D", "Audio",
+    ];
+    fn source(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::A => Some("buffer:A"),
+            Self::B => Some("buffer:B"),
+            Self::C => Some("buffer:C"),
+            Self::D => Some("buffer:D"),
+            Self::Audio => Some("audio"),
+        }
+    }
+}
+
+/// Image, then A through D. Common has no bindings of its own.
+pub fn studio(
+    image: &str,
+    common: &str,
+    buffers: [&str; 4],
+    bindings: [[Binding; 4]; 5],
+) -> io::Result<Vec<u8>> {
+    let channels = |index: usize| {
+        bindings[index]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, binding)| {
+                Some(Channel {
+                    slot: slot as u8,
+                    source: binding.source()?.into(),
+                    filter: "linear".into(),
+                    wrap: None,
+                    vflip: false,
+                })
+            })
+            .collect()
+    };
+    let mut passes = Vec::new();
+    for (i, source) in buffers.into_iter().enumerate() {
+        if source.trim().is_empty() {
+            if bindings[i + 1] != [Binding::None; 4] {
+                return Err(invalid(&format!(
+                    "Buffer {} has bindings but no GLSL",
+                    (b'A' + i as u8) as char
+                )));
+            }
+        } else {
+            passes.push(Buffer {
+                id: ((b'A' + i as u8) as char).to_string(),
+                source: source.into(),
+                channels: channels(i + 1),
+            });
+        }
+    }
+    if image.trim().is_empty() {
+        return Err(invalid("Image GLSL is required"));
+    }
+    Manifest {
+        version: 1,
+        common: (!common.trim().is_empty()).then(|| common.into()),
+        image: Pass {
+            source: image.into(),
+            channels: channels(0),
+        },
+        buffers: passes,
+        assets: vec![],
+    }
+    .encode(&[])
+}
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -326,6 +409,10 @@ mod tests {
         let helper =
             std::path::PathBuf::from(std::env::var_os("PAPERTOY_TEST_STILL_HELPER").unwrap());
         let token = std::sync::atomic::AtomicBool::new(false);
+        for id in ["InkCurrents", "MossTuring", "PhosphorTrails", "RippleBasin"] {
+            let graph = crate::community::favorite_bundle(id).unwrap();
+            validate_import(&helper, graph, &token).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
         let bytes = fixture();
         validate_import(&helper, &bytes, &token).unwrap();
         let frame = preview(
@@ -362,4 +449,41 @@ mod tests {
             );
         }
     }
+}
+#[test]
+fn studio_encodes_common_forward_references_feedback_and_audio() {
+    use Binding::{A, Audio, D, None};
+    let matrix = [
+        [A, None, D, Audio],
+        [A, D, None, None],
+        [None; 4],
+        [None; 4],
+        [A, None, None, None],
+    ];
+    let bytes = studio("image", "common", ["buffer a", "", "", "buffer d"], matrix).unwrap();
+    let (graph, payload) = decode(&bytes).unwrap();
+    assert!(payload.is_empty());
+    assert_eq!(graph.common.as_deref(), Some("common"));
+    assert_eq!(
+        graph
+            .buffers
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "D"]
+    );
+    assert_eq!(
+        graph
+            .image
+            .channels
+            .iter()
+            .map(|ch| (ch.slot, ch.source.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "buffer:A"), (2, "buffer:D"), (3, "audio")]
+    );
+    assert!(graph.check(0).unwrap().audio);
+    assert!(studio("image", "", ["buffer a", "", "", ""], matrix).is_err());
+    assert!(studio(" ", "", [""; 4], [[None; 4]; 5]).is_err());
+    assert!(studio("image", "\0", [""; 4], [[None; 4]; 5]).is_err());
+    assert!(studio(&"x".repeat(1 << 20), "common", [""; 4], [[None; 4]; 5]).is_err());
 }

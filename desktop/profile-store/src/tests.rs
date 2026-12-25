@@ -295,6 +295,97 @@ fn paperx_defaults_and_toml_round_trip() {
 }
 
 #[test]
+fn paperx_round9_defaults_are_omitted_and_new_settings_validate() {
+    let historical = "hack = \"glmatrix\"\nfps = 30\nrender_scale = 0.75\n";
+    let old: PaperXSettings = toml::from_str(historical).unwrap();
+    assert_eq!(toml::to_string(&old).unwrap(), historical);
+    let mut styled = PaperXSettings {
+        audio_mode: AudioMode::SystemPlayback,
+        audio_app: Some("Player".into()),
+        beat_pulse: 0.25,
+        beat_glow: 0.5,
+        vignette: 0.75,
+        ..old
+    };
+    styled.validate().unwrap();
+    assert_eq!(
+        toml::from_str::<PaperXSettings>(&toml::to_string(&styled).unwrap()).unwrap(),
+        styled
+    );
+    styled.audio_mode = AudioMode::Microphone;
+    assert!(styled.validate().is_err());
+    styled.audio_app = None;
+    styled.validate().unwrap();
+    styled.beat_clock.enabled = true;
+    assert!(styled.validate().is_err());
+    styled.beat_clock.enabled = false;
+    styled.rotation = PaperXRotation::BeatBars {
+        bars: 4,
+        port: 41920,
+    };
+    assert!(styled.validate().is_err());
+    styled.rotation = PaperXRotation::Fixed;
+    for bad in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+        styled.vignette = bad;
+        assert!(styled.validate().is_err());
+    }
+}
+
+#[test]
+fn paperx_shares_the_single_capture_limit_with_each_engine() {
+    let WallpaperProfile::Independent { assignments, .. } = independent_fixture() else {
+        unreachable!()
+    };
+    for mut engine in assignments
+        .into_values()
+        .map(|a| a.engine)
+        .chain([Engine::PaperX {
+            settings: Default::default(),
+        }])
+    {
+        match &mut engine {
+            Engine::PaperToy { audio, .. } => audio.mode = AudioMode::SystemPlayback,
+            Engine::Pipes { audio, .. } => *audio = AudioMode::SystemPlayback,
+            Engine::Drop { settings } => settings.audio = AudioMode::SystemPlayback,
+            Engine::PaperX { settings } => settings.audio_mode = AudioMode::SystemPlayback,
+        }
+        let mut profile = WallpaperProfile::Independent {
+            assignments: BTreeMap::from([
+                (
+                    "DP-1".into(),
+                    Assignment {
+                        engine,
+                        render: Default::default(),
+                    },
+                ),
+                (
+                    "DP-2".into(),
+                    Assignment {
+                        engine: Engine::PaperX {
+                            settings: PaperXSettings {
+                                audio_mode: AudioMode::Microphone,
+                                ..Default::default()
+                            },
+                        },
+                        render: Default::default(),
+                    },
+                ),
+            ]),
+            overrides: Default::default(),
+        };
+        assert_eq!(
+            profile.validate(),
+            Err("Only one monitor can capture audio.")
+        );
+        let WallpaperProfile::Independent { assignments, .. } = &mut profile else {
+            unreachable!()
+        };
+        assignments.get_mut("DP-2").unwrap().engine.disable_audio();
+        profile.validate().unwrap();
+    }
+}
+
+#[test]
 fn paperx_clamps_numeric_settings_and_rejects_invalid_hack_ids() {
     for (raw, expected_fps, expected_scale) in [
         ("fps = -4\nrender_scale = 0.0", 1, 0.25),

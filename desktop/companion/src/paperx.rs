@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Optional XScreenSaver adapter. Neither wallpaper nor preview takes audio input.
+//! Optional XScreenSaver adapter. Only owned wallpaper playback may capture audio.
 use crate::native::NativeRenderer;
 use papertoy_profile_store::{
     ConfirmedProfile, DisplayTarget, Engine, PaperXCategory, PaperXRotation, PaperXSettings,
@@ -136,10 +136,23 @@ pub fn settings(engine: &Engine) -> io::Result<&PaperXSettings> {
     }
 }
 
-pub fn style(engine: &Engine) -> io::Result<[String; 2]> {
+pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
-    export_style(&s.hack)
+    let mut args = export_style(&s.hack)?.to_vec();
+    append_fx(s, &mut args);
+    Ok(args)
+}
+
+fn append_fx(s: &PaperXSettings, args: &mut Vec<String>) {
+    for (flag, value) in ["--beat-pulse", "--beat-glow", "--vignette"]
+        .into_iter()
+        .zip(s.fx())
+    {
+        if value != 0. {
+            args.extend([flag.into(), value.to_string()]);
+        }
+    }
 }
 
 /// Offline exports use the selected hack, not wallpaper display or tuning.
@@ -154,9 +167,11 @@ pub(crate) fn scene_export_style(engine: &Engine) -> io::Result<Vec<String>> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
     if s.rotation.is_fixed() {
-        Ok(export_style(&s.hack)?.into())
+        style(engine)
     } else {
-        Ok(curated(s))
+        let mut args = curated(s);
+        append_fx(s, &mut args);
+        Ok(args)
     }
 }
 
@@ -173,7 +188,7 @@ fn curated(s: &PaperXSettings) -> Vec<String> {
 }
 
 fn tuning(engine: &Engine) -> io::Result<Vec<String>> {
-    let mut args = style(engine)?.to_vec();
+    let mut args = style(engine)?;
     let s = settings(engine)?;
     args.extend([
         "--fps".into(),
@@ -212,6 +227,20 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
             PaperXRotation::Fixed => unreachable!(),
         }
     }
+    use papertoy_profile_store::AudioMode;
+    if s.audio_mode != AudioMode::Off {
+        args.push("--audio".into());
+        if s.audio_mode == AudioMode::Microphone {
+            args.extend(["--audio-source".into(), "mic".into()]);
+        }
+        if let Some(app) = &s.audio_app {
+            args.extend(["--audio-app".into(), app.clone()]);
+        }
+    } else if !matches!(s.rotation, PaperXRotation::BeatBars { .. })
+        && let Some(port) = s.beat_clock_port()
+    {
+        args.extend(["--beat-clock".into(), port.to_string()]);
+    }
     if let DisplayTarget::Named(name) = &profile.selected_output {
         args.extend(["--output".into(), name.clone()]);
     }
@@ -230,6 +259,7 @@ pub fn kept_previous(error: &io::Error) -> bool {
 
 pub struct PaperXRenderer {
     pub native: NativeRenderer,
+    pub audio: papertoy_profile_store::AudioMode,
     sequence: u64,
 }
 impl PaperXRenderer {
@@ -238,9 +268,14 @@ impl PaperXRenderer {
         profile: &ConfirmedProfile,
         stop: &AtomicBool,
         guard: impl FnMut() -> io::Result<()>,
+        microphone_confirmed: bool,
     ) -> io::Result<Option<Self>> {
         let args = args(profile)?;
-        let fixed = settings(&profile.engine)?.rotation.is_fixed();
+        let settings = settings(&profile.engine)?;
+        if settings.audio_mode.uses_microphone() && !microphone_confirmed {
+            return Err(io::Error::other("Microphone needs a new confirmation"));
+        }
+        let fixed = settings.rotation.is_fixed();
         let start = if fixed {
             NativeRenderer::start_compatible
         } else {
@@ -262,6 +297,7 @@ impl PaperXRenderer {
         .map(|r| {
             r.map(|native| Self {
                 native,
+                audio: settings.audio_mode,
                 sequence: 0,
             })
         })
@@ -274,7 +310,13 @@ impl PaperXRenderer {
                 (settings(&old.engine), settings(&new.engine)),
                 (Ok(a), Ok(b))
                     if a.rotation.is_fixed() && b.rotation.is_fixed()
-                        && if a.transition_ms != b.transition_ms {
+                        && a.audio_mode == b.audio_mode && a.audio_app == b.audio_app
+                        && a.beat_clock_port() == b.beat_clock_port()
+                        && if a.fx() != b.fx() {
+                            // Keep this a single acknowledged transaction.
+                            a.hack == b.hack && a.fps == b.fps && a.render_scale == b.render_scale
+                                && a.transition_ms == b.transition_ms
+                        } else if a.transition_ms != b.transition_ms {
                             // Keep transition updates transactional: no later HACK or
                             // SCALE command can fail after changing the duration.
                             a.hack == b.hack && a.fps == b.fps && a.render_scale == b.render_scale
@@ -321,6 +363,19 @@ impl PaperXRenderer {
                     Err(error) => Err(error),
                 }
             };
+        if a.fx() != b.fx() {
+            self.sequence = self.sequence.wrapping_add(1);
+            let seq = self.sequence;
+            return send(
+                format!(
+                    "FX {seq} pulse={} glow={} vignette={}\n",
+                    b.beat_pulse, b.beat_glow, b.vignette
+                ),
+                seq,
+                Duration::from_secs(2),
+                false,
+            );
+        }
         if a.transition_ms != b.transition_ms {
             self.sequence = self.sequence.wrapping_add(1);
             let seq = self.sequence;
@@ -398,7 +453,7 @@ if args == ['--list-hacks-json']:
                       for id, category in [('bsod', '2d'), ('xmatrix', '2d'), ('glmatrix', 'gl')]]))
     sys.exit(0)
 fd = int(args[args.index('--status-fd') + 1]); assert fd >= 3
-assert not any(a.startswith('--audio') for a in args)
+assert (root/'allow-audio').exists() or not any(a.startswith('--audio') for a in args)
 live = '--live-control' in args
 assert not (live and ('--cycle-seconds' in args or '--cycle-bars' in args))
 if live and (root/'legacy').exists():
@@ -414,13 +469,16 @@ if (root/'reject-resized-start').exists() and args[args.index('--render-scale') 
     sys.exit(3)
 (root/'paperx-args').write_text('\n'.join(args))
 (root/'paperx-pid').write_text(str(os.getpid()))
+if '--audio-source' in args and args[args.index('--audio-source') + 1] == 'mic':
+    with (root/'paperx-mic-starts').open('a') as log: log.write(f'{os.getpid()}\n')
 os.write(fd, b'RE'); os.write(fd, b'ADY\n')
 if not live: signal.pause()
 for command in sys.stdin:
-    verb, seq, value = command.split()
-    assert verb in ('HACK', 'FPS', 'SCALE', 'TRANSITION')
+    verb, seq, value = command.strip().split(maxsplit=2)
+    assert verb in ('HACK', 'FPS', 'SCALE', 'TRANSITION', 'FX')
     with (root/'paperx-control').open('a') as log: log.write(command)
     if seq != '1' and (root/'stall-rollback').exists(): continue
+    if verb == 'FX' and (root/'stall-fx').exists(): continue
     if verb == 'TRANSITION' and (root/'legacy-transition').exists():
         os.write(fd, f'ERR {seq} UnknownCommand\n'.encode())
     elif verb in ('FPS', 'SCALE') and (root/'legacy-tuning').exists():
@@ -446,6 +504,104 @@ for command in sys.stdin:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round9_launch_omits_defaults_and_never_combines_sources() {
+        use papertoy_profile_store::AudioMode;
+        let mut p = fixture("glmatrix");
+        assert_eq!(
+            args(&p).unwrap(),
+            [
+                "--hack",
+                "glmatrix",
+                "--fps",
+                "30",
+                "--render-scale",
+                "0.75"
+            ]
+        );
+        let change = |p: &mut ConfirmedProfile, mode, app: Option<&str>, clock| {
+            let Engine::PaperX { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.audio_mode = mode;
+            settings.audio_app = app.map(str::to_owned);
+            settings.beat_clock.enabled = clock;
+            settings.beat_glow = 0.5;
+        };
+        change(&mut p, AudioMode::Off, None, true);
+        assert!(
+            args(&p)
+                .unwrap()
+                .ends_with(&["--beat-clock".into(), "41920".into()])
+        );
+        change(&mut p, AudioMode::Microphone, None, true);
+        assert!(args(&p).is_err());
+        change(&mut p, AudioMode::Microphone, None, false);
+        assert!(args(&p).unwrap().ends_with(&[
+            "--audio".into(),
+            "--audio-source".into(),
+            "mic".into()
+        ]));
+        change(&mut p, AudioMode::SystemPlayback, Some("Player"), false);
+        assert!(args(&p).unwrap().ends_with(&[
+            "--audio".into(),
+            "--audio-app".into(),
+            "Player".into()
+        ]));
+        assert_eq!(
+            style(&p.engine).unwrap(),
+            ["--hack", "glmatrix", "--beat-glow", "0.5"]
+        );
+    }
+
+    #[test]
+    fn effects_update_in_place_but_audio_route_changes_require_a_new_child() {
+        use papertoy_profile_store::AudioMode;
+        let root = tempfile::tempdir().unwrap();
+        let mut base = fixture("glmatrix");
+        let Engine::PaperX { settings } = &mut base.engine else {
+            unreachable!()
+        };
+        settings.audio_mode = AudioMode::SystemPlayback;
+        settings.audio_app = Some("Player".into());
+        std::fs::write(root.path().join("allow-audio"), "").unwrap();
+        let mut renderer = PaperXRenderer::start(
+            &mock_binary(root.path()),
+            &base,
+            &AtomicBool::new(false),
+            || Ok(()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let original_pid = renderer.native.pid();
+        let mut effects = base.clone();
+        let Engine::PaperX { settings } = &mut effects.engine else {
+            unreachable!()
+        };
+        settings.beat_pulse = 0.25;
+        settings.beat_glow = 0.5;
+        settings.vignette = 0.75;
+        renderer.update(&base, &effects, || Ok(())).unwrap();
+        renderer.update(&effects, &base, || Ok(())).unwrap();
+        assert_eq!(renderer.native.pid(), original_pid);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("paperx-control")).unwrap(),
+            "FX 1 pulse=0.25 glow=0.5 vignette=0.75\nFX 2 pulse=0 glow=0 vignette=0\n"
+        );
+        let Engine::PaperX { settings } = &mut effects.engine else {
+            unreachable!()
+        };
+        settings.audio_app = Some("Different player".into());
+        assert!(!renderer.can_update(&base, &effects));
+        let Engine::PaperX { settings } = &mut effects.engine else {
+            unreachable!()
+        };
+        settings.audio_mode = AudioMode::Microphone;
+        settings.audio_app = None;
+        assert!(!renderer.can_update(&base, &effects));
+    }
 
     #[test]
     fn catalog_validates_trims_sorts_and_deduplicates() {
@@ -533,7 +689,7 @@ else:
             settings.category = PaperXCategory::Only2d;
             settings.excluded_hacks = vec!["xmatrix".into(), "ant".into()];
             let renderer =
-                PaperXRenderer::start(&bin, &profile, &AtomicBool::new(false), || Ok(()))
+                PaperXRenderer::start(&bin, &profile, &AtomicBool::new(false), || Ok(()), false)
                     .unwrap()
                     .unwrap();
             assert!(!renderer.native.has_control());
@@ -621,9 +777,10 @@ else:
         );
         assert_eq!(style(&p.engine).unwrap(), ["--hack", "bsod"]);
         assert_eq!(scene_export_style(&p.engine).unwrap(), ["--hack", "bsod"]);
-        let mut renderer = PaperXRenderer::start(&bin, &p, &AtomicBool::new(false), || Ok(()))
-            .unwrap()
-            .unwrap();
+        let mut renderer =
+            PaperXRenderer::start(&bin, &p, &AtomicBool::new(false), || Ok(()), false)
+                .unwrap()
+                .unwrap();
         let pid = renderer.native.pid();
         renderer.update(&p, &old, || Ok(())).unwrap();
         renderer.update(&old, &p, || Ok(())).unwrap();
@@ -648,6 +805,7 @@ else:
             &p,
             &AtomicBool::new(false),
             || Ok(()),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -708,11 +866,32 @@ else:
             &p,
             &AtomicBool::new(false),
             || Ok(()),
+            false,
         )
         .unwrap()
         .unwrap();
         let rejected = std::fs::read_to_string(root.path().join("legacy-pid")).unwrap();
         assert!(!Path::new("/proc").join(rejected).exists());
         assert!(!r.can_update(&p, &fixture("bsod")));
+    }
+
+    #[test]
+    fn microphone_launch_refuses_to_spawn_without_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("allow-audio"), "").unwrap();
+        let mut profile = fixture("glmatrix");
+        let Engine::PaperX { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        settings.audio_mode = papertoy_profile_store::AudioMode::Microphone;
+        let result = PaperXRenderer::start(
+            &mock_binary(root.path()),
+            &profile,
+            &AtomicBool::new(false),
+            || Ok(()),
+            false,
+        );
+        assert!(matches!(result, Err(e) if e.to_string().contains("new confirmation")));
+        assert!(!root.path().join("paperx-mic-starts").exists());
     }
 }

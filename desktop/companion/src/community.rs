@@ -170,7 +170,103 @@ static CATALOG: &[Shader] = &[
         tags: &["rain", "neon", "audio reactive"],
         source: include_str!("../community/CyberRain.glsl"),
     },
+    Shader {
+        id: "InkCurrents",
+        title: "Ink Currents",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Jade and ochre dye wind through a changing curl field.",
+        tags: &["organic", "ink", "fluid", "audio reactive"],
+        source: include_str!("../community/InkCurrents.glsl"),
+    },
+    Shader {
+        id: "MossTuring",
+        title: "Moss Turing",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Reaction and diffusion grow colonies of Everforest moss.",
+        tags: &["Everforest", "organic", "morphogenesis", "audio reactive"],
+        source: include_str!("../community/MossTuring.glsl"),
+    },
+    Shader {
+        id: "PhosphorTrails",
+        title: "Phosphor Trails",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Firefly orbits leave traces of phosphor on a dark sky.",
+        tags: &["atmospheric", "orbit", "light", "audio reactive"],
+        source: include_str!("../community/PhosphorTrails.glsl"),
+    },
+    Shader {
+        id: "RippleBasin",
+        title: "Ripple Basin",
+        author: "RunePaper",
+        license: "GPL-3.0-only",
+        description: "Two moving emitters send interfering waves across a forest pool.",
+        tags: &["water", "organic", "waves", "audio reactive"],
+        source: include_str!("../community/RippleBasin.glsl"),
+    },
 ];
+
+fn feedback_buffer(id: &str) -> Option<(&'static str, &'static std::sync::OnceLock<Vec<u8>>)> {
+    static INK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static MOSS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static TRAILS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static RIPPLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    Some(match id {
+        "InkCurrents" => (include_str!("../community/ink-current-a.glsl"), &INK),
+        "MossTuring" => (include_str!("../community/moss-turing-a.glsl"), &MOSS),
+        "PhosphorTrails" => (include_str!("../community/phosphor-trails-a.glsl"), &TRAILS),
+        "RippleBasin" => (include_str!("../community/ripple-basin-a.glsl"), &RIPPLE),
+        _ => return None,
+    })
+}
+
+impl Shader {
+    fn bytes(&self) -> &[u8] {
+        if let Some((pass, cache)) = feedback_buffer(self.id) {
+            use crate::bundle::Binding::{A, B, None};
+            cache.get_or_init(|| {
+                crate::bundle::studio(
+                    self.source,
+                    include_str!("../community/feedback-common.glsl"),
+                    [
+                        pass,
+                        include_str!("../community/feedback-halo-b.glsl"),
+                        "",
+                        "",
+                    ],
+                    [
+                        [A, B, None, None],
+                        [A, None, None, None],
+                        [A, None, None, None],
+                        [None; 4],
+                        [None; 4],
+                    ],
+                )
+                .expect("bundled feedback graph")
+            })
+        } else {
+            self.source.as_bytes()
+        }
+    }
+}
+
+pub(super) fn extension(id: &str) -> &'static str {
+    if feedback_buffer(id).is_some() {
+        "ptbundle"
+    } else {
+        "glsl"
+    }
+}
+
+pub(super) fn favorite_bundle(id: &str) -> Option<&'static [u8]> {
+    feedback_buffer(id)?;
+    CATALOG
+        .iter()
+        .find(|shader| shader.id == id)
+        .map(Shader::bytes)
+}
 
 pub(super) fn favorite_source(id: &str) -> Option<&'static str> {
     CATALOG
@@ -184,12 +280,23 @@ pub(super) fn export_choices() -> impl Iterator<Item = (&'static str, &'static s
 }
 
 fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
-    let query = query.trim().to_lowercase();
+    let query = crate::settings::Search::new(query);
     CATALOG.iter().filter(move |shader| {
-        [shader.title, shader.id, shader.author, shader.description]
+        query.matches(
+            [
+                shader.title,
+                shader.id,
+                shader.author,
+                shader.description,
+                if extension(shader.id) == "ptbundle" {
+                    "multi-buffer feedback bundle"
+                } else {
+                    "single-pass GLSL"
+                },
+            ]
             .into_iter()
-            .chain(shader.tags.iter().copied())
-            .any(|field| field.to_lowercase().contains(&query))
+            .chain(shader.tags.iter().copied()),
+        )
     })
 }
 
@@ -224,10 +331,7 @@ impl Browser {
 
     pub fn preview(&self) -> Option<(Document, Option<&[u8]>)> {
         let shader = self.selected?;
-        Some((
-            Document::Community(shader.id),
-            Some(shader.source.as_bytes()),
-        ))
+        Some((Document::Community(shader.id), Some(shader.bytes())))
     }
 }
 
@@ -295,7 +399,7 @@ pub(super) fn apply(s: &mut Settings) {
         return;
     }
     let token = Arc::new(AtomicBool::new(false));
-    let request = Request::Import(Arc::from(shader.source.as_bytes()), token.clone());
+    let request = Request::Import(Arc::from(shader.bytes()), token.clone());
     if s.validator
         .as_ref()
         .is_some_and(|tx| tx.try_send(request).is_ok())
@@ -343,14 +447,17 @@ fn save(s: &mut Settings, apply: bool) {
     let Some(shader) = s.community.selected else {
         return;
     };
-    let filename = format!("{}.glsl", shader.id);
-    match editor::create(&s.library, shader.id, shader.source) {
+    let ext = extension(shader.id);
+    let filename = format!("{}.{ext}", shader.id);
+    let save = if ext == "ptbundle" {
+        editor::create_bundle(&s.library, shader.id, shader.bytes())
+    } else {
+        editor::create(&s.library, shader.id, shader.source)
+    };
+    match save {
         Ok(()) => {
             if apply {
-                s.apply_import(
-                    s.library.join(&filename),
-                    blake3::hash(shader.source.as_bytes()),
-                );
+                s.apply_import(s.library.join(&filename), blake3::hash(shader.bytes()));
             } else {
                 s.community.notice = format!("Saved {filename} to Local. Wallpaper unchanged.");
             }
@@ -448,7 +555,11 @@ pub fn view(s: &Settings, k: &Kit, wide: bool) -> El {
             )
             .child(note(&format!("{} · {}", shader.author, shader.license)))
             .child(note(shader.description))
-            .child(note(&shader.tags.join(" · ")));
+            .child(note(&shader.tags.join(" · ")))
+            .children(
+                (extension(shader.id) == "ptbundle")
+                    .then(|| note("Multi-buffer feedback · Buffers A and B + Image")),
+            );
         if let Some(frame) = &s.preview_image {
             detail = detail.child(
                 rune::el()
@@ -554,6 +665,10 @@ mod tests {
                 "CosmicNebula",
                 "EmeraldCathedral",
                 "CyberRain",
+                "InkCurrents",
+                "MossTuring",
+                "PhosphorTrails",
+                "RippleBasin",
             ]
         );
         assert_eq!(ids("  RUNEPAPER "), ids(""));
@@ -835,5 +950,27 @@ mod tests {
         assert_eq!(path, s.library.join("JadeRibbons.glsl"));
         assert_eq!(fs::read_to_string(path).unwrap(), CATALOG[1].source);
         assert_eq!(digest, blake3::hash(CATALOG[1].source.as_bytes()));
+    }
+}
+#[test]
+fn feedback_catalog_is_searchable_and_contains_four_valid_distinct_graphs() {
+    let ids: Vec<_> = search("multi-buffer RUNEPAPER").map(|s| s.id).collect();
+    assert_eq!(
+        ids,
+        ["InkCurrents", "MossTuring", "PhosphorTrails", "RippleBasin"]
+    );
+    assert_eq!(search("single-pass").count(), 16);
+    assert_eq!(
+        search("morphogenesis multi-buffer").next().unwrap().id,
+        "MossTuring"
+    );
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        let bytes = favorite_bundle(id).unwrap();
+        assert!(seen.insert(blake3::hash(bytes)));
+        let (graph, payload) = crate::bundle::decode(bytes).unwrap();
+        assert_eq!(graph.check(payload.len()).unwrap().buffers, 2);
+        assert_eq!(graph.buffers[0].channels[0].source, "buffer:A");
+        assert_eq!(graph.image.channels[1].source, "buffer:B");
     }
 }

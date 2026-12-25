@@ -34,6 +34,11 @@ pub(crate) struct Draft {
     seconds: rune::TextEdit,
     bars: rune::TextEdit,
     port: rune::TextEdit,
+    clock: crate::audio_editor::BeatClockDraft,
+    audio: usize,
+    audio_app: rune::TextEdit,
+    fx: [f32; 3],
+    pub(super) test_beat: bool,
     pub(super) output: DisplayTarget,
     pub(super) touched: bool,
 }
@@ -50,6 +55,7 @@ impl Draft {
     }
 
     pub(crate) fn new(settings: PaperXSettings, output: DisplayTarget) -> Self {
+        let fx = settings.fx();
         let (mode, seconds, bars, port) = match settings.rotation {
             PaperXRotation::Fixed => (Mode::Fixed, 60, 4, DEFAULT_BEAT_CLOCK_PORT),
             PaperXRotation::IntervalSeconds(n) => (Mode::Seconds, n, 4, DEFAULT_BEAT_CLOCK_PORT),
@@ -67,17 +73,30 @@ impl Draft {
             seconds: rune::TextEdit::new(seconds.to_string()),
             bars: rune::TextEdit::new(bars.to_string()),
             port: rune::TextEdit::new(port.to_string()),
+            clock: settings.beat_clock.into(),
+            audio: source_index(settings.audio_mode, settings.audio_app.as_deref()),
+            audio_app: rune::TextEdit::new(settings.audio_app.unwrap_or_default()),
+            fx,
+            test_beat: false,
             output,
             touched: false,
         }
     }
 
-    pub(super) fn preview_engine(&self) -> Engine {
+    pub(super) fn set_audio_intent(&mut self, audio: AudioMode, app: Option<String>) {
+        self.audio = source_index(audio, app.as_deref());
+        self.audio_app = rune::TextEdit::new(app.unwrap_or_default());
+    }
+
+    pub(crate) fn preview_engine(&self) -> Engine {
         // paperx's preview has its own fixed frame size and rate; edits to
         // wallpaper-only tuning neither restart it nor hide a valid frame.
         Engine::PaperX {
             settings: PaperXSettings {
                 hack: self.hack.clone(),
+                beat_pulse: self.fx[0],
+                beat_glow: self.fx[1],
+                vignette: self.fx[2],
                 ..Default::default()
             },
         }
@@ -85,6 +104,18 @@ impl Draft {
 
     pub(super) fn profile(&self) -> Result<ConfirmedProfile, &'static str> {
         let mut settings = self.fixed_settings()?;
+        settings.audio_mode = match self.audio {
+            1 | 2 => AudioMode::SystemPlayback,
+            3 => AudioMode::Microphone,
+            _ => AudioMode::Off,
+        };
+        if self.audio == 2 {
+            let name = crate::audio_app::name(settings.audio_mode, &self.audio_app);
+            settings.audio_app = Some(name.ok_or("Choose or enter a playback app name.")?);
+        }
+        if self.mode != Mode::Bars {
+            settings.beat_clock = self.clock.settings()?;
+        }
         settings.rotation = match self.mode {
             Mode::Fixed => PaperXRotation::Fixed,
             Mode::Seconds => PaperXRotation::IntervalSeconds(
@@ -156,9 +187,101 @@ impl Draft {
                 .ok()
                 .filter(|v| *v <= MAX_PAPERX_TRANSITION_MS)
                 .ok_or("Enter a transition duration from 0 to 2000 milliseconds.")?,
+            beat_pulse: self.fx[0],
+            beat_glow: self.fx[1],
+            vignette: self.fx[2],
             ..Default::default()
         })
     }
+}
+
+pub(super) fn clear_search(s: &mut Settings, tx: &mut Tx) -> bool {
+    if s.paperx_draft.search.text.is_empty() {
+        return false;
+    }
+    s.paperx_draft.search = Default::default();
+    tx.focus("paperx-search", true);
+    true
+}
+
+fn source_index(mode: AudioMode, app: Option<&str>) -> usize {
+    match mode {
+        AudioMode::SystemPlayback if app.is_some() => 2,
+        AudioMode::SystemPlayback => 1,
+        AudioMode::Microphone => 3,
+        _ => 0,
+    }
+}
+
+fn audio_changed(s: &mut Settings) {
+    s.invalidate_microphone_prompt();
+    s.mark_audio_edit(AudioEdit::PaperXMode);
+    s.paperx_draft.touched = true;
+}
+
+fn audio_effects(s: &Settings, k: &Kit) -> El {
+    use rune_kit::{Checkbox, SegmentedControl, Slider};
+    let d = &s.paperx_draft;
+    let mut card = section_card(k, "PaperX Audio & Beat Effects")
+        .child(SegmentedControl::new(&["Off", "Desktop audio", "Specific app", "Microphone"], Some(d.audio))
+            .label("PaperX audio source").fit().on_pick(|s: &mut Settings, i, _| {
+                audio_changed(s);
+                s.paperx_draft.audio = i;
+            }).build(k).key("paperx-audio-source"))
+        .children((d.audio == 2).then(|| crate::audio_app::picker(
+            s, k, "paperx-audio-app", &d.audio_app, |s| &mut s.paperx_draft.audio_app, audio_changed,
+        )))
+        .child(caption(k, "PaperX audio and the beat clock cannot run together. Bar rotation requires the beat clock. Microphone capture requires confirmation before it starts."));
+    if d.mode != Mode::Bars {
+        card = card
+            .child(
+                Checkbox::new(d.clock.enabled)
+                    .label("PaperX beat clock")
+                    .on_toggle(|s: &mut Settings| {
+                        audio_changed(s);
+                        s.paperx_draft.clock.enabled = !s.paperx_draft.clock.enabled;
+                    })
+                    .build(k)
+                    .key("paperx-clock"),
+            )
+            .children(d.clock.enabled.then(|| {
+                TextInput::new(&d.clock.port)
+                    .label("PaperX beat clock port")
+                    .on_edit(|s: &mut Settings| &mut s.paperx_draft.clock.port)
+                    .on_change(|s: &mut Settings, _| audio_changed(s))
+                    .build(k)
+                    .key("paperx-clock-port")
+            }));
+    }
+    for (i, title) in ["Beat Pulse", "Beat Glow", "Vignette"]
+        .into_iter()
+        .enumerate()
+    {
+        card = card.child(
+            Slider::new(format!("paperx-fx-{i}"), d.fx[i])
+                .label(title)
+                .step(0.05)
+                .on_change(move |s: &mut Settings, value, done| {
+                    s.paperx_draft.fx[i] = value;
+                    s.paperx_draft.touched = true;
+                    if done {
+                        s.invalidate_microphone_prompt();
+                        s.request_preview();
+                    }
+                })
+                .build(k),
+        );
+    }
+    card.child(
+        Checkbox::new(d.test_beat)
+            .label("PaperX preview test beat")
+            .on_toggle(|s: &mut Settings| {
+                s.paperx_draft.test_beat = !s.paperx_draft.test_beat;
+                s.request_preview();
+            })
+            .build(k)
+            .key("paperx-preview-test-beat"),
+    )
 }
 
 pub(super) fn choice(s: &Settings, k: &Kit) -> El {
@@ -174,12 +297,27 @@ fn matching<'a>(
     hacks: &'a [crate::paperx::Hack],
     query: &'a str,
 ) -> impl Iterator<Item = &'a crate::paperx::Hack> {
-    let query = query.trim().to_lowercase();
+    let query = Search::new(query);
     hacks.iter().filter(move |hack| {
-        [&hack.id, &hack.label, &hack.description]
-            .iter()
-            .any(|v| v.to_lowercase().contains(&query))
+        let category = match hack.category {
+            Some(PaperXCategory::Only2d) => "2D",
+            Some(PaperXCategory::OnlyGl) => "OpenGL GL 3D",
+            _ => "uncategorized",
+        };
+        query.matches([hack.id.as_str(), &hack.label, &hack.description, category])
     })
+}
+
+#[test]
+fn paperx_queries_use_ids_labels_descriptions_and_category() {
+    let list = [crate::paperx::Hack {
+        id: "organic-orbit".into(),
+        label: "Slow Stars".into(),
+        description: "Cloud and mist".into(),
+        category: Some(PaperXCategory::OnlyGl),
+    }];
+    assert_eq!(matching(&list, "orbit stars mist opengl").count(), 1);
+    assert_eq!(matching(&list, "stars 2d").count(), 0);
 }
 
 fn select(s: &mut Settings, id: String) {
@@ -356,7 +494,8 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                     caption(k, &s.manual_screensaver_notice).live_region(LiveRegion::Polite)
                 })),
         );
-    pane.child(preview_card(s, k, 384.))
+    pane.child(audio_effects(s, k))
+        .child(preview_card(s, k, 384.))
 }
 
 fn rotation_controls(d: &Draft, k: &Kit) -> El {

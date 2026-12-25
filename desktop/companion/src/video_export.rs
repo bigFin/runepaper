@@ -124,6 +124,7 @@ enum Source {
 enum Payload {
     Shader(std::borrow::Cow<'static, str>),
     Bundle(PathBuf, BundleRef),
+    BundledGraph(&'static [u8]),
 }
 
 impl Source {
@@ -140,6 +141,10 @@ impl Source {
                 payload: Payload::Bundle(dir, snapshot),
                 ..
             } => wire::read_snapshot(dir, snapshot).map_err(io::Error::other)?,
+            Self::Snapshot {
+                payload: Payload::BundledGraph(bytes),
+                ..
+            } => bytes.to_vec(),
             Self::Native { .. } => return Ok(None),
         };
         let mut shader = tempfile::Builder::new()
@@ -166,7 +171,9 @@ impl Source {
     fn is_bundle(&self) -> bool {
         match self {
             Self::Glsl(path) => bundle::path(path),
-            Self::Snapshot { payload, .. } => matches!(payload, Payload::Bundle(..)),
+            Self::Snapshot { payload, .. } => {
+                matches!(payload, Payload::Bundle(..) | Payload::BundledGraph(..))
+            }
             Self::Native { .. } => false,
         }
     }
@@ -203,6 +210,7 @@ pub struct Studio {
     preset: usize,
     rate: usize,
     watermark: bool,
+    paperx_test_beat: bool,
     expanded: bool,
     checked: bool,
     sender: Option<SyncSender<Request>>,
@@ -229,6 +237,7 @@ impl Default for Studio {
             preset: 0,
             rate: 0,
             watermark: false,
+            paperx_test_beat: false,
             expanded: false,
             checked: false,
             sender: None,
@@ -385,9 +394,7 @@ fn draft_source(s: &Settings) -> Result<Source, String> {
         Choice::PaperX => Source::Native {
             choice: Choice::PaperX,
             bin: s.paperx_renderer.clone().ok_or(paperx::MISSING)?,
-            style: paperx::export_style(s.paperx_draft.hack())
-                .map_err(|e| e.to_string())?
-                .into(),
+            style: paperx::style(&s.paperx_draft.preview_engine()).map_err(|e| e.to_string())?,
         },
     })
 }
@@ -397,6 +404,12 @@ fn community_source(studio: &Studio) -> Result<Source, String> {
         .community
         .as_deref()
         .ok_or("Choose a Community shader first.")?;
+    if let Some(bytes) = community::favorite_bundle(id) {
+        return Ok(Source::Snapshot {
+            name: format!("{id}.ptbundle").into(),
+            payload: Payload::BundledGraph(bytes),
+        });
+    }
     let source = community::favorite_source(id).ok_or("Choose a Community shader first.")?;
     Ok(Source::Snapshot {
         name: format!("{id}.glsl").into(),
@@ -428,11 +441,20 @@ fn request(s: &Settings) -> Result<Request, String> {
     } else {
         None
     };
-    let (source, saved_audio) = match studio.target {
+    let (mut source, saved_audio) = match studio.target {
         Target::Draft => (draft_source(s)?, None),
         Target::Scene => scene_source(s)?,
         Target::Community => (community_source(studio)?, None),
     };
+    if studio.paperx_test_beat
+        && let Source::Native {
+            choice: Choice::PaperX,
+            style,
+            ..
+        } = &mut source
+    {
+        style.push("--test-beat".into());
+    }
     let choice = source.choice();
     let clip = if !wav.is_empty() && !studio.clip.text.trim().is_empty() {
         Some(
@@ -1328,7 +1350,8 @@ pub(super) fn card(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         format!("Selected source: {} wallpaper draft", studio.choice.label())
     };
-    let community_name = selected_community.map(|(id, _)| format!("{id}.glsl"));
+    let community_name =
+        selected_community.map(|(id, _)| format!("{id}.{}", community::extension(id)));
     let output_source = match (studio.target, choice) {
         (Target::Draft, Some(Choice::Glsl)) => shader.map(|p| p.as_path()),
         (Target::Scene, Some(Choice::Glsl)) => match scene_engine(s) {
@@ -1484,6 +1507,10 @@ pub(super) fn card(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             "Renders offline. Uses only the WAV you choose, never live desktop audio or a microphone."
         }))
+        .children((choice == Some(Choice::PaperX)).then(|| Checkbox::new(studio.paperx_test_beat)
+            .label("Simulate a PaperX beat for this export").disabled(busy)
+            .on_toggle(|s: &mut Settings| s.video_export.paperx_test_beat = !s.video_export.paperx_test_beat)
+            .build(k).key("video-paperx-test-beat")))
         .children(with_wav.then(|| TextInput::new(&studio.wav).label("WAV file path (optional)")
             .placeholder("Leave blank for a silent video").on_edit(|s: &mut Settings| &mut s.video_export.wav).build(k).key("video-wav")))
         .children(wav.then(|| rune::col().gap(8.)
@@ -1729,6 +1756,30 @@ mod tests {
         );
         let args = encoder_args(&r, None, &r.dest, None);
         assert!(!args.iter().any(|arg| arg == "aac" || arg == "-shortest"));
+        s.paperx_draft = crate::settings::PaperXDraft::new(
+            papertoy_profile_store::PaperXSettings {
+                audio_mode: AudioMode::Microphone,
+                beat_pulse: 0.5,
+                vignette: 0.25,
+                ..Default::default()
+            },
+            papertoy_profile_store::DisplayTarget::All,
+        );
+        s.video_export.paperx_test_beat = true;
+        let offline = request(&s).unwrap();
+        let args = renderer_args(&offline, None, None, None);
+        assert!(args.ends_with(&[
+            "--beat-pulse".into(),
+            "0.5".into(),
+            "--vignette".into(),
+            "0.25".into(),
+            "--test-beat".into()
+        ]));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--audio" || arg == "--beat-clock")
+        );
         s.video_export.duration = TextEdit::new("601");
         assert!(request(&s).err().unwrap().contains("duration"));
         assert!(paperx::export_style("--bad hack").is_err());

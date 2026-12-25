@@ -28,6 +28,7 @@ pub enum Request {
     Import(Arc<[u8]>, Arc<AtomicBool>),
     Project(Arc<crate::common_import::Project>),
     LocalGlsl(crate::glsl_import::Work),
+    FileDrop(crate::file_drop::Work),
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
     ExportMashup(crate::drop::MashupExport),
@@ -601,8 +602,42 @@ pub fn preview_drop(request: &StillPreview) -> Result<Vec<u8>, String> {
     run().map_err(|e| format!("MilkDrop preview unavailable: {e}."))
 }
 
+pub fn validate_drop_import(
+    bin: &Path,
+    path: &Path,
+    milk2: bool,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let run = || -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let png = dir.path().join("validation.png");
+        let mut cmd = Command::new(bin);
+        cmd.arg(if milk2 { "--milk2" } else { "--preset" })
+            .arg(path)
+            .arg("--export-still-png")
+            .arg(&png)
+            .args(["--width", "96", "--height", "64", "--frames", "2"]);
+        crate::native::headless(&mut cmd);
+        let reply = bounded(
+            cmd,
+            &[],
+            Instant::now() + PREVIEW_TIMEOUT,
+            MAX_TRANSCRIPT,
+            Some(cancelled),
+        )?;
+        if !reply.status.success() || !png.exists() {
+            return Err(io::Error::other(format!(
+                "PaperDrop rejected the preset ({})",
+                reply.status
+            )));
+        }
+        Ok(())
+    };
+    run().map_err(|e| format!("Dropped preset could not be validated: {e}."))
+}
+
 pub fn preview_paperx(request: &StillPreview) -> Result<Vec<u8>, String> {
-    let crate::live_preview::Document::PaperX(bin, engine) = &request.document else {
+    let crate::live_preview::Document::PaperX(bin, engine, test_beat) = &request.document else {
         return Err("Expected an XScreenSaver preview.".into());
     };
     let run = || -> io::Result<Vec<u8>> {
@@ -614,6 +649,7 @@ pub fn preview_paperx(request: &StillPreview) -> Result<Vec<u8>, String> {
         cmd.arg("--export-still-png")
             .arg(&output)
             .args(crate::paperx::style(engine)?)
+            .args(test_beat.then_some("--test-beat"))
             .args(["--width", "384", "--height", "216"]);
         let reply = bounded_with_stop(
             cmd,

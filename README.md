@@ -40,7 +40,7 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   **Shadertoy** tab to search and import compatible single-pass and multi-pass
   shaders. Browsing and silent live/still previews run in a Bubblewrap sandbox
   and never interrupt your active wallpaper until you click **Apply wallpaper**.
-- **Community shaders:** Browse 16 original GPL-3.0 shaders offline, including
+- **Community shaders:** Browse 20 original GPL-3.0 shaders offline, including
   audio-reactive oscilloscope waves, a cobalt nebula, jade vaults, and neon rain.
 - **Spatial render-quality presets & per-display overrides:** Choose **Native**,
   **Balanced (75%)**, **Economy (50%)**, or **Custom** render sizes independently
@@ -120,10 +120,39 @@ and enable the module:
 programs.papertoy.enable = true;
 ```
 
-By default, the module installs `papertoy-desktop`, `papertoy-screensaver`, and
-`papertoy-recover-wallpaper`, registers the `RunePaper` desktop entry
+By default, the module installs `papertoy-desktop`, `runepaper-ctl`,
+`papertoy-screensaver`, and `papertoy-recover-wallpaper`, registers the `RunePaper` desktop entry
 (`io.github.bigFin.PapertoyDesktop.desktop`), and starts the controller in
 `--tray-only` mode at graphical sign-in.
+
+## Local controls for keybindings and status bars
+
+With the companion running in the current Wayland session, use `runepaper-ctl`
+or `papertoy-desktop ctl`. For example:
+
+```sh
+runepaper-ctl status --json
+runepaper-ctl --monitor DP-1 toggle-pause
+runepaper-ctl scene 'Evening desk'
+runepaper-ctl next
+runepaper-ctl color-roll 42
+```
+
+Status includes running and paused state, Quiet mode, per-display engine and
+saved shader or preset, matching Saved Scene, and beat-clock lock. `next` and
+`prev` step the active playlist, or step a running PaperDrop preset when no
+playlist is active. `color-roll [seed]`, `color-undo`, `remash [seed]`, and
+`undo` change only live PaperDrop playback and never save transient changes.
+`pause`, `resume`, and `toggle-pause` operate on all displays by default.
+Use `--monitor NAME` to target an independent assignment; a shared renderer
+covering all displays cannot be paused on just one. Scene names match exactly.
+
+These commands cannot turn off Quiet or approve a microphone. If playback
+would require microphone consent, the command exits nonzero and prints
+`MicrophoneConsentRequired`. Open Settings to start and confirm it explicitly.
+The private socket is `$XDG_RUNTIME_DIR/runepaper/control.sock`, accepts only
+your Linux user, and handles no commands outside the list in `runepaper-ctl
+--help`. `--socket PATH` overrides the client path for isolated testing.
 
 ## Optional 3D Pipes wallpapers
 
@@ -219,6 +248,19 @@ With PaperX `89ee66f` or newer, set **Hack crossfade** to 0–2000 ms for live
 hack changes and rotation. Leave it at `0` for instant swaps and older engines.
 Previews and video exports do not use this setting.
 
+With PaperX Round 9 or newer, **PaperX Audio & Beat Effects** offers desktop
+audio, one playback app, or microphone capture. Microphone capture requires
+explicit confirmation for each new stream. PaperX audio and the beat clock
+are mutually exclusive; bar rotation requires the beat clock. **Beat Pulse**,
+**Beat Glow**, and **Vignette** range from 0 to 1. Applying only those effects
+in fixed-hack mode keeps the existing PaperX process and hack running. Zero
+effects and audio Off remain compatible with older PaperX versions.
+
+Preview and Video Studio use the selected effects without capturing audio.
+Use **PaperX preview test beat** or **Simulate a PaperX beat for this export**
+to try simulated beats. The MP4 remains silent. **Ctrl+F** focuses PaperX
+hack search, and **Escape** clears it.
+
 ## Import a local GLSL shader
 
 In **Wallpaper → Local**, select **Import GLSL / Shadertoy**. Paste a standalone
@@ -227,7 +269,31 @@ GLSL shader or choose a `.glsl` or `.frag` file, then enter a name and select
 writable shader library without replacing existing files, and selects it for
 preview. **Open Shadertoy** hands the site's fixed address to your default
 browser; RunePaper does not fetch the page or shader code. Local import does
-not import external textures or buffer passes.
+not import external textures.
+
+For a local multi-pass Shadertoy project, select **Add Shadertoy passes and
+channels** in the same form. Paste Image and, optionally, Common and Buffers
+A through D. Each render pass has `iChannel0` through `iChannel3` bindings for
+None, a buffer, or Audio. **Validate & Save Bundle** saves one `.ptbundle` for
+Local preview, wallpaper, and Video Studio. This does not change the default
+single-file import. Introducing an Audio binding does not grant capture
+permission; silent preview and wallpaper remain available.
+
+The Community catalog includes four original feedback bundles: **Ink
+Currents** advects two dyes through a curl field, **Moss Turing** grows
+reaction-diffusion colonies, **Phosphor Trails** accumulates orbital light, and
+**Ripple Basin** propagates intersecting waves. They animate in silence and
+respond to audio or beat-clock pulses when enabled. Search for `multi-buffer`
+or `single-pass` in Community or Local. Search also matches Community titles,
+authors and tags, and Local `// Title:`, `// Author:` and `// Tags:` headers.
+MilkDrop starter search matches names and moods, PaperPipes search matches
+theme names, and PaperX search matches IDs, labels, descriptions and category.
+
+You can also drop one `.glsl`, `.frag`, `.milk`, or `.milk2` file on the
+RunePaper window. A checked shader opens the Local import form; a checked
+preset opens the MilkDrop draft using a private library copy. Neither action
+applies a wallpaper. RunePaper rejects symlinks, special files, files over
+1 MiB, and invalid contents and reports the reason in the window.
 
 ## Optional runtime updates
 

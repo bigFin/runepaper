@@ -41,6 +41,7 @@ pub enum ShaderSource {
     Library(PathBuf),
     Favorite(PathBuf),
     CommunityFavorite(PathBuf, &'static str),
+    CommunityBundle(PathBuf, &'static [u8]),
     Imported(PathBuf, blake3::Hash),
     Confirmed,
     ConfirmedOn(String),
@@ -127,6 +128,7 @@ pub enum Action {
     ApplyDrop(ConfirmedProfile),
     ApplyPaperX(ConfirmedProfile),
     DropLive(Option<String>, crate::drop::LiveAction),
+    Control(Box<Action>, Option<String>, crate::control::Reply),
     ApplyScene(WallpaperProfile),
     PlaylistNext(Box<Action>, bool),
     PerMonitor(Box<Action>),
@@ -141,6 +143,9 @@ pub enum Action {
 }
 impl Action {
     pub(crate) fn is_apply_submission(&self) -> bool {
+        if let Self::Control(action, ..) = self {
+            return action.is_apply_submission();
+        }
         self.can_exit_quiet()
             || matches!(
                 self,
@@ -334,6 +339,7 @@ type RestoredDraft = (
 );
 #[derive(Default)]
 pub struct Report {
+    pub control_completion: Option<(crate::control::Reply, serde_json::Value)>,
     pub save_progress: bool,
     pub save_stop: Option<SaveStop>,
     pub microphone_prompt: Option<(u64, AudioMode, String)>,
@@ -778,6 +784,7 @@ impl Controller {
                 | Action::ResumeFromQuiet
                 | Action::ExitQuietThen(_)
                 | Action::Retry
+                | Action::Control(..)
         ) && !Self::keeps_monitor_meter(&job.1, owner)
     }
     pub(crate) fn keeps_monitor_meter(action: &Action, owner: &str) -> bool {
@@ -1346,15 +1353,18 @@ impl Controller {
             && profile.engine.audio_mode().uses_microphone()
             && matches!(
                 profile.engine,
-                store::Engine::Drop { .. } | store::Engine::Pipes { .. }
+                store::Engine::Drop { .. }
+                    | store::Engine::Pipes { .. }
+                    | store::Engine::PaperX { .. }
             )
         {
             self.paused = true;
             self.retry = false;
-            let title = if matches!(profile.engine, store::Engine::Drop { .. }) {
-                "MilkDrop"
-            } else {
-                "3D Pipes"
+            let title = match profile.engine {
+                store::Engine::Drop { .. } => "MilkDrop",
+                store::Engine::Pipes { .. } => "3D Pipes",
+                store::Engine::PaperX { .. } => crate::paperx::TITLE,
+                _ => unreachable!(),
             };
             return Err(format!(
                 "Previous {title} wallpaper uses the microphone. Resume and confirm to start it again."
@@ -1382,6 +1392,24 @@ impl Controller {
     ) -> Result<String, String> {
         self.refresh_quiet();
         self.poll_independent_loss();
+        if let Action::Control(action, monitor, reply) = action {
+            let result = self.work_control(id, *action, monitor, quiet_epoch, emit);
+            let value = match &result {
+                Ok(message) => serde_json::json!({"ok": true, "message": message}),
+                Err(e) if e == crate::control::MIC_MESSAGE => crate::control::mic(),
+                Err(e) if e == "Quiet mode is on." => crate::control::error("QuietOn", e),
+                Err(e) if e == "Quiet mode is unavailable." => {
+                    crate::control::error("QuietUnavailable", e)
+                }
+                Err(e) => crate::control::error("CommandFailed", e),
+            };
+            // Apply the final state in the UI before acknowledging the request.
+            let text = result.clone().unwrap_or_else(|e| e);
+            let mut report = self.report(id, text, false);
+            report.control_completion = Some((reply, value));
+            emit(report);
+            return result;
+        }
         if let Action::DropLive(target, action) = action {
             if self.quiet().blocks_playback() || self.quiet.epoch != quiet_epoch {
                 return Err(
@@ -1472,6 +1500,7 @@ impl Controller {
         }
         match action {
             Action::DropLive(..) => unreachable!("handled before wallpaper transactions"),
+            Action::Control(..) => unreachable!("handled before wallpaper transactions"),
             #[cfg(test)]
             Action::Restore => self.restore(&self.playback_gate()?, id, false, true, emit),
             #[cfg(test)]
@@ -1637,6 +1666,144 @@ impl Controller {
         }
     }
 
+    fn work_control(
+        &mut self,
+        id: u64,
+        action: Action,
+        monitor: Option<String>,
+        epoch: u64,
+        emit: &mut dyn FnMut(Report),
+    ) -> Result<String, String> {
+        if !matches!(action, Action::Pause) {
+            match self.quiet() {
+                Quiet::On => return Err("Quiet mode is on.".into()),
+                Quiet::Unavailable => return Err("Quiet mode is unavailable.".into()),
+                Quiet::Off if self.quiet.epoch != epoch => {
+                    return Err("Quiet mode changed. Try again.".into());
+                }
+                Quiet::Off => self.check_quiet_transaction()?,
+            }
+        }
+        match action {
+            Action::Pause if monitor.is_some() => {
+                let target = monitor.unwrap();
+                if self
+                    .active
+                    .shared()
+                    .is_some_and(|r| r.output() == &DisplayTarget::Named(target.clone()))
+                {
+                    self.work_reporting(Job(id, Action::Pause, epoch), emit)
+                } else {
+                    self.pause_connector(&target)
+                }
+            }
+            Action::Pause | Action::DropLive(..) => {
+                self.work_reporting(Job(id, action, epoch), emit)
+            }
+            Action::Resume => {
+                let gate = self.playback_gate()?;
+                if self.recovery && self.defer_restore {
+                    return Err("Inspect the saved profile, then Retry before resuming.".into());
+                }
+                let saved = self.load()?.ok_or("No saved wallpaper.")?;
+                if let WallpaperProfile::Independent { assignments, .. } = &saved.profile {
+                    if let Some(target) = monitor {
+                        return self.resume_connector(&gate, id, saved.profile, &target, emit);
+                    }
+                    let mut needs_restore = false;
+                    for (key, assignment) in assignments {
+                        if !self.keeps_connector(key, &assignment.launch(key)) {
+                            if assignment.engine.audio_mode().uses_microphone() {
+                                return Err(crate::control::MIC_MESSAGE.into());
+                            }
+                            needs_restore = true;
+                        }
+                    }
+                    if !needs_restore {
+                        return Ok("Wallpaper is already running.".into());
+                    }
+                } else {
+                    let profile = saved.profile.single().unwrap();
+                    let slot = match &self.active {
+                        ActiveSet::Shared(slot) => slot.as_ref(),
+                        ActiveSet::Independent(_) => None,
+                    };
+                    if let Some(target) = monitor
+                        && profile.selected_output != DisplayTarget::Named(target)
+                        && !(profile.selected_output == DisplayTarget::All
+                            && slot.is_some_and(|slot| {
+                                slot.applied.selected_output == DisplayTarget::All
+                            }))
+                    {
+                        return Err("Shared wallpaper can only be resumed as a whole.".into());
+                    }
+                    if slot.is_some_and(|slot| slot.keeps_confirmed(profile)) {
+                        return Ok("Wallpaper is already running.".into());
+                    }
+                    if profile.engine.audio_mode().uses_microphone() {
+                        return Err(crate::control::MIC_MESSAGE.into());
+                    }
+                }
+                self.waiting = None;
+                self.retry = false;
+                self.defer_restore = false;
+                self.restore_snapshot(&gate, id, saved, false, emit)
+            }
+            Action::ApplyScene(..) | Action::PlaylistNext(..) => {
+                let (action, playlist) = match action {
+                    Action::PlaylistNext(action, _) => (*action, true),
+                    action => (action, false),
+                };
+                if playlist
+                    && !playlist_playing(self.quiet(), self.active.is_running() && !self.paused)
+                {
+                    return Err("Playlist needs active wallpaper and Quiet mode off.".into());
+                }
+                let gate = self.playback_gate()?;
+                let candidate =
+                    if let (Action::ApplyScene(scene), Some(target)) = (&action, monitor) {
+                        self.prepare_connector_scene(id, scene, &target)?
+                    } else {
+                        self.prepare_apply(&gate, id, action, emit)?
+                    };
+                if candidate.profile.engine.audio_mode().uses_microphone()
+                    || candidate
+                        .independent
+                        .as_ref()
+                        .is_some_and(Change::uses_microphone)
+                {
+                    return Err(crate::control::MIC_MESSAGE.into());
+                }
+                self.submit(&gate, id, Submission::Request(candidate), emit)
+            }
+            _ => Err("Unsupported control action.".into()),
+        }
+    }
+
+    fn install_bundle(
+        &mut self,
+        gate: &Arc<PlaybackGate>,
+        id: u64,
+        emit: &mut dyn FnMut(Report),
+        source: Vec<u8>,
+    ) -> Result<store::BundleRef, String> {
+        // The current wallpaper may still be recording. Keep stop controls
+        // live across snapshot sync, before any renderer trial or mutation.
+        let install =
+            self.save_while_watching(gate, id, emit, true, None, false, move |dir, _| {
+                store::snapshots::install_bundle(dir, &source)
+                    .map_err(|e| io::Error::other(e).into())
+            })?;
+        if let Some(reason) = install.revoked {
+            self.waiting = None;
+            return Err(format!("{reason} Bundle Apply cancelled."));
+        }
+        install
+            .result
+            .map_err(|_| "Bundle snapshot writer stopped unexpectedly.")?
+            .map_err(|e| format!("Cannot install bundle snapshot: {e}"))
+    }
+
     fn prepare_apply(
         &mut self,
         gate: &Arc<PlaybackGate>,
@@ -1747,30 +1914,7 @@ impl Controller {
                         }
                         let origin = path.to_str().ok_or("Shader path must be UTF-8")?.to_owned();
                         if crate::bundle::path(path) {
-                            // The current wallpaper may still be recording. Keep
-                            // its stop controls live across every snapshot sync.
-                            let install = self.save_while_watching(
-                                gate,
-                                id,
-                                emit,
-                                true,
-                                None,
-                                false,
-                                move |dir, _| {
-                                    store::snapshots::install_bundle(dir, &source)
-                                        .map_err(|e| io::Error::other(e).into())
-                                },
-                            )?;
-                            if let Some(reason) = install.revoked {
-                                // No witness, profile mutation, or renderer trial
-                                // has started. Never resume this interrupted Apply.
-                                self.waiting = None;
-                                return Err(format!("{reason} Bundle Apply cancelled."));
-                            }
-                            let snapshot = install
-                                .result
-                                .map_err(|_| "Bundle snapshot writer stopped unexpectedly.")?
-                                .map_err(|e| format!("Cannot install bundle snapshot: {e}"))?;
+                            let snapshot = self.install_bundle(gate, id, emit, source)?;
                             store::PaperToyContent::Bundle { origin, snapshot }
                         } else {
                             store::PaperToyContent::Glsl {
@@ -1785,6 +1929,11 @@ impl Controller {
                             shader_path: path.to_str().ok_or("Shader path must be UTF-8")?.into(),
                             shader_source: shader_source.into(),
                         }
+                    }
+                    ShaderSource::CommunityBundle(path, bytes) => {
+                        let origin = path.to_str().ok_or("Shader path must be UTF-8")?.into();
+                        let snapshot = self.install_bundle(gate, id, emit, bytes.to_vec())?;
+                        store::PaperToyContent::Bundle { origin, snapshot }
                     }
                     ShaderSource::Confirmed
                     | ShaderSource::ConfirmedOn(_)
@@ -2718,10 +2867,16 @@ impl Controller {
                 }
                 let started = if paperx {
                     let mut quiet_guard = self.quiet.guard(&self.dir);
-                    crate::paperx::PaperXRenderer::start(&bin, &c.profile, &self.stop, || {
-                        quiet_guard()?;
-                        check_stop()
-                    })
+                    crate::paperx::PaperXRenderer::start(
+                        &bin,
+                        &c.profile,
+                        &self.stop,
+                        || {
+                            quiet_guard()?;
+                            check_stop()
+                        },
+                        confirmed,
+                    )
                     .map(|r| r.map(OwnedRenderer::PaperX))
                 } else if drop_settings.is_some() {
                     let mut quiet_guard = self.quiet.guard(&self.dir);
@@ -2934,6 +3089,8 @@ impl Controller {
                 (s.audio, "MilkDrop")
             } else if let store::Engine::Pipes { audio, .. } = &c.profile.engine {
                 (*audio, "3D Pipes")
+            } else if let store::Engine::PaperX { settings } = &c.profile.engine {
+                (settings.audio_mode, crate::paperx::TITLE)
             } else {
                 let g = wire::shader(&c.profile).ok()?;
                 (g.audio, g.shader_path)
@@ -2949,6 +3106,7 @@ impl Controller {
         // the next idle sample to what we reported, not to the last idle sample.
         self.last_clock_status.clone_from(&clock_status);
         Report {
+            control_completion: None,
             save_progress: false,
             save_stop: None,
             microphone_prompt,
@@ -3095,6 +3253,7 @@ impl Controller {
                 }
                 Ok(job) => {
                     id = job.0;
+                    let is_control = matches!(&job.1, Action::Control(..));
                     let result = self.work_reporting(job, &mut emit).unwrap_or_else(|e| e);
                     // Quiet persistence can fail, but an interrupted renderer
                     // cannot be revived or reported as running in that case.
@@ -3106,6 +3265,9 @@ impl Controller {
                     {
                         self.take_renderer();
                         self.paused = self.saved.is_some();
+                    }
+                    if is_control {
+                        continue;
                     }
                     result
                 }

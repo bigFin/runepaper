@@ -59,6 +59,7 @@ pub(crate) struct DropDraft {
     deck_b: rune::TextEdit,
     deck_b_starter: Option<String>,
     starter_moods: [Option<crate::drop::Mood>; 2],
+    starter_search: [rune::TextEdit; 2],
     blend: usize,
     kaleidoscope: usize,
     weight: rune::TextEdit,
@@ -170,6 +171,7 @@ impl DropDraft {
             deck_b: rune::TextEdit::new(settings.deck_b.unwrap_or_default()),
             deck_b_starter: settings.deck_b_bundled,
             starter_moods: [None; 2],
+            starter_search: Default::default(),
             blend: crate::drop::BLENDS
                 .iter()
                 .position(|&v| v == settings.blend_mode)?,
@@ -405,6 +407,19 @@ fn edited(s: &mut Settings, preview: bool) {
     if preview {
         s.request_preview();
     }
+}
+
+pub(super) fn load_dropped(s: &mut Settings, path: PathBuf, milk2: bool) {
+    s.drop_draft.path = rune::TextEdit::new(path.to_string_lossy());
+    s.drop_draft.preset = if milk2 {
+        PresetMode::Milk2
+    } else {
+        PresetMode::File
+    };
+    s.drop_draft.milk2_override_blend = false;
+    s.drop_draft.milk2_override_weight = false;
+    s.drop_draft.clear_unavailable_hardcut();
+    edited(s, true);
 }
 
 pub(super) fn library(s: &Settings, k: &Kit) -> El {
@@ -894,6 +909,25 @@ fn starter_label(name: &str) -> String {
     }
 }
 
+fn starter_matches(entry: &crate::drop::Starter, query: &Search) -> bool {
+    let mood = crate::drop::Mood::CHOICES
+        .iter()
+        .find(|(_, mood)| Some(*mood) == entry.mood)
+        .map(|(label, _)| *label)
+        .unwrap_or_default();
+    query.matches([entry.name.as_str(), &starter_label(&entry.name), mood])
+}
+
+#[test]
+fn bundled_preset_queries_combine_name_and_mood() {
+    let entry: crate::drop::Starter =
+        serde_json::from_str(r#"{"index":0,"name":"01-everforest-pulse.milk","mood":"organic"}"#)
+            .unwrap();
+    assert!(starter_matches(&entry, &Search::new("  PULSE organic ")));
+    assert!(!starter_matches(&entry, &Search::new("pulse cyber")));
+    assert!(starter_matches(&entry, &Search::new("")));
+}
+
 fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
     let deck = usize::from(deck_b);
     let selected_mood = s.drop_draft.starter_moods[deck];
@@ -911,8 +945,10 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
         .drop_starters
         .as_ref()
         .is_some_and(|entries| entries.iter().any(|entry| entry.mood.is_some()));
+    let query = Search::new(&s.drop_draft.starter_search[deck].text);
     let visible = |entry: &&crate::drop::Starter| {
-        !has_moods || selected_mood.is_none() || entry.mood == selected_mood
+        (!has_moods || selected_mood.is_none() || entry.mood == selected_mood)
+            && starter_matches(entry, &query)
     };
     let mut pane = col().gap(space::S1).min_w(0.);
     let mut list = row()
@@ -934,6 +970,18 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
             ))
         }
         Some(entries) => {
+            pane = pane.child(
+                TextInput::new(&s.drop_draft.starter_search[deck])
+                    .label(if deck_b {
+                        "Search Deck B presets"
+                    } else {
+                        "Search Deck A presets"
+                    })
+                    .placeholder("Search preset name or mood")
+                    .on_edit(move |s: &mut Settings| &mut s.drop_draft.starter_search[deck])
+                    .build(k)
+                    .key(format!("{prefix}-search")),
+            );
             if has_moods {
                 let mut filters = row()
                     .flex_wrap()
@@ -954,7 +1002,7 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
             }
             let mut shown = entries.iter().filter(visible).peekable();
             if shown.peek().is_none() {
-                list = list.child(caption(k, "No starters with this mood."));
+                list = list.child(caption(k, "No matching presets."));
             }
             for entry in shown {
                 let name = &entry.name;

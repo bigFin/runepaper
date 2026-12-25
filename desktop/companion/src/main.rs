@@ -7,6 +7,7 @@ mod bundle;
 mod catalog;
 mod common_import;
 mod community;
+mod control;
 mod controller;
 mod displays;
 mod drop;
@@ -14,6 +15,7 @@ mod editor;
 mod emblem;
 mod favorites;
 mod file_browser;
+mod file_drop;
 mod folders;
 mod glsl_import;
 mod live_meter;
@@ -312,6 +314,10 @@ fn discover_pipes(
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "ctl") {
+        args.next();
+        return control::cli(args);
+    }
     if args.peek().is_some_and(|arg| arg == "--archive-and-reset") {
         args.next();
         return archive_reset::run(args).map_err(Into::into);
@@ -360,6 +366,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (catalog_tx, catalog_rx) = std::sync::mpsc::channel();
     let catalog_stop = catalog_tx.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    let control_path = control::path(&runtime);
     let quitting = stop.clone();
     let compiler = validator.unwrap_or_else(|| renderer.clone());
     // Only the package supplies a sandbox for preview. An unpackaged
@@ -788,6 +795,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let (job, result) = work.run(preview_helper.as_deref());
                         updates.update(move |s, tx| glsl_import::finish(s, tx, job, result));
                     }
+                    Ok(validator::Request::FileDrop(work)) => {
+                        let result = work.run(preview_helper.as_deref(), &stopping);
+                        updates.update(move |s, tx| s.finish_file_drop(tx, result));
+                    }
                     Ok(validator::Request::Validate(source)) => {
                         let result = validator::validate(&compiler, &source);
                         updates.update(move |s, _| {
@@ -872,8 +883,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let control_ui = app.handle();
+    let control_worker = control::start(&control_path, stop.clone(), move |request, reply| {
+        control_ui.update(move |s, _| s.control(request, reply));
+    })
+    .map_err(|e| eprintln!("RunePaper control: {e}"))
+    .ok();
+    let terminate = control::terminate_with_app(app.handle(), stop.clone())
+        .map_err(|e| eprintln!("RunePaper graceful termination: {e}"))
+        .ok();
     let result = app.try_run().map_err(io::Error::other);
     stop.store(true, Ordering::Release);
+    if let Some(worker) = control_worker {
+        let _ = worker.join();
+    }
+    if let Some(worker) = terminate {
+        let _ = worker.join();
+    }
     playlist_worker
         .join()
         .map_err(|_| "playlist clock panicked")?;

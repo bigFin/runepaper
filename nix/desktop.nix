@@ -114,6 +114,7 @@ in
       --replace-fail '@renderer@' '${renderer}/bin/papertoy'
     chmod +x "$out/libexec/validate-glsl"
     makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-desktop" \
+      --run 'if [ "''${1:-}" = ctl ]; then exec ${companion}/bin/papertoy-companion "$@"; fi' \
       --set PAPERTOY_PREVIEW_HELPER "$out/libexec/validate-glsl" \
       --set PAPERTOY_FILE_BROWSER '${lib.getBin glib}/bin/gio' \
       --add-flags "--validator $out/libexec/validate-glsl" \
@@ -122,6 +123,8 @@ in
       --add-flags '--launch-screensaver --renderer ${renderer}/bin/papertoy'
     makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-recover-wallpaper" \
       --add-flags '--archive-and-reset'
+    makeWrapper ${companion}/bin/papertoy-companion "$out/bin/runepaper-ctl" \
+      --add-flags 'ctl'
     substitute ${entry}/share/applications/io.github.bigFin.PapertoyDesktop.desktop \
       "$out/share/applications/io.github.bigFin.PapertoyDesktop.desktop" \
       --replace-fail '@launcher@' "$out/bin/papertoy-desktop"

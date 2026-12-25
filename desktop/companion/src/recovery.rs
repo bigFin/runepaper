@@ -231,6 +231,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 rotation,
                 category,
                 excluded_hacks,
+                ..
             } = settings;
             text(&mut h, hack);
             h.update(&fps.to_le_bytes());
@@ -262,6 +263,30 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             if *transition_ms != 0 {
                 h.update(b"paperx transition ms\0");
                 h.update(&transition_ms.to_le_bytes());
+            }
+            if settings.audio_mode != AudioMode::Off
+                || settings.audio_app.is_some()
+                || settings.fx().iter().any(|v| *v != 0.)
+                || !settings.beat_clock.is_default()
+            {
+                h.update(b"paperx round 9 audio fx v1\0");
+                h.update(&[match settings.audio_mode {
+                    AudioMode::Off => 0,
+                    AudioMode::SystemPlayback => 1,
+                    AudioMode::Microphone => 2,
+                    AudioMode::SystemAndMicrophone => 3,
+                }]);
+                if let Some(app) = &settings.audio_app {
+                    h.update(&[1]);
+                    text(&mut h, app);
+                } else {
+                    h.update(&[0]);
+                }
+                for value in settings.fx() {
+                    h.update(&(if value == 0. { 0. } else { value }).to_le_bytes());
+                }
+                h.update(&[u8::from(settings.beat_clock.enabled)]);
+                h.update(&settings.beat_clock.port.to_le_bytes());
             }
         }
         Engine::Drop { settings } => {
@@ -546,7 +571,9 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             h.update(&beat_clock.port.to_le_bytes());
         }
     }
-    if let Some(app) = engine.audio_app() {
+    if !matches!(engine, Engine::PaperX { .. })
+        && let Some(app) = engine.audio_app()
+    {
         h.update(b"audio app\0");
         text(&mut h, app);
     }
@@ -1022,6 +1049,49 @@ mod tests {
                 crate::wire::launch_args(&p).unwrap_err().to_string(),
                 crate::wire::UNSUPPORTED
             );
+        }
+    }
+
+    #[test]
+    fn paperx_round9_hash_extends_historical_bytes_only_when_needed() {
+        let fixed = crate::paperx::fixture("bsod");
+        // The pre-Round-9 byte layout for the default PaperX witness at revision 7.
+        let golden = blake3::hash(
+            concat!(
+                "RunePaper playback intent v2\0",
+                "\x07\0\0\0\0\0\0\0",
+                "\x03",
+                "\x04\0\0\0\0\0\0\0bsod",
+                "\x1e\0\0\0",
+                "\0\0\x40\x3f",
+                "\0",
+                "\0\0",
+                "\0\0\0\0\0\0\0\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(identity(7, &fixed), golden);
+        let mut hashes = std::collections::HashSet::from([golden]);
+        for edit in [
+            (|s: &mut store::PaperXSettings| s.audio_mode = AudioMode::Microphone)
+                as fn(&mut store::PaperXSettings),
+            |s| s.audio_mode = AudioMode::SystemPlayback,
+            |s| {
+                s.audio_mode = AudioMode::SystemPlayback;
+                s.audio_app = Some("Player".into());
+            },
+            |s| s.beat_pulse = 0.5,
+            |s| s.beat_glow = 0.5,
+            |s| s.vignette = 0.5,
+            |s| s.beat_clock.enabled = true,
+        ] {
+            let mut next = fixed.clone();
+            let Engine::PaperX { settings } = &mut next.engine else {
+                unreachable!()
+            };
+            edit(settings);
+            next.validate().unwrap();
+            assert!(hashes.insert(identity(7, &next)));
         }
     }
 

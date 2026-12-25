@@ -111,7 +111,8 @@ def test(d, stack, profile):
     notices = Path('share/licenses/papertoy-desktop')
     expected_notices = {notices / p.name: p for p in (root / 'desktop/companion/notices').iterdir()}
     expected_notices[notices / 'PaperToy-GPL-3.0.txt'] = root / 'LICENSE'
-    installed = (entry, cli, Path('bin/papertoy-screensaver'), recovery, validator, icon, symbolic, *expected_notices)
+    controls = () if a.legacy_auto_restore else (Path('bin/runepaper-ctl'),)
+    installed = (entry, cli, Path('bin/papertoy-screensaver'), recovery, validator, icon, symbolic, *controls, *expected_notices)
     nix = shutil.which('nix')
     def profile_cmd(*words):
         cmd = [nix, 'profile', words[0], '--offline', '--profile', str(profile), *map(str, words[1:])]
@@ -122,6 +123,7 @@ def test(d, stack, profile):
     require(all((profile / path).read_bytes() == source.read_bytes()
                 for path, source in expected_notices.items()), 'packaged notices differ from their sources')
     require(os.access(profile / validator, os.X_OK), 'packaged shader validator is not executable')
+    require(all(os.access(profile / path, os.X_OK) for path in controls), 'packaged runepaper-ctl is not executable')
     require(f'Icon={APP}' in (profile / entry).read_text().splitlines()
             and (profile / icon).read_bytes() == (root / 'desktop/companion/src/art/papertoy.svg').read_bytes(),
             'app menu entry does not reference the branded icon')
@@ -135,6 +137,10 @@ def test(d, stack, profile):
             package=str(a.package), renderer=str(a.renderer), entry=(profile / entry).read_text())
     d.env['XDG_DATA_DIRS'] = str(profile / 'share')
     F['start'](d, stack)
+    source_config = d.config / 'pipewire/pipewire.conf.d'
+    source_config.mkdir(parents=True)
+    (source_config / '10-test-source.conf').write_text(
+        'context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }\n')
     # Use a clocked virtual microphone. The synthetic tone source can run
     # out of buffers during a long UI journey and make the renderer's audio
     # supervisor reconnect even without a wallpaper request.

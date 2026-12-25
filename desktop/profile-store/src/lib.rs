@@ -559,7 +559,7 @@ impl Engine {
             Self::PaperToy { audio, .. } => audio.audio_app.as_deref(),
             Self::Pipes { audio_app, .. } => audio_app.as_deref(),
             Self::Drop { settings } => settings.audio_app.as_deref(),
-            Self::PaperX { .. } => None,
+            Self::PaperX { settings } => settings.audio_app.as_deref(),
         }
     }
 
@@ -571,7 +571,7 @@ impl Engine {
             Self::PaperToy { audio, .. } => audio.mode,
             Self::Drop { settings } => settings.audio,
             Self::Pipes { audio, .. } => *audio,
-            Self::PaperX { .. } => AudioMode::Off,
+            Self::PaperX { settings } => settings.audio_mode,
         }
     }
 
@@ -602,7 +602,10 @@ impl Engine {
                 *audio = AudioMode::Off;
                 *audio_app = None;
             }
-            Self::PaperX { .. } => (),
+            Self::PaperX { settings } => {
+                settings.audio_mode = AudioMode::Off;
+                settings.audio_app = None;
+            }
         }
     }
 
@@ -611,10 +614,7 @@ impl Engine {
             Self::PaperToy { audio, .. } => audio.beat_clock.active_port(),
             Self::Drop { settings } => settings.beat_clock.active_port(),
             Self::Pipes { beat_clock, .. } => beat_clock.active_port(),
-            Self::PaperX { settings } => match settings.rotation {
-                PaperXRotation::BeatBars { port, .. } => Some(port),
-                _ => None,
-            },
+            Self::PaperX { settings } => settings.beat_clock_port(),
         }
     }
 
@@ -629,6 +629,7 @@ impl Engine {
             }
             Self::Pipes { beat_clock, .. } => beat_clock.enabled = false,
             Self::PaperX { settings } => {
+                settings.beat_clock.enabled = false;
                 if matches!(settings.rotation, PaperXRotation::BeatBars { .. }) {
                     settings.rotation = PaperXRotation::Fixed;
                 }

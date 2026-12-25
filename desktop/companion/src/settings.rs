@@ -1,5 +1,34 @@
+mod control;
 mod milkdrop;
 mod xscreen;
+
+pub(super) struct Search(Vec<String>);
+
+impl Search {
+    pub(super) fn new(query: &str) -> Self {
+        use unicode_casefold::UnicodeCaseFold;
+        Self(
+            query
+                .split_whitespace()
+                .map(|word| word.case_fold().collect())
+                .collect(),
+        )
+    }
+
+    pub(super) fn matches<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
+        use unicode_casefold::UnicodeCaseFold;
+        if self.0.is_empty() {
+            return true;
+        }
+        let fields: Vec<String> = fields
+            .into_iter()
+            .map(|f| f.case_fold().collect())
+            .collect();
+        self.0
+            .iter()
+            .all(|word| fields.iter().any(|f| f.contains(word)))
+    }
+}
 pub(crate) use milkdrop::DropDraft;
 pub(crate) use xscreen::Draft as PaperXDraft;
 
@@ -105,8 +134,9 @@ pub(super) enum AudioEdit {
     Effects,
     DropMode,
     PipesMode,
+    PaperXMode,
 }
-type AudioEdits = [u64; 4];
+type AudioEdits = [u64; 5];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Workspace {
@@ -206,6 +236,7 @@ enum MonitorAudio {
     PaperToy(AudioSettings),
     Drop(AudioMode, Option<String>),
     Pipes(AudioMode, Option<String>),
+    PaperX(AudioMode, Option<String>),
 }
 
 pub(super) struct MonitorSubmission {
@@ -425,6 +456,9 @@ impl PipesDraft {
 
 #[derive(Default)]
 pub struct Settings {
+    pub(super) file_drop_notice: String,
+    pub(super) file_drop_pending: bool,
+    pub(super) pipes_search: rune::TextEdit,
     pub profile_dir: PathBuf,
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
@@ -596,14 +630,85 @@ impl PlaylistItem<'_> {
         match self {
             Self::Scene(_) => None,
             Self::Local(path) => Some(path.into()),
-            Self::Community(id, _) => {
-                Some(Path::new(PLAYLIST_COMMUNITY_ORIGIN).join(format!("{id}.glsl")))
-            }
+            Self::Community(id, _) => Some(
+                Path::new(PLAYLIST_COMMUNITY_ORIGIN)
+                    .join(format!("{id}.{}", crate::community::extension(id))),
+            ),
         }
     }
 }
 
 impl Settings {
+    fn file_dropped(&mut self, paths: &[PathBuf], _: &mut Tx) {
+        if self.file_drop_pending {
+            self.file_drop_notice = "A dropped file is already being checked.".into();
+            return;
+        }
+        let [path] = paths else {
+            self.file_drop_notice = "Drop one .milk, .milk2, .glsl or .frag file at a time.".into();
+            return;
+        };
+        if self.editor.open
+            || self.workspace == Workspace::LocalGlsl
+            || self.workspace == Workspace::Import
+            || self.folders.open
+        {
+            self.file_drop_notice =
+                "Close the current editor, import form or folder dialog before dropping a file."
+                    .into();
+            return;
+        }
+        let work = crate::file_drop::Work {
+            path: path.clone(),
+            presets: self.library.join("milkdrop-imports"),
+            paperdrop: self.drop_renderer.clone(),
+        };
+        self.file_drop_pending = self
+            .validator
+            .as_ref()
+            .is_some_and(|worker| worker.try_send(Request::FileDrop(work)).is_ok());
+        self.file_drop_notice = if self.file_drop_pending {
+            "Checking dropped file…"
+        } else {
+            "Validator unavailable or busy. Try dropping the file again."
+        }
+        .into();
+    }
+
+    pub(super) fn finish_file_drop(
+        &mut self,
+        tx: &mut Tx,
+        result: Result<crate::file_drop::Import, String>,
+    ) {
+        self.file_drop_pending = false;
+        if self.editor.open
+            || self.workspace == Workspace::LocalGlsl
+            || self.workspace == Workspace::Import
+            || self.folders.open
+        {
+            self.file_drop_notice =
+                "Drop not loaded because another editor or import form is open.".into();
+            return;
+        }
+        use crate::file_drop::Import;
+        match result {
+            Err(message) => self.file_drop_notice = message,
+            Ok(Import::Glsl(path, bytes)) => {
+                self.switch_page(Page::Wallpaper);
+                crate::glsl_import::dropped(self, tx, path, bytes);
+                self.file_drop_notice =
+                    "GLSL checked. Choose a name and save it to Local. Wallpaper unchanged.".into();
+            }
+            Ok(Import::Milk(path, milk2)) => {
+                self.switch_page(Page::Wallpaper);
+                self.switch_workspace(Workspace::Drop);
+                milkdrop::load_dropped(self, path, milk2);
+                self.file_drop_notice =
+                    "Preset checked and loaded into the MilkDrop draft. Wallpaper unchanged."
+                        .into();
+            }
+        }
+    }
     pub fn maybe_check_updates(&mut self) -> bool {
         self.updater.is_some()
             && self.quiet == Quiet::Off
@@ -910,7 +1015,7 @@ impl Settings {
         let mut draft = Self::monitor_draft_from(profile, Some(source));
         let generation = self.next_draft_generation();
         draft.source_generation = generation;
-        draft.audio_edits = [generation; 4];
+        draft.audio_edits = [generation; 5];
         self.install_monitor_draft(draft);
     }
 
@@ -936,7 +1041,10 @@ impl Settings {
             Engine::Pipes {
                 audio, audio_app, ..
             } => Some(MonitorAudio::Pipes(*audio, audio_app.clone())),
-            Engine::PaperX { .. } => None,
+            Engine::PaperX { settings } => Some(MonitorAudio::PaperX(
+                settings.audio_mode,
+                settings.audio_app.clone(),
+            )),
         }
     }
 
@@ -1002,7 +1110,7 @@ impl Settings {
                 } else {
                     self.monitor_drafts
                         .get(key)
-                        .map_or([0; 4], |draft| draft.audio_edits)
+                        .map_or([0; 5], |draft| draft.audio_edits)
                 };
                 audio.insert(key.clone(), (self.confirmed_monitor_audio(key), edits));
             }
@@ -1053,7 +1161,7 @@ impl Settings {
                 continue;
             };
             if active.as_ref() == Some(&key) {
-                let [mode, effects, drop_mode, pipes_mode] = self.audio_edits;
+                let [mode, effects, drop_mode, pipes_mode, paperx_mode] = self.audio_edits;
                 match after {
                     MonitorAudio::PaperToy(a) => {
                         if mode == submitted[AudioEdit::Mode as usize] {
@@ -1084,10 +1192,15 @@ impl Settings {
                         self.pipes.audio = mode;
                         self.pipes.audio_app = rune::TextEdit::new(app.unwrap_or_default());
                     }
+                    MonitorAudio::PaperX(mode, app)
+                        if paperx_mode == submitted[AudioEdit::PaperXMode as usize] =>
+                    {
+                        self.paperx_draft.set_audio_intent(mode, app);
+                    }
                     _ => (),
                 }
             } else if let Some(draft) = self.monitor_drafts.get_mut(&key) {
-                let [mode, effects, drop_mode, pipes_mode] = draft.audio_edits;
+                let [mode, effects, drop_mode, pipes_mode, paperx_mode] = draft.audio_edits;
                 match after {
                     MonitorAudio::PaperToy(a) => {
                         if mode == submitted[AudioEdit::Mode as usize] {
@@ -1117,6 +1230,11 @@ impl Settings {
                     {
                         draft.pipes.audio = mode;
                         draft.pipes.audio_app = rune::TextEdit::new(app.unwrap_or_default());
+                    }
+                    MonitorAudio::PaperX(mode, app)
+                        if paperx_mode == submitted[AudioEdit::PaperXMode as usize] =>
+                    {
+                        draft.paperx.set_audio_intent(mode, app);
                     }
                     _ => (),
                 }
@@ -1470,6 +1588,7 @@ impl Settings {
                     Document::PaperX(
                         self.paperx_renderer.clone()?,
                         self.paperx_draft.preview_engine(),
+                        self.paperx_draft.test_beat,
                     ),
                     None,
                 ));
@@ -2017,16 +2136,37 @@ impl Settings {
         if !self.playlist_next_enabled() || self.stop.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let Some(wallpaper) = self.saved_wallpaper.as_ref() else {
+        let Some((key, action, microphone)) = self.playlist_pick(automatic, false, None) else {
             return false;
         };
+        self.prepare_scene_apply();
+        let generation = self.generation;
+        self.send(Action::PlaylistNext(Box::new(action), automatic));
+        if generation == self.generation {
+            return false;
+        }
+        self.playlist_cursor = Some(key);
+        microphone
+    }
+
+    fn playlist_pick(
+        &self,
+        automatic: bool,
+        backward: bool,
+        monitor: Option<&str>,
+    ) -> Option<(String, Action, bool)> {
+        let wallpaper = self.saved_wallpaper.as_ref()?;
         let output = match wallpaper {
-            WallpaperProfile::Independent { .. } => self
-                .running_outputs
-                .first()
-                .cloned()
+            WallpaperProfile::Independent { .. } => monitor
+                .map(str::to_owned)
+                .or_else(|| self.running_outputs.first().cloned())
                 .map(DisplayTarget::Named),
-            _ => wallpaper.single().map(|p| p.selected_output.clone()),
+            _ => wallpaper
+                .single()
+                .map(|p| p.selected_output.clone())
+                .filter(|output| {
+                    monitor.is_none_or(|monitor| output == &DisplayTarget::Named(monitor.into()))
+                }),
         };
         let per_monitor = matches!(wallpaper, WallpaperProfile::Independent { .. });
         let spec = if let (
@@ -2039,20 +2179,27 @@ impl Settings {
             wallpaper.single().cloned()
         };
         let current = |item: PlaylistItem<'_>| match item {
-            PlaylistItem::Scene(scene) => scene == wallpaper,
+            PlaylistItem::Scene(scene) => monitor.map_or_else(
+                || scene == wallpaper,
+                |key| control::monitor_scene_matches(scene, wallpaper, key),
+            ),
             favorite => spec
                 .as_ref()
                 .and_then(|s| crate::wire::shader(s).ok())
                 .is_some_and(|s| favorite.origin().as_deref() == Some(Path::new(s.shader_path))),
         };
-        let entries: Vec<_> = self.playlist_entries().collect();
+        let mut entries: Vec<_> = self.playlist_entries().collect();
+        if backward {
+            entries.reverse();
+        }
         let anchor = self
             .playlist_cursor
             .as_deref()
+            .filter(|_| monitor.is_none())
             .and_then(|key| entries.iter().position(|(id, _)| *id == key))
             .or_else(|| entries.iter().position(|(_, item)| current(*item)));
         let start = anchor.map_or(0, |i| i + 1);
-        let picked = entries
+        entries
             .iter()
             .cycle()
             .skip(start)
@@ -2074,9 +2221,9 @@ impl Settings {
                         // Preserve audio preference lookup for a Community
                         // shader at its usual Local filename, not the marker.
                         let preferences_path = match favorite {
-                            PlaylistItem::Community(id, _) => {
-                                self.library.join(format!("{id}.glsl"))
-                            }
+                            PlaylistItem::Community(id, _) => self
+                                .library
+                                .join(format!("{id}.{}", crate::community::extension(id))),
                             _ => origin.clone(),
                         };
                         let spec = spec.as_ref()?;
@@ -2092,8 +2239,12 @@ impl Settings {
                             return None;
                         }
                         let shader = match favorite {
-                            PlaylistItem::Community(_, source) => {
-                                ShaderSource::CommunityFavorite(origin, source)
+                            PlaylistItem::Community(id, source) => {
+                                if let Some(bytes) = crate::community::favorite_bundle(id) {
+                                    ShaderSource::CommunityBundle(origin, bytes)
+                                } else {
+                                    ShaderSource::CommunityFavorite(origin, source)
+                                }
                             }
                             _ => ShaderSource::Favorite(origin),
                         };
@@ -2123,18 +2274,7 @@ impl Settings {
                     }
                 };
                 Some(((*key).to_owned(), action, mic))
-            });
-        let Some((key, action, microphone)) = picked else {
-            return false;
-        };
-        self.prepare_scene_apply();
-        let generation = self.generation;
-        self.send(Action::PlaylistNext(Box::new(action), automatic));
-        if generation == self.generation {
-            return false;
-        }
-        self.playlist_cursor = Some(key);
-        microphone
+            })
     }
 
     fn apply_scene(&mut self, key: &str) {
@@ -2306,7 +2446,8 @@ impl Settings {
             return;
         }
         let mut late_stop = false;
-        let pausing = matches!(action, Action::Pause);
+        let pausing = matches!(action, Action::Pause)
+            || matches!(&action, Action::Control(inner, _, _) if matches!(**inner, Action::Pause));
         if matches!(action, Action::Pause | Action::SetQuiet(true))
             && let Some(stop) = self.save_stop.take()
         {
@@ -2333,6 +2474,7 @@ impl Settings {
         }
         let apply_action = match &action {
             Action::ExitQuietThen(inner) => inner.as_ref(),
+            Action::Control(inner, _, _) => inner.as_ref(),
             _ => &action,
         };
         let exit_quiet = matches!(action, Action::ExitQuietThen(_));
@@ -2363,7 +2505,7 @@ impl Settings {
             self.status("Request IDs exhausted. Restart Settings.".into());
             return;
         };
-        let pending = match action {
+        let pending = match apply_action {
             Action::Pause | Action::Resume | Action::ResumeFromQuiet => StatusKind::PlaybackPending,
             Action::CancelMicrophone => StatusKind::CancelMicrophonePending,
             _ => StatusKind::Pending,
@@ -2446,6 +2588,15 @@ impl Settings {
         }
     }
     pub fn report(&mut self, r: Report) {
+        let mut r = r;
+        let completion = r.control_completion.take();
+        self.apply_report(r);
+        if let Some((reply, result)) = completion {
+            let _ = reply.try_send(result);
+        }
+    }
+
+    fn apply_report(&mut self, r: Report) {
         if r.clock_only {
             if r.id == self.generation
                 && r.quiet_epoch == self.quiet_epoch
@@ -3390,6 +3541,7 @@ pub(super) fn shortcut(s: &mut Settings, event: &rune::KeyEvent, tx: &mut Tx) ->
         .then_some(match s.workspace {
             Workspace::Local => Some("library-search"),
             Workspace::Community => Some("community-search"),
+            Workspace::PaperX if matches!(s.paperx_catalog, Some(Ok(_))) => Some("paperx-search"),
             _ => None,
         })
         .flatten();
@@ -3410,6 +3562,7 @@ pub(super) fn shortcut(s: &mut Settings, event: &rune::KeyEvent, tx: &mut Tx) ->
                 true
             }
             Some("community-search") => crate::community::clear_search(s, tx),
+            Some("paperx-search") => xscreen::clear_search(s, tx),
             _ => false,
         };
     }
@@ -3811,6 +3964,13 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         )
     });
     shell(s, k, gutter, width, height)
+        .on_drop_files(Settings::file_dropped)
+        .children((!s.file_drop_notice.is_empty()).then(|| {
+            caption(k, &s.file_drop_notice)
+                .px(gutter)
+                .key("file-drop-notice")
+                .live_region(LiveRegion::Polite)
+        }))
         .children(
             (quiet.is_some() || mic.is_some() || editor.is_some() || restart.is_some()).then(
                 || {
@@ -3997,6 +4157,8 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         .gap(space::S1)
         .role("group")
         .label("Theme");
+    let search = Search::new(&s.pipes_search.text);
+    let mut shown = 0;
     for (label, theme) in [
         ("Classic", PipesTheme::Classic),
         ("Jade", PipesTheme::Jade),
@@ -4014,7 +4176,11 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         ("Gruvbox", PipesTheme::Gruvbox),
         ("Dracula", PipesTheme::Dracula),
         ("Rose Pine", PipesTheme::Rosepine),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(label, _)| search.matches([*label]))
+    {
+        shown += 1;
         themes = themes.child(
             crate::displays::choice(k, label, s.pipes.theme == theme, move |s| {
                 s.invalidate_microphone_prompt();
@@ -4024,6 +4190,9 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
             })
             .key(format!("pipes-theme:{label}")),
         );
+    }
+    if shown == 0 {
+        themes = themes.child(caption("No matching themes."));
     }
     let mut joints = row()
         .flex_wrap()
@@ -4157,6 +4326,14 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         .child(
             section_card(k, "Appearance")
                 .child(caption("Theme"))
+                .child(
+                    TextInput::new(&s.pipes_search)
+                        .label("Search PaperPipes themes")
+                        .placeholder("Search themes")
+                        .on_edit(|s: &mut Settings| &mut s.pipes_search)
+                        .build(k)
+                        .key("pipes-theme-search"),
+                )
                 .child(themes)
                 .child(caption("Joints"))
                 .child(joints),
@@ -4540,13 +4717,26 @@ pub(super) fn shader_label<'a>(s: &'a Settings, path: &'a Path) -> &'a str {
 }
 
 fn visible_local(s: &Settings) -> impl Iterator<Item = &PathBuf> {
-    let query = s.library_search.text.trim().to_lowercase();
+    let query = Search::new(&s.library_search.text);
     s.listing.picker_files().filter(move |path| {
         (!s.library_favorites_only || s.favorites.contains(&favorites::local(path)))
-            && (shader_label(s, path).to_lowercase().contains(&query)
-                || path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query)))
+            && query.matches(
+                [
+                    shader_label(s, path),
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default(),
+                ]
+                .into_iter()
+                .chain(
+                    s.listing
+                        .metadata
+                        .get(*path)
+                        .into_iter()
+                        .flat_map(|fields| fields.iter().map(String::as_str)),
+                )
+                .chain((!crate::bundle::path(path)).then_some("single-pass GLSL")),
+            )
     })
 }
 
@@ -6264,6 +6454,70 @@ print('RESTART_QUEUED')
         assert_eq!(rt.state.draft, Some(b));
         assert!(!rt.state.editor.open);
         assert!(rt.find("unsaved-edits-banner").is_none());
+    }
+
+    #[test]
+    fn search_folds_metadata_across_fields_and_distinguishes_local_graphs() {
+        assert!(Search::new("GRÜN Atmospheric").matches(["grün", "Atmospheric sky"]));
+        assert!(!Search::new("GRÜN Water").matches(["grün", "Atmospheric sky"]));
+        let mut s = Settings::default();
+        let glsl = PathBuf::from("/tmp/a.glsl");
+        let graph = PathBuf::from("/tmp/b.ptbundle");
+        s.listing = Arc::new(Listing {
+            files: vec![glsl.clone(), graph.clone()],
+            metadata: BTreeMap::from([
+                (glsl.clone(), vec!["Stone Garden".into()]),
+                (
+                    graph.clone(),
+                    vec![
+                        "Stone Garden".into(),
+                        "multi-buffer feedback".into(),
+                        "Author Name".into(),
+                    ],
+                ),
+            ]),
+            ..Default::default()
+        });
+        s.library_search = rune::TextEdit::new("stone name multi-buffer");
+        assert_eq!(visible_local(&s).collect::<Vec<_>>(), [&graph]);
+        s.library_search = rune::TextEdit::new("garden single-pass");
+        assert_eq!(visible_local(&s).collect::<Vec<_>>(), [&glsl]);
+        s.pipes_search = rune::TextEdit::new("rose pine");
+        s.workspace = Workspace::Pipes;
+        let mut rt = rune::Runtime::new(s, view, (940., 780.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("pipes-theme:Rose Pine").is_some());
+        assert!(rt.find("pipes-theme:Classic").is_none());
+        assert_eq!(rt.state.pipes.theme, PipesTheme::Classic);
+    }
+
+    #[test]
+    fn native_window_drop_dispatches_once_and_feedback_ignores_open_editors() {
+        let (validator, pending) = std::sync::mpsc::sync_channel(1);
+        let s = Settings {
+            validator: Some(validator),
+            window_open: true,
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(s, view, (900., 650.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let dropped = PathBuf::from("/tmp/example.frag");
+        rt.drop_files(vec![dropped.clone()], Some((455., 280.)));
+        rt.frame(0.);
+        assert!(rt.state.file_drop_pending);
+        assert!(matches!(pending.try_recv(), Ok(Request::FileDrop(work)) if work.path == dropped));
+        rt.update(|s, tx| s.finish_file_drop(tx, Err("Fixture invalid".into())));
+        assert_eq!(rt.state.file_drop_notice, "Fixture invalid");
+        rt.update(|s, tx| {
+            s.workspace = Workspace::LocalGlsl;
+            s.file_dropped(&[dropped], tx);
+        });
+        assert!(pending.try_recv().is_err());
+        assert!(
+            rt.state
+                .file_drop_notice
+                .contains("Close the current editor")
+        );
     }
 
     #[test]

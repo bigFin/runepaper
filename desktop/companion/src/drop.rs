@@ -567,6 +567,8 @@ pub struct DropRenderer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveAction {
+    Next,
+    Prev,
     RandomizeColor(u64),
     UndoColor,
     Remash(u64),
@@ -576,6 +578,8 @@ pub enum LiveAction {
 impl LiveAction {
     fn command(self) -> (&'static str, Option<u64>, &'static str) {
         match self {
+            Self::Next => ("NEXT", None, "Switched to the next preset."),
+            Self::Prev => ("PREV", None, "Switched to the previous preset."),
             Self::RandomizeColor(seed) => ("COLOR_ROLL", Some(seed), "Randomized live color."),
             Self::UndoColor => ("COLOR_UNDO", None, "Undid the last live color change."),
             Self::Remash(seed) => ("MASHUP", Some(seed), "Remashed the live preset."),

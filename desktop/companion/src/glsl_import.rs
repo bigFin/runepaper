@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Local-only import. The validator checks exactly the bytes we publish.
 use crate::{
-    Settings, editor,
+    Settings,
+    bundle::{self, Binding},
+    editor,
     settings::{Page, Workspace},
     validator, wire,
 };
@@ -24,10 +26,24 @@ pub struct Panel {
     name: TextEdit,
     paste: TextEdit,
     file: Option<PathBuf>,
+    dropped_bytes: Option<Arc<[u8]>>,
     notice: String,
     browser_notice: String,
     browser_request: Option<Arc<()>>,
     pending: Option<Arc<Job>>,
+    graph: Option<GraphEdit>,
+}
+
+const TABS: [&str; 6] = [
+    "Image", "Common", "Buffer A", "Buffer B", "Buffer C", "Buffer D",
+];
+
+#[derive(Default)]
+struct GraphEdit {
+    tab: usize,
+    common: TextEdit,
+    buffers: [TextEdit; 4],
+    bindings: [[Binding; 4]; 5],
 }
 
 impl Panel {
@@ -53,6 +69,12 @@ impl Panel {
 enum Source {
     Paste(Arc<[u8]>),
     File(PathBuf),
+    Graph {
+        image: Box<Source>,
+        common: String,
+        buffers: [String; 4],
+        bindings: [[Binding; 4]; 5],
+    },
 }
 
 pub struct Job {
@@ -135,31 +157,26 @@ impl Job {
             return Err("Import canceled.".into());
         }
         let bytes = match &self.source {
-            Source::Paste(source) => source.clone(),
-            Source::File(path) => {
-                if !path.is_absolute()
-                    || !path.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("glsl") || ext.eq_ignore_ascii_case("frag")
-                    })
-                {
-                    return Err("Choose a local .glsl or .frag file.".into());
-                }
+            Source::Graph {
+                image,
+                common,
+                buffers,
+                bindings,
+            } => {
+                let image = image.plain()?;
+                let image = std::str::from_utf8(&image).expect("plain GLSL is UTF-8");
                 Arc::from(
-                    wire::read_library_source(path)
-                        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?,
+                    bundle::studio(
+                        image,
+                        common,
+                        buffers.each_ref().map(String::as_str),
+                        *bindings,
+                    )
+                    .map_err(|e| e.to_string())?,
                 )
             }
+            source => source.plain()?,
         };
-        let source = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 GLSL text.")?;
-        if bytes.len() > validator::MAX_SOURCE
-            || source.trim().is_empty()
-            || source.contains('\0')
-            || crate::bundle::is_bundle(&bytes)
-        {
-            return Err(
-                "Expected nonempty plain GLSL text, at most 1 MiB and without NUL bytes.".into(),
-            );
-        }
         validate(&bytes)?;
         Ok(bytes)
     }
@@ -198,9 +215,52 @@ impl Job {
     }
 }
 
+impl Source {
+    fn plain(&self) -> Result<Arc<[u8]>, String> {
+        let bytes = match self {
+            Self::Paste(source) => source.clone(),
+            Self::File(path) => {
+                if !path.is_absolute()
+                    || !path.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("glsl") || ext.eq_ignore_ascii_case("frag")
+                    })
+                {
+                    return Err("Choose a local .glsl or .frag file.".into());
+                }
+                Arc::from(
+                    wire::read_library_source(path)
+                        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?,
+                )
+            }
+            Self::Graph { .. } => unreachable!("Image is plain GLSL"),
+        };
+        let source = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 GLSL text.")?;
+        if bytes.len() > validator::MAX_SOURCE
+            || source.trim().is_empty()
+            || source.contains('\0')
+            || crate::bundle::is_bundle(&bytes)
+        {
+            return Err(
+                "Expected nonempty plain GLSL text, at most 1 MiB and without NUL bytes.".into(),
+            );
+        }
+        Ok(bytes)
+    }
+}
+
 pub fn open(s: &mut Settings, tx: &mut Tx) {
     s.switch_workspace(Workspace::LocalGlsl);
     tx.focus("import-glsl-name", true);
+}
+
+pub fn dropped(s: &mut Settings, tx: &mut Tx, path: PathBuf, bytes: Vec<u8>) {
+    open(s, tx);
+    let p = &mut s.glsl_import;
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        p.name = TextEdit::new(stem);
+    }
+    p.dropped_bytes = Some(Arc::from(bytes));
+    p.file = Some(path);
 }
 
 fn close(s: &mut Settings, tx: &mut Tx) {
@@ -213,14 +273,16 @@ fn submit(s: &mut Settings) {
         return;
     }
     let p = &mut s.glsl_import;
-    let filename = match filename(&p.name.text) {
+    let mut filename = match filename(&p.name.text) {
         Ok(name) => name,
         Err(error) => {
             p.notice = error;
             return;
         }
     };
-    let source = if let Some(path) = &p.file {
+    let mut source = if let Some(bytes) = &p.dropped_bytes {
+        Source::Paste(bytes.clone())
+    } else if let Some(path) = &p.file {
         Source::File(path.clone())
     } else {
         if p.paste.text.len() > validator::MAX_SOURCE {
@@ -229,6 +291,22 @@ fn submit(s: &mut Settings) {
         }
         Source::Paste(Arc::from(p.paste.text.as_bytes()))
     };
+    if let Some(graph) = &p.graph {
+        let size =
+            graph.common.text.len() + graph.buffers.iter().map(|b| b.text.len()).sum::<usize>();
+        if size > validator::MAX_SOURCE {
+            p.notice = "Combined GLSL exceeds 1 MiB.".into();
+            return;
+        }
+        filename.truncate(filename.len() - "glsl".len());
+        filename.push_str("ptbundle");
+        source = Source::Graph {
+            image: Box::new(source),
+            common: graph.common.text.clone(),
+            buffers: graph.buffers.each_ref().map(|b| b.text.clone()),
+            bindings: graph.bindings,
+        };
+    }
     let job = Arc::new(Job {
         root: s.library.clone(),
         filename,
@@ -242,7 +320,12 @@ fn submit(s: &mut Settings) {
         .is_ok()
     }) {
         p.pending = Some(job);
-        p.notice = "Validating GLSL…".into();
+        p.notice = if p.graph.is_some() {
+            "Validating Shadertoy passes…"
+        } else {
+            "Validating GLSL…"
+        }
+        .into();
     } else {
         p.notice = "Validator unavailable or busy. Try again shortly.".into();
     }
@@ -295,6 +378,7 @@ fn browse(s: &mut Settings, tx: &mut Tx) {
                         p.name = TextEdit::new(stem);
                     }
                     p.file = Some(path);
+                    p.dropped_bytes = None;
                 }
                 Ok(None) => (),
                 Err(_) => {
@@ -342,7 +426,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
     let label = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
     col().gap(space::S2).w_full()
         .child(text(ACTION).role("heading").font(k.ty.body_medium).color(k.c.text_base))
-        .child(label("Paste a standalone GLSL shader (for example, a Shadertoy Image pass) or choose a local file. Buffers and external textures are not imported. Saving does not change the wallpaper."))
+        .child(label("Paste a standalone GLSL shader (for example, a Shadertoy Image pass) or choose a local file. Saving does not change the wallpaper."))
         .child(label("Shader name"))
         .child(TextInput::new(&p.name).label("Shader name").placeholder("Name without extension")
             .on_edit(|s: &mut Settings| &mut s.glsl_import.name).on_change(|s: &mut Settings, _| s.glsl_import.edited())
@@ -351,16 +435,120 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             .child(Button::new("Import .glsl / .frag file…").on_press_tx(browse).build(k).key("import-glsl-file").press_on_return())
             .child(Button::new("Open Shadertoy").disabled(p.browser_request.is_some()).on_press(open_shadertoy).build(k).key("import-glsl-open-shadertoy").press_on_return()))
         .children(p.file.as_ref().map(|path| label(&format!("Selected file: {}. Editing the paste box switches back to pasted text.", path.display()))))
-        .child(label("Paste GLSL"))
-        .child(CodeEditor::new(&p.paste).language("glsl").height(205.).scroll_bar(true).indent_with_tab(false).label("Paste GLSL")
-            .on_edit(|s: &mut Settings| &mut s.glsl_import.paste)
-            .on_change(|s: &mut Settings, _| { s.glsl_import.edited(); s.glsl_import.file = None; })
-            .build(k).key("import-glsl-paste"))
+        .child(Button::new(if p.graph.is_some() { "Remove extra passes and bindings" } else { "Add Shadertoy passes and channels" })
+            .disabled(p.pending()).on_press(|s: &mut Settings| {
+                s.glsl_import.edited();
+                s.glsl_import.graph = if s.glsl_import.graph.is_some() { None } else { Some(GraphEdit::default()) };
+            }).build(k).key("shader-graph-toggle").press_on_return())
+        .child(p.graph.as_ref().map_or_else(|| image_edit(p, k), |graph| graph_edit(p, graph, k)))
         .child(row().gap(space::S2).flex_wrap()
-            .child(Button::new("Validate & Save GLSL").variant(ButtonVariant::Contrast).disabled(p.pending()).on_press(submit).build(k).key("import-glsl-save").press_on_return())
+            .child(Button::new(if p.graph.is_some() { "Validate & Save Bundle" } else { "Validate & Save GLSL" }).variant(ButtonVariant::Contrast).disabled(p.pending()).on_press(submit).build(k).key("import-glsl-save").press_on_return())
             .child(Button::new("Cancel").on_press_tx(close).build(k).key("import-glsl-cancel").press_on_return()))
         .children((!p.notice.is_empty()).then(|| label(&p.notice).key("import-glsl-diagnostic").live_region(LiveRegion::Polite)))
         .children((!p.browser_notice.is_empty()).then(|| label(&p.browser_notice).live_region(LiveRegion::Polite)))
+}
+
+fn image_edit(p: &Panel, k: &Kit) -> El {
+    col()
+        .gap(space::S1)
+        .child(text("Paste GLSL").font(k.ty.ui).color(k.c.text_base))
+        .child(
+            CodeEditor::new(&p.paste)
+                .language("glsl")
+                .height(205.)
+                .scroll_bar(true)
+                .indent_with_tab(false)
+                .label("Paste GLSL")
+                .on_edit(|s: &mut Settings| &mut s.glsl_import.paste)
+                .on_change(|s: &mut Settings, _| {
+                    s.glsl_import.edited();
+                    s.glsl_import.file = None;
+                    s.glsl_import.dropped_bytes = None;
+                })
+                .build(k)
+                .key("import-glsl-paste"),
+        )
+}
+
+fn graph_edit(p: &Panel, graph: &GraphEdit, k: &Kit) -> El {
+    let tab = graph.tab;
+    let mut tabs = row().gap(space::S1).flex_wrap().label("GLSL passes");
+    for (i, label) in TABS.into_iter().enumerate() {
+        tabs = tabs.child(
+            Button::new(label)
+                .pressed(tab == i)
+                .on_press(move |s: &mut Settings| {
+                    if let Some(g) = &mut s.glsl_import.graph {
+                        g.tab = i;
+                    }
+                })
+                .build(k)
+                .key(format!("shader-pass-{i}"))
+                .press_on_return(),
+        );
+    }
+    let mut result = col().gap(space::S2)
+        .child(text("Image is required. Common and Buffers A through D are optional. Bind channels per pass. A buffer may read its own previous frame. External textures are not imported.").wrap().font(k.ty.ui).color(k.c.text_base))
+        .child(tabs);
+    let pass = if tab == 0 {
+        image_edit(p, k)
+    } else {
+        let source = if tab == 1 {
+            &graph.common
+        } else {
+            &graph.buffers[tab - 2]
+        };
+        CodeEditor::new(source)
+            .language("glsl")
+            .height(205.)
+            .scroll_bar(true)
+            .indent_with_tab(false)
+            .label(TABS[tab])
+            .on_edit(move |s: &mut Settings| {
+                let g = s.glsl_import.graph.as_mut().expect("open graph");
+                if tab == 1 {
+                    &mut g.common
+                } else {
+                    &mut g.buffers[tab - 2]
+                }
+            })
+            .on_change(|s: &mut Settings, _| s.glsl_import.edited())
+            .build(k)
+            .key(format!("shader-pass-editor-{tab}"))
+    };
+    result = result.child(pass);
+    if tab != 1 {
+        let index = if tab == 0 { 0 } else { tab - 1 };
+        for slot in 0..4 {
+            let mut options = row()
+                .gap(space::S1)
+                .flex_wrap()
+                .label(format!("iChannel{slot}"));
+            for (binding, title) in Binding::OPTIONS.into_iter().zip(Binding::LABELS) {
+                options = options.child(
+                    Button::new(title)
+                        .pressed(graph.bindings[index][slot] == binding)
+                        .on_press(move |s: &mut Settings| {
+                            s.glsl_import.edited();
+                            if let Some(g) = &mut s.glsl_import.graph {
+                                g.bindings[index][slot] = binding;
+                            }
+                        })
+                        .build(k)
+                        .key(format!("shader-channel-{slot}-{title}"))
+                        .press_on_return(),
+                );
+            }
+            result = result
+                .child(
+                    text(format!("iChannel{slot}"))
+                        .font(k.ty.ui)
+                        .color(k.c.text_base),
+                )
+                .child(options);
+        }
+    }
+    result
 }
 
 #[cfg(test)]

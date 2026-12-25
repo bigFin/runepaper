@@ -303,7 +303,7 @@ impl OwnedRenderer {
             Self::PaperToy(r) => Some(r.audio),
             Self::Pipes(r) => Some(r.1),
             Self::Drop(r) => Some(r.audio),
-            Self::PaperX(_) => Some(store::AudioMode::Off),
+            Self::PaperX(r) => Some(r.audio),
         }
     }
     pub fn output(&self) -> &DisplayTarget {
