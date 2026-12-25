@@ -708,8 +708,10 @@ def test(d, stack):
         animated(d, 'glmatrix-wallpaper')
         receipt(d, 'paperx wallpaper applied', pid=live, argv=initial[2], producers=sorted(first_producer))
 
-        package['scroll_details'](d, 9)
-        P['type_field_below'](d, 'round6-paperx-fps', 'FPS', '20', offset=36)
+        package['scroll_details'](d, 6)
+        # The FPS caption can be clipped when the shorter details pane hits
+        # its scroll limit. Its input sits just above the render-scale caption.
+        P['type_field_below'](d, 'round6-paperx-fps', 'Render scale', '20', offset=-28)
         push(d, 'apply-paperx-fps', 'Apply wallpaper')
         confirm(2, 'paperx', 'glmatrix', fps=20)
         require(paperx('--status-fd')[0] == live and producer(d, live, 'glmatrix') == first_producer,
@@ -732,7 +734,7 @@ def test(d, stack):
             confirm(4, 'paperx', 'glmatrix', fps=20, scale=.5, transition=transition)
             require(paperx('--status-fd')[0] == live and producer(d, live, 'glmatrix') == resized,
                     'TRANSITION replaced the wallpaper or its producers')
-        package['scroll_details'](d, -9)
+        package['scroll_details'](d, -6)
 
         click_words(d, 'focus-hack-search', ['search', 'hacks'])
         # Match the description, not a hack name or ID.
