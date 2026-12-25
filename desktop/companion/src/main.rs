@@ -198,6 +198,7 @@ fn quit(s: &mut Settings) {
         || s.paperx_renderer.is_some()
         || s.glsl_import_activity.busy()
         || s.meter_renderer.is_some()
+        || !s.clock_status.is_empty()
         || s.updater.is_some()
         || s.per_monitor
         || matches!(

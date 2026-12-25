@@ -7,7 +7,7 @@ use crate::{
     playback_gate::PlaybackGate,
     recovery::{self, Intent},
     screensaver::{self, ScreensaverState},
-    wire::{self, MeterOp, MeterReply, OwnedRenderer, Renderer},
+    wire::{self, ClockState, MeterOp, MeterReply, OwnedRenderer, Renderer},
 };
 use independent::{Change, Slot};
 use papertoy_profile_store::{
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 const QUIET_POLL: Duration = Duration::from_millis(150);
 const METER_INTERVAL: Duration = Duration::from_millis(200);
+const CLOCK_INTERVAL: Duration = Duration::from_millis(400);
 const METER_REVOCATION_POLL: Duration = Duration::from_millis(20);
 const METER_QUIET_POLL: Duration = Duration::from_millis(10);
 const SAVE_POLL: Duration = Duration::from_millis(25);
@@ -336,6 +337,8 @@ pub struct Report {
     pub microphone_prompt: Option<(u64, AudioMode, String)>,
     pub running_audio: Option<AudioMode>,
     pub meter_renderer: Option<u64>,
+    pub clock_status: Vec<(DisplayTarget, u16, ClockState)>,
+    pub clock_only: bool,
     pub wallpaper_profile: Option<WallpaperProfile>,
     pub wallpaper_v3: bool,
     pub playlist: Option<store::Playlist>,
@@ -501,6 +504,8 @@ pub struct Controller {
     meter: Demand,
     meter_enabled: Option<Ticket>,
     next_meter_sample: Instant,
+    next_clock_sample: Instant,
+    last_clock_status: Vec<(DisplayTarget, u16, ClockState)>,
     renderer_matches_saved: bool,
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
@@ -633,6 +638,8 @@ impl Controller {
             meter: Demand::default(),
             meter_enabled: None,
             next_meter_sample: Instant::now(),
+            next_clock_sample: Instant::now(),
+            last_clock_status: Vec::new(),
             renderer_matches_saved: false,
             pipes_renderer: None,
             drop_renderer: None,
@@ -786,6 +793,9 @@ impl Controller {
         }
     }
     fn meter_wait(&self) -> Duration {
+        if self.meter_clock_pending() {
+            return QUIET_POLL;
+        }
         let desired = self.meter_ticket();
         if self.meter_enabled.is_some() && self.meter_enabled != desired {
             return Duration::ZERO;
@@ -803,28 +813,7 @@ impl Controller {
         op: MeterOp,
         inbox: &mut Inbox,
     ) -> Result<Option<MeterReply>, String> {
-        let epoch = self.quiet.epoch;
-        let mut next_quiet = Instant::now();
-        let mut current = || {
-            if inbox.stop_pending(epoch) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "playback stop pending",
-                ));
-            }
-            let now = Instant::now();
-            if now >= next_quiet {
-                self.quiet.refresh(&self.dir, true);
-                next_quiet = now + METER_QUIET_POLL;
-            }
-            if self.quiet.epoch != epoch || self.quiet.state.blocks_playback() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Quiet mode changed",
-                ));
-            }
-            Ok(())
-        };
+        let mut current = telemetry_guard(&mut self.quiet, &self.dir, inbox);
         let renderer = match &mut self.active {
             ActiveSet::Shared(slot) => slot.as_mut().map(|s| &mut s.renderer),
             ActiveSet::Independent(slots) => slots
@@ -835,6 +824,7 @@ impl Controller {
         .and_then(OwnedRenderer::papertoy_mut)
         .unwrap();
         let reply = renderer.meter(op, &mut current);
+        drop(current);
         if reply
             .as_ref()
             .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
@@ -860,8 +850,14 @@ impl Controller {
         }
         Ok(())
     }
+    fn meter_clock_pending(&self) -> bool {
+        self.current_audio_owner()
+            .and_then(OwnedRenderer::papertoy)
+            .is_some_and(Renderer::clock_pending)
+    }
+
     fn idle_meter(&mut self, inbox: &mut Inbox) -> Option<(String, bool)> {
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) || self.meter_clock_pending() {
             return None;
         }
         let ticket = self.meter_ticket();
@@ -913,6 +909,53 @@ impl Controller {
             Err(text) => return Some((text, false)),
         }
         None
+    }
+
+    fn clock_status(&self) -> Vec<(DisplayTarget, u16, ClockState)> {
+        self.active
+            .shared()
+            .into_iter()
+            .chain(self.active.named().map(|(_, slot)| &slot.renderer))
+            .filter_map(OwnedRenderer::papertoy)
+            .filter(|renderer| renderer.beat_clock.enabled)
+            .map(|renderer| {
+                (
+                    renderer.output.clone(),
+                    renderer.beat_clock.port,
+                    renderer.clock_report(),
+                )
+            })
+            .collect()
+    }
+
+    fn idle_clock(&mut self, id: u64) -> Option<Report> {
+        if self.quiet().blocks_playback() || Instant::now() < self.next_clock_sample {
+            return None;
+        }
+        self.next_clock_sample = Instant::now() + CLOCK_INTERVAL;
+        let sample = |slot: &mut Slot| {
+            if let Some(renderer) = slot.renderer.papertoy_mut() {
+                // Clock telemetry is optional. The ordinary output/exit watch
+                // validates and drains the correlated reply and handles real loss.
+                let _ = renderer.queue_clock();
+            }
+        };
+        match &mut self.active {
+            ActiveSet::Shared(slot) => slot.iter_mut().for_each(sample),
+            ActiveSet::Independent(slots) => slots.values_mut().for_each(sample),
+        }
+        let current = self.clock_status();
+        if current == self.last_clock_status {
+            return None;
+        }
+        self.last_clock_status = current.clone();
+        Some(Report {
+            id,
+            clock_only: true,
+            clock_status: current,
+            quiet_epoch: self.quiet.epoch,
+            ..Default::default()
+        })
     }
     pub fn manual_screensaver(&self) -> screensaver::Manual {
         self.manual_screensaver.clone()
@@ -2548,10 +2591,7 @@ impl Controller {
                 if op == wire::RESOURCE_LIMIT {
                     return Err(self.lost(wire::LIMIT_HINT));
                 }
-                if !matches!(
-                    op,
-                    wire::READY | wire::READY_PARAMS | wire::READY_PARAMS_METER
-                ) {
+                if !wire::is_ready(op) {
                     return Err(self.lost("unexpected startup reply"));
                 }
                 self.set_shared_renderer(OwnedRenderer::PaperToy(r), c.profile.clone(), id);
@@ -2880,6 +2920,8 @@ impl Controller {
                 .or(self.active.shared())
                 .and_then(OwnedRenderer::audio),
             meter_renderer: self.meter_renderer(),
+            clock_status: self.clock_status(),
+            clock_only: false,
             wallpaper_profile: self.saved.as_ref().map(|saved| saved.profile.clone()),
             wallpaper_v3: self.saved.as_ref().is_some_and(SavedProfile::is_v3),
             playlist: self.saved.as_ref().and_then(|s| s.playlist),
@@ -3066,10 +3108,15 @@ impl Controller {
                     } else {
                         None
                     };
-                    match loss
+                    let status = loss
                         .map(|text| (text, false))
-                        .or_else(|| self.idle_meter(&mut inbox))
+                        .or_else(|| self.idle_meter(&mut inbox));
+                    if status.is_none()
+                        && let Some(report) = self.idle_clock(id)
                     {
+                        emit(report);
+                    }
+                    match status {
                         Some((text, true)) => {
                             emit(self.report(id, text, true));
                             continue;
@@ -3089,5 +3136,34 @@ impl Controller {
         }
         self.stop_renderers();
         self.manual_screensaver.shutdown();
+    }
+}
+
+fn telemetry_guard<'a>(
+    quiet: &'a mut QuietWatch,
+    dir: &'a Path,
+    inbox: &'a mut Inbox,
+) -> impl FnMut() -> io::Result<()> + 'a {
+    let epoch = quiet.epoch;
+    let mut next_quiet = Instant::now();
+    move || {
+        if inbox.stop_pending(epoch) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "playback stop pending",
+            ));
+        }
+        let now = Instant::now();
+        if now >= next_quiet {
+            quiet.refresh(dir, true);
+            next_quiet = now + METER_QUIET_POLL;
+        }
+        if quiet.epoch != epoch || quiet.state.blocks_playback() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Quiet mode changed",
+            ));
+        }
+        Ok(())
     }
 }

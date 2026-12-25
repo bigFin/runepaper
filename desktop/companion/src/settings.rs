@@ -471,6 +471,7 @@ pub struct Settings {
     pub(super) meter: Option<[rune::Pixels; 4]>,
     pub(super) live_meter: crate::live_meter::Demand,
     pub(super) meter_renderer: Option<u64>,
+    pub(super) clock_status: Vec<(DisplayTarget, u16, crate::wire::ClockState)>,
     pub(super) live_meter_opt_in: bool,
     pub(super) meter_window_visible: bool,
     pub(super) meter_panel_visible: bool,
@@ -2411,6 +2412,16 @@ impl Settings {
         }
     }
     pub fn report(&mut self, r: Report) {
+        if r.clock_only {
+            if r.id == self.generation
+                && r.quiet_epoch == self.quiet_epoch
+                && !self.quiet.blocks_playback()
+                && self.playback == Playback::Running
+            {
+                self.clock_status = r.clock_status;
+            }
+            return;
+        }
         if r.manual_screensaver {
             if !r.text.is_empty() {
                 eprintln!("Papertoy: {}", r.text);
@@ -2480,6 +2491,7 @@ impl Settings {
         self.has_saved_wallpaper = r.has_saved_wallpaper;
         self.running_audio = r.running_audio;
         self.meter_renderer = r.meter_renderer;
+        self.clock_status = r.clock_status;
         if quiet_changed
             || self
                 .pending_meter
@@ -2961,7 +2973,10 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
             |s, _| {
                 s.mark_audio_edit(AudioEdit::Effects);
             },
-        )));
+        ))
+        .children(s.clock_status.iter().map(|(target, port, status)| {
+            caption(k, &clock_caption(target, *port, *status)).key(format!("clock-status:{}", target.label()))
+        })));
     if s.audio == AudioMode::Off && !s.beat_clock.enabled {
         return controls;
     }
@@ -2992,6 +3007,23 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
             section_card(k, "Shader Modulation")
                 .child(crate::audio_editor::global_modulation(s, k)),
         )
+}
+
+fn clock_caption(target: &DisplayTarget, port: u16, status: crate::wire::ClockState) -> String {
+    use crate::wire::ClockState::*;
+    let text = match status {
+        Unavailable => "Status unavailable with this PaperToy version".into(),
+        Delayed => "Beat clock status temporarily unavailable".into(),
+        Waiting => "Waiting for beat clock".into(),
+        Expired => "Beat clock expired; waiting for signal".into(),
+        Locked { bpm_centi, playing } => format!(
+            "Beat clock locked at {}.{:02} BPM{}",
+            bpm_centi / 100,
+            bpm_centi % 100,
+            if playing { "" } else { " (transport paused)" }
+        ),
+    };
+    format!("{} · UDP {port} · {text}", target.label())
 }
 
 impl Settings {

@@ -179,6 +179,8 @@ pub enum AudioRecipe {
     ScanlineSync,
     ChromaSplit,
     ZoomTwist,
+    VelvetPulse,
+    HorizonSway,
 }
 impl AudioRecipe {
     pub fn wire_id(self) -> u8 {
@@ -198,6 +200,8 @@ impl AudioRecipe {
             Self::ScanlineSync => 12,
             Self::ChromaSplit => 13,
             Self::ZoomTwist => 14,
+            Self::VelvetPulse => 15,
+            Self::HorizonSway => 16,
         }
     }
     pub fn new_recipe_strength(self) -> Option<u8> {
@@ -206,7 +210,11 @@ impl AudioRecipe {
             Self::KaleidoPulse => Some(60),
             Self::FilmGrain => Some(55),
             Self::RadialBlur => Some(60),
-            Self::VignettePulse | Self::ChromaSplit | Self::ZoomTwist => Some(70),
+            Self::VignettePulse
+            | Self::ChromaSplit
+            | Self::ZoomTwist
+            | Self::VelvetPulse
+            | Self::HorizonSway => Some(70),
             Self::ScanlineSync => Some(65),
             _ => None,
         }

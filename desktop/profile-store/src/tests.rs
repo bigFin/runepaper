@@ -2039,6 +2039,8 @@ fn round_six_beat_recipes_preserve_wire_ids_and_round_trip() {
         (AudioRecipe::ScanlineSync, 12, "scanline-sync", Some(65)),
         (AudioRecipe::ChromaSplit, 13, "chroma-split", Some(70)),
         (AudioRecipe::ZoomTwist, 14, "zoom-twist", Some(70)),
+        (AudioRecipe::VelvetPulse, 15, "velvet-pulse", Some(70)),
+        (AudioRecipe::HorizonSway, 16, "horizon-sway", Some(70)),
     ];
     let tmp = tempdir().unwrap();
     let mut prior = None;

@@ -74,7 +74,13 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   **Off** for clock-only playback: this never opens an audio device. Each
   independent wallpaper with a receiver needs a different port. Previews,
   screensavers, and exports do not open the receiver. Quiet stops it along
-  with wallpaper playback.
+  with wallpaper playback. For a running PaperToy wallpaper, **Shader & Audio**
+  shows the receiver's port and whether it is waiting, locked, or has expired.
+  A lock shows the tempo and whether the sender's transport is paused. RunePaper
+  reads this status over the existing renderer pipe; it does not open its own
+  listener. A delayed reply can hide stale status without stopping the wallpaper.
+  Older PaperToy builds still work with the recipes they support but may not
+  report clock status.
 - **Video Export Studio:** Under **Experimental**, open **Export Video
   (WAV → MP4)** to render Local or Community GLSL, 3D Pipes, MilkDrop, or
   PaperX (XScreenSaver). Export a Saved Scene without applying it, and pick
@@ -82,7 +88,7 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   still exports if its original library file is gone. Choose a resolution,
   30 or 60 fps, a silent duration or WAV file, and an optional animated
   watermark. PaperX exports silent video only. GLSL supports background image
-  compositing and can use one of 14 beat recipes and 9 visual styles from the
+  compositing and can use one of 16 beat recipes and 9 visual styles from the
   WAV even when wallpaper Audio Source is Off. Leave clip length blank for
   the full WAV or enter a maximum in seconds. Export requires optional
   `ffmpeg` on `PATH` (or `--ffmpeg PATH`), does not capture audio or interrupt

@@ -13,7 +13,7 @@ pub const MODES: [(&str, AudioMode); 4] = [
     ("Microphone", AudioMode::Microphone),
     ("System + Microphone", AudioMode::SystemAndMicrophone),
 ];
-pub const RECIPES: [(&str, AudioRecipe); 15] = [
+pub const RECIPES: [(&str, AudioRecipe); 17] = [
     ("Shader only", AudioRecipe::ShaderOnly),
     ("Soft Glow", AudioRecipe::SoftGlow),
     ("Pulse Zoom", AudioRecipe::PulseZoom),
@@ -29,6 +29,8 @@ pub const RECIPES: [(&str, AudioRecipe); 15] = [
     ("Scanline Sync", AudioRecipe::ScanlineSync),
     ("Chroma Split", AudioRecipe::ChromaSplit),
     ("Zoom Twist", AudioRecipe::ZoomTwist),
+    ("Velvet Pulse", AudioRecipe::VelvetPulse),
+    ("Horizon Sway", AudioRecipe::HorizonSway),
 ];
 pub const VISUAL_STYLES: [(&str, AudioVisualStyle); 9] = [
     ("Blend", AudioVisualStyle::Blend),

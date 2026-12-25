@@ -10,6 +10,7 @@ import runpy
 import signal
 import socket
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -70,7 +71,7 @@ def clock_recipe(d, title):
     raise AssertionError(f'Beat recipe not rendered: {title}')
 
 
-def round_six_clock(d, profile, children, expect_children):
+def round_six_clock(d, profile, children, expect_children, owner):
     # Require an isolated network namespace for the fixed default port.
     require([name for _, name in socket.if_nameindex()] == ['lo'], 'run the clock gate in private loopback')
     earlier = expect_children(A, B)
@@ -91,16 +92,85 @@ def round_six_clock(d, profile, children, expect_children):
             and children()[B] == earlier[B], 'clock-only Apply opened capture or touched its peer')
     receipt(d, 'clock-only applied with default loopback socket', pid=first, port=41920, peer=earlier[B])
     F['pixels'](d, 'clock-no-signal-is-neutral', A, GREEN, corners_only=True)
+
+    rect = F['window'](d, owner)['rect']
+    status_crop = (rect['x'] + 365, rect['y'] + 80, rect['width'] - 375, rect['height'] - 120)
+
+    def clock_words(label):
+        return ' '.join(w['text'] for line in F['read_ui'](d, label, enlarge=True, crop=status_crop) for w in line)
+
+    def clock_status(label, phrase, *, sender=None, beat=b''):
+        def visible():
+            if sender is not None:
+                sender.sendto(beat, ('127.0.0.1', 41920))
+            words = clock_words(label)
+            return words if phrase.casefold() in words.casefold() else None
+        return until('visible ' + phrase, visible)
+
+    if d.args.managed_clock_status:
+        # Selecting a recipe can leave the status just above the visible fold.
+        P['scroll_details'](d, -40)
+        time.sleep(.45)  # Let the canvas finish scrolling before looking for the row.
+        for _ in range(8):
+            if 'waiting for beat clock' in clock_words('find-managed-clock-status').casefold():
+                break
+            P['scroll_details'](d, 4)
+            time.sleep(.45)
+        clock_status('managed-clock-waiting', 'Waiting for beat clock')
+        require(not udp_owner(owner, 41920), 'Settings opened a second clock listener')
+        before_status = profile.read_bytes()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        # Keep a clock source advancing while slow software-rendered frames
+        # are sampled; resetting to one fixed beat on every screenshot can
+        # keep the visual effect between impacts for the entire probe.
+        stop_packets = threading.Event()
+        began = time.monotonic()
+
+        def pulse_packets():
+            while not stop_packets.is_set():
+                beat = 64 + 2 * (time.monotonic() - began)
+                sender.sendto(f'PAPERBEAT/1 120 {beat:.5f} 4 1 0 runepaper-test'.encode(),
+                              ('127.0.0.1', 41920))
+                stop_packets.wait(.035)
+
         def painted_beat():
-            sender.sendto(b'PAPERBEAT/1 120 64 4 1 0 runepaper-test', ('127.0.0.1', 41920))
             w, h, rgb, ppm = F['frame'](d, A)
             corners = [rgb[(y*w+x)*3+1] for x, y in [(2, 2), (w-3, h-3)]]
             if all(10 < g < 250 for g in corners):
                 (d.logs / 'clock-signal-pixels.ppm').write_bytes(ppm)
                 return corners
-        receipt(d, 'PAPERBEAT packet visibly dimmed the vignette corners', green=until('beat-clock pixels', painted_beat))
+        packets = threading.Thread(target=pulse_packets)
+        packets.start()
+        try:
+            if d.args.managed_clock_status:
+                clock_status('managed-clock-locked', 'Beat clock locked at')
+            receipt(d, 'PAPERBEAT packet visibly dimmed the vignette corners',
+                    green=until('beat-clock pixels', painted_beat, timeout=20))
+        finally:
+            stop_packets.set()
+            packets.join()
     F['pixels'](d, 'clock-expired-is-neutral', A, GREEN, corners_only=True)
+    if d.args.managed_clock_status:
+        clock_status('managed-clock-expired', 'Beat clock expired')
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            clock_status('managed-clock-relock-paused', 'transport paused', sender=sender,
+                         beat=b'PAPERBEAT/1 128.25 64.25 4 0 0 runepaper-test')
+        require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before_status,
+                'clock status updates restarted playback or changed launcher bytes')
+        receipt(d, 'managed clock showed waiting, lock, expiry and paused relock', port=41920, pid=first)
+        os.kill(first, signal.SIGSTOP)
+        try:
+            clock_status('managed-clock-delayed', 'temporarily unavailable')
+            require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before_status,
+                    'a delayed telemetry reply stopped playback or rewrote the launcher')
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(first, signal.SIGCONT)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            clock_status('managed-clock-recovered', 'Beat clock locked at', sender=sender,
+                         beat=b'PAPERBEAT/1 130 64.25 4 1 0 runepaper-test')
+        require(children() == {A: first, B: earlier[B]}, 'late clock reply restarted a renderer')
+        receipt(d, 'delayed clock telemetry recovered without replacing either renderer', pid=first, peer=earlier[B])
 
     before = profile.read_bytes()
     # The last argument is a per-launch staging filename, not a renderer setting.
@@ -143,6 +213,8 @@ def round_six_clock(d, profile, children, expect_children):
     until('alternate port saved', lambda: profile.read_bytes() != before)
     expect_children(A, B)
     require(children()[A] == first, 'starting the second clock touched the first monitor')
+    if d.args.managed_clock_status:
+        require(not any(udp_owner(owner, port) for port in (41920, 41921)), 'Settings bound a clock port')
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         for port in (41920, 41921):
             sender.sendto(b'PAPERBEAT/1 120 64.25 4 1 0 runepaper-test', ('127.0.0.1', port))
@@ -157,6 +229,20 @@ def round_six_clock(d, profile, children, expect_children):
     push(d, 'restore-beat-clock', 'Resume wallpaper')
     resumed = expect_children(A, B)
     until('Resume restored both clocks', lambda: udp_owner(resumed[A], 41920) and udp_owner(resumed[B], 41921))
+    if d.args.managed_clock_status:
+        last = profile.read_bytes()
+        push(d, 'clock-app-settings', 'App Settings')
+        push(d, 'quiet-clock-on', 'Turn on Quiet mode')
+        expect_children()
+        until('Quiet reaped both clock renderers', lambda: not any(Path(f'/proc/{pid}').exists()
+                                                                  for pid in resumed.values()))
+        for port in (41920, 41921):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(('127.0.0.1', port))
+        push(d, 'quiet-clock-off', 'Turn off Quiet mode')
+        P['S']['status'](d, 'clock-quiet-off-message', 'will not restart automatically')
+        require(not children() and profile.read_bytes() == last, 'Quiet-off restarted or rewrote clock playback')
+        receipt(d, 'Quiet released both managed clock renderers without auto-resume')
 
 
 def monitor(d, output, *, crop=None):
@@ -194,6 +280,8 @@ def test(d, stack):
     require(outputs[A]['width'] > outputs[A]['height'] and outputs[B]['width'] < outputs[B]['height'], str(outputs))
     receipt(d, 'landscape and portrait outputs', outputs=outputs)
     extra = F['renderer_env'](d)
+    if d.args.managed_clock_status:
+        extra['LP_NUM_THREADS'] = '2'
     if d.args.vulkan_icd:
         extra['VK_DRIVER_FILES'] = str(d.args.vulkan_icd)
     library = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
@@ -291,7 +379,7 @@ def test(d, stack):
             receipt(d, 'both monitors restored', quiet=quiet, children=resumed)
 
         if d.args.round6_clock:
-            round_six_clock(d, profile, children, expect_children)
+            round_six_clock(d, profile, children, expect_children, owner)
 
         push(d, 'quit', 'Quit Papertoy Desktop')
         quit_status = app.wait(timeout=8)
@@ -308,8 +396,10 @@ def main():
                             required=option in ('package', 'renderer'))
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--round6-clock', action='store_true')
+    parser.add_argument('--managed-clock-status', action='store_true')
     parser.set_defaults(with_tray=False)
     args = parser.parse_args()
+    args.round6_clock |= args.managed_clock_status
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=False)
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot claim fixture descendants')

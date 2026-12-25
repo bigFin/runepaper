@@ -25,6 +25,44 @@ pub const READY_PARAMS_METER: u8 = 0x86;
 const METER_ACK: u8 = 0x87;
 const METER_DATA: u8 = 0x88;
 const METER_UNAVAILABLE: u8 = 0x89;
+pub const READY_CAPS: u8 = 0x8a;
+const CLOCK_STATUS: u8 = 0x8b;
+
+pub fn is_ready(op: u8) -> bool {
+    matches!(op, READY | READY_PARAMS | READY_PARAMS_METER | READY_CAPS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockState {
+    Unavailable,
+    Delayed,
+    Waiting,
+    Locked { bpm_centi: u32, playing: bool },
+    Expired,
+}
+
+impl ClockState {
+    fn decode(bytes: [u8; 17], port: u16, previous: Self) -> io::Result<Self> {
+        let returned_port = u16::from_le_bytes(bytes[15..17].try_into().unwrap());
+        let bpm_centi = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        let phase = u16::from_le_bytes(bytes[13..15].try_into().unwrap());
+        let state = match bytes[0] {
+            1 if bytes[1..15] == [0; 14] => match previous {
+                Self::Locked { .. } | Self::Expired => Self::Expired,
+                _ => Self::Waiting,
+            },
+            3 | 7 if (2000..=30000).contains(&bpm_centi) && phase < 1000 => Self::Locked {
+                bpm_centi,
+                playing: bytes[0] == 7,
+            },
+            _ => return Err(io::Error::other("invalid beat clock telemetry")),
+        };
+        if returned_port != port {
+            return Err(io::Error::other("beat clock telemetry has the wrong port"));
+        }
+        Ok(state)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MeterOp {
@@ -39,6 +77,20 @@ pub enum MeterReply {
     Data([u8; 8]),
     Unavailable,
     OutputLost,
+}
+
+#[derive(PartialEq, Eq)]
+enum ClockDrain {
+    Idle,
+    Pending,
+    OutputLost,
+}
+
+struct PendingClock {
+    id: u64,
+    since: Instant,
+    bytes: [u8; 33],
+    read: usize,
 }
 pub const OP_SET_PARAMS: u8 = 0x04;
 pub const OP_APPLY_WITH_PARAMS: u8 = 0x05;
@@ -279,6 +331,9 @@ impl OwnedRenderer {
 pub struct Renderer {
     pub supports_params: bool,
     pub supports_meter: bool,
+    pub supports_clock: bool,
+    clock_state: ClockState,
+    pending_clock: Option<PendingClock>,
     meter_identity: u64,
     meter_id: u64,
     meter_broken: bool,
@@ -450,6 +505,8 @@ pub(super) fn append_audio_effect_args(
         AudioRecipe::ScanlineSync => Some("scanline-sync"),
         AudioRecipe::ChromaSplit => Some("chroma-split"),
         AudioRecipe::ZoomTwist => Some("zoom-twist"),
+        AudioRecipe::VelvetPulse => Some("velvet-pulse"),
+        AudioRecipe::HorizonSway => Some("horizon-sway"),
     };
     if let Some(recipe_id) = recipe_id {
         args.extend(["--audio-recipe".into(), recipe_id.into()]);
@@ -524,6 +581,7 @@ impl Renderer {
             .env("PAPERTOY_MANAGED", "1")
             .env("PAPERTOY_MANAGED_PARAMS", "1")
             .env("PAPERTOY_MANAGED_METER", "1")
+            .env("PAPERTOY_MANAGED_BEAT_CLOCK", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -558,6 +616,9 @@ impl Renderer {
         let mut r = Self {
             supports_params: false,
             supports_meter: false,
+            supports_clock: false,
+            clock_state: ClockState::Unavailable,
+            pending_clock: None,
             meter_identity: 0,
             meter_id: METER_NAMESPACE - 1,
             meter_broken: false,
@@ -609,8 +670,13 @@ impl Renderer {
                     io::Error::other(format!("{e}. {reason}"))
                 }
             })?;
-        r.supports_params = matches!(op, READY_PARAMS | READY_PARAMS_METER);
-        r.supports_meter = op == READY_PARAMS_METER;
+        if op != READY_CAPS {
+            r.supports_params = matches!(op, READY_PARAMS | READY_PARAMS_METER);
+            r.supports_meter = op == READY_PARAMS_METER;
+        }
+        if r.supports_clock {
+            r.clock_state = ClockState::Waiting;
+        }
         if r.supports_meter {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             r.meter_identity = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -620,6 +686,127 @@ impl Renderer {
     pub fn meter_identity(&self) -> Option<u64> {
         (self.supports_meter && self.audio == AudioMode::SystemPlayback)
             .then_some(self.meter_identity)
+    }
+
+    pub fn clock_report(&self) -> ClockState {
+        if self
+            .pending_clock
+            .as_ref()
+            .is_some_and(|q| q.since.elapsed() > Duration::from_secs(2))
+        {
+            ClockState::Delayed
+        } else {
+            self.clock_state
+        }
+    }
+
+    pub fn clock_pending(&self) -> bool {
+        self.pending_clock.is_some()
+    }
+
+    pub fn queue_clock(&mut self) -> io::Result<()> {
+        if !self.supports_clock
+            || !self.beat_clock.enabled
+            || self.clock_pending()
+            || self.meter_broken
+        {
+            return Ok(());
+        }
+        let Some(tx) = self.tx.as_mut() else {
+            return Ok(());
+        };
+        let id = self
+            .meter_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("telemetry IDs exhausted"))?;
+        // This single header is less than PIPE_BUF: a nonblocking pipe accepts
+        // it in full or writes nothing. Never block a wallpaper on observation.
+        match tx.write(&header(self.version, 0x09, id, 0)) {
+            Ok(16) => {
+                self.meter_id = id;
+                self.pending_clock = Some(PendingClock {
+                    id,
+                    since: Instant::now(),
+                    bytes: [0; 33],
+                    read: 0,
+                });
+                Ok(())
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other("incomplete beat clock query")),
+        }
+    }
+
+    fn drain_clock(&mut self) -> io::Result<ClockDrain> {
+        let Some(q) = self.pending_clock.as_mut() else {
+            return Ok(ClockDrain::Idle);
+        };
+        loop {
+            let end = if q.read < 16 { 16 } else { q.bytes.len() };
+            match self.rx.read(&mut q.bytes[q.read..end]) {
+                Ok(0) => return Err(io::Error::other("renderer closed control pipe")),
+                Ok(n) => q.read += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(ClockDrain::Pending);
+                }
+                Err(e) => return Err(e),
+            }
+            if q.read == 16 {
+                if q.bytes[..16] == header(self.version, loss(self.version), 0, 0) {
+                    self.pending_clock = None;
+                    return Ok(ClockDrain::OutputLost);
+                }
+                if q.bytes[..16] != header(self.version, CLOCK_STATUS, q.id, 17) {
+                    return Err(io::Error::other("invalid or stale beat clock reply"));
+                }
+            }
+            if q.read == q.bytes.len() {
+                let data = q.bytes[16..].try_into().unwrap();
+                self.pending_clock = None;
+                self.clock_state =
+                    ClockState::decode(data, self.beat_clock.port, self.clock_state)?;
+                return Ok(ClockDrain::Idle);
+            }
+        }
+    }
+
+    fn finish_clock(
+        &mut self,
+        deadline: Instant,
+        guard: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if !self.clock_pending() {
+            return Ok(false);
+        }
+        let mut lost = false;
+        let stop = self.stop.clone();
+        let pipe = (self.rx.as_raw_fd(), libc::POLLIN);
+        transfer(deadline, &stop, guard, 1, pipe, |_| {
+            match self.drain_clock()? {
+                ClockDrain::Pending => Err(io::ErrorKind::WouldBlock.into()),
+                end => {
+                    lost = end == ClockDrain::OutputLost;
+                    Ok(1)
+                }
+            }
+        })?;
+        if lost {
+            self.wait_absent(guard)?;
+        }
+        Ok(lost)
     }
     pub fn detail(&self) -> String {
         String::from_utf8_lossy(&self.log.lock().unwrap())
@@ -657,7 +844,22 @@ impl Renderer {
                 OUTPUT_LOST
             });
         }
-        if h[3] == WAITING
+        if id == 0 && h == header(self.version, READY_CAPS, 0, 4) {
+            let mut caps = [0; 4];
+            transfer(
+                deadline,
+                &self.stop,
+                quiet_current,
+                caps.len(),
+                (self.rx.as_raw_fd(), libc::POLLIN),
+                |n| self.rx.read(&mut caps[n..]),
+            )?;
+            let caps = u32::from_le_bytes(caps);
+            self.supports_params = caps & 1 != 0;
+            self.supports_meter = caps & 2 != 0;
+            self.supports_clock = caps & 4 != 0;
+        } else if h[3] == READY_CAPS
+            || h[3] == WAITING
             || h[3] == loss(self.version)
             || h[3] == OUTPUT_LOST
             || h != header(self.version, h[3], id, 0)
@@ -699,6 +901,9 @@ impl Renderer {
         };
         if id == 0 || id >= METER_NAMESPACE || !valid || self.meter_broken {
             return Err(io::Error::other("invalid renderer request"));
+        }
+        if self.finish_clock(deadline, quiet_current)? {
+            return Ok(OUTPUT_LOST);
         }
         for part in [&header(self.version, op, id, bytes.len() as u32)[..], bytes] {
             if let Err(e) = transfer(
@@ -744,6 +949,11 @@ impl Renderer {
             }
         };
         let mut sent = false;
+        // Only a synchronous Disable ahead of a playback transaction should
+        // encounter an outstanding clock query; idle meter pulls wait.
+        if self.finish_clock(Instant::now() + TIMEOUT, &mut guard)? {
+            return Ok(MeterReply::OutputLost);
+        }
         let result = self.meter_exchange(
             op,
             id,
@@ -899,6 +1109,19 @@ impl Renderer {
         // Sample exit before reading, but give the child's still-buffered
         // terminal record precedence. Zig sends each header in one atomic write.
         let alive = self.check_alive();
+        if self.clock_pending() {
+            match self.drain_clock() {
+                Ok(ClockDrain::Pending) => return alive.map(|()| false),
+                Ok(ClockDrain::OutputLost) => {
+                    return self.wait_absent(quiet_current).map(|()| true);
+                }
+                Ok(ClockDrain::Idle) => (),
+                Err(e) => {
+                    self.meter_broken = true;
+                    return Err(e);
+                }
+            }
+        }
         let mut b = [0; 16];
         let result = match self.rx.read(&mut b) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => alive.map(|()| false),
@@ -1017,20 +1240,21 @@ mod tests {
                 r#"{python}
 import os, struct, sys, time
 assert os.environ['PAPERTOY_MANAGED_PARAMS'] == os.environ['PAPERTOY_MANAGED_METER'] == '1'
+assert os.environ['PAPERTOY_MANAGED_BEAT_CLOCK'] == '1'
 version = {version}
 def record(op, id, body=b'', ver=version):
     return struct.pack('>2sBBQI', b'PT', ver, op, id, len(body)) + body
 def send(op, id, body=b'', ver=version):
     os.write(1, record(op, id, body, ver))
-send({ready}, 0)
+send({ready}, 0, struct.pack('<I', 7) if {ready} == 0x8a else b'')
 while h := sys.stdin.buffer.read(16):
     _, ver, op, id, n = struct.unpack('>2sBBQI', h)
     assert ver == version
     body = sys.stdin.buffer.read(n)
     with open({log:?}, 'a') as f:
         print(op, id, len(body), file=f)
-    if op in (6, 7, 8):
-        assert {ready} == 0x86 and not body
+    if op in (6, 7, 8, 9):
+        assert {ready} in (0x86, 0x8a) and not body
         {reply}
     else:
         send({{1: 0x81, 2: 0x82, 3: 0x83, 4: 0x85, 5: 0x81}}[op], id)
@@ -1061,6 +1285,10 @@ while h := sys.stdin.buffer.read(16):
                 brightness: 100,
                 audio: store::AudioSettings {
                     mode: AudioMode::SystemPlayback,
+                    beat_clock: store::BeatClockSettings {
+                        enabled: ready == READY_CAPS,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             },
@@ -1080,6 +1308,107 @@ while h := sys.stdin.buffer.read(16):
     const METER_OK: &str = "send(0x88, id, bytes(range(8))) if op == 7 else send(0x87, id)";
     fn pull(r: &mut Renderer, op: MeterOp) -> io::Result<MeterReply> {
         r.meter(op, &mut || Ok(()))
+    }
+
+    #[test]
+    fn negotiated_clock_handles_lock_expiry_relock_and_separate_transaction_ids() {
+        for version in [1, 2] {
+            let (_root, mut renderer, op) = meter_peer(
+                version,
+                READY_CAPS,
+                "send(0x87, id) if op == 6 else send(0x8b, id, struct.pack('<BIIIHH', 7 if id % 2 else 1, 12450 if id % 2 else 0, 0, 0, 0, 41920))",
+            );
+            assert_eq!(op, READY_CAPS);
+            assert!(renderer.supports_params && renderer.supports_meter && renderer.supports_clock);
+            assert_eq!(renderer.clock_state, ClockState::Waiting);
+            assert_eq!(
+                pull(&mut renderer, MeterOp::Enable).unwrap(),
+                MeterReply::Ack
+            );
+            assert_eq!(
+                renderer
+                    .request(1, 1, b"candidate", &mut || Ok(()))
+                    .unwrap(),
+                SWAPPED
+            );
+            for expected in [
+                ClockState::Locked {
+                    bpm_centi: 12450,
+                    playing: true,
+                },
+                ClockState::Expired,
+                ClockState::Locked {
+                    bpm_centi: 12450,
+                    playing: true,
+                },
+            ] {
+                renderer.queue_clock().unwrap();
+                assert!(
+                    !renderer
+                        .finish_clock(Instant::now() + TIMEOUT, &mut || Ok(()))
+                        .unwrap()
+                );
+                assert_eq!(renderer.clock_report(), expected);
+            }
+            assert_eq!(
+                renderer.request(3, 1, &[], &mut || Ok(())).unwrap(),
+                ROLLED_BACK
+            );
+        }
+        for malformed in [
+            "send(0x8b, id, bytes(16))",
+            "send(0x8b, id + 1, bytes(17))",
+            "send(0x8b, id, struct.pack('<BIIIHH', 1, 0, 0, 0, 0, 41921))",
+        ] {
+            let (_root, mut renderer, _) = meter_peer(1, READY_CAPS, malformed);
+            renderer.queue_clock().unwrap();
+            assert!(renderer.request(1, 1, b"test", &mut || Ok(())).is_err());
+        }
+        let (root, mut renderer, _) = meter_peer(1, READY_PARAMS_METER, METER_OK);
+        renderer.queue_clock().unwrap();
+        assert!(!renderer.clock_pending());
+        assert!(!root.path().join("requests").exists());
+    }
+
+    #[test]
+    fn slow_split_clock_reply_does_not_stop_renderer_or_alias_apply() {
+        let (root, mut r, _) = meter_peer(
+            1,
+            READY_CAPS,
+            "os.write(1, record(0x8b, id, struct.pack('<BIIIHH', 7, 12450, 1, 1, 0, 41920))[:12]); time.sleep(0.45); os.write(1, record(0x8b, id, struct.pack('<BIIIHH', 7, 12450, 1, 1, 0, 41920))[12:])",
+        );
+        r.queue_clock().unwrap();
+        let until = Instant::now() + TIMEOUT;
+        while !root.path().join("requests").exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // An ordinary observation must return promptly even without a full
+        // status frame. The next transaction drains this specific reply first.
+        assert!(!r.poll_output_lost(&mut || Ok(())).unwrap());
+        r.pending_clock.as_mut().unwrap().since = Instant::now() - Duration::from_secs(3);
+        assert_eq!(r.clock_report(), ClockState::Delayed);
+        r.queue_clock().unwrap();
+        assert_eq!(
+            r.request(1, 3, b"candidate", &mut || Ok(())).unwrap(),
+            SWAPPED
+        );
+        assert_eq!(r.request(2, 3, b"", &mut || Ok(())).unwrap(), FINALIZED);
+        assert_eq!(
+            r.clock_report(),
+            ClockState::Locked {
+                bpm_centi: 12450,
+                playing: true
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("requests"))
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("9 "))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1270,6 +1599,8 @@ while h := sys.stdin.buffer.read(16):
             ScanlineSync,
             ChromaSplit,
             ZoomTwist,
+            VelvetPulse,
+            HorizonSway,
         ]
         .into_iter()
         .enumerate()
@@ -1369,6 +1700,8 @@ while h := sys.stdin.buffer.read(16):
                 (AudioRecipe::ScanlineSync, "scanline-sync"),
                 (AudioRecipe::ChromaSplit, "chroma-split"),
                 (AudioRecipe::ZoomTwist, "zoom-twist"),
+                (AudioRecipe::VelvetPulse, "velvet-pulse"),
+                (AudioRecipe::HorizonSway, "horizon-sway"),
             ] {
                 for (visual_style, style_id) in [
                     (AudioVisualStyle::Pulse, "pulse"),

@@ -790,7 +790,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hashes.len(), 540);
+        assert_eq!(hashes.len(), 612);
     }
 
     #[test]

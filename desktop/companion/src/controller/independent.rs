@@ -451,9 +451,7 @@ impl Controller {
                 }
                 .map_err(|e| e.to_string())?;
                 match status {
-                    wire::READY | wire::READY_PARAMS | wire::READY_PARAMS_METER => {
-                        Some(OwnedRenderer::PaperToy(r))
-                    }
+                    op if wire::is_ready(op) => Some(OwnedRenderer::PaperToy(r)),
                     wire::WAITING | wire::OUTPUT_LOST => None,
                     wire::RESOURCE_LIMIT => return Err(wire::LIMIT_HINT.into()),
                     _ => return Err(format!("Unexpected startup reply: {status:#x}")),
