@@ -6,10 +6,10 @@ import contextlib
 import ctypes
 import hashlib
 import json
-import os
 from pathlib import Path
 import runpy
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -64,6 +64,11 @@ def preset_sources(args):
 
 
 def confirm_drop(d, owner, file, revision, label, preset=None, deck_b=None, sources=None, *, engine_bin=None):
+    def saved_revision():
+        with contextlib.suppress(FileNotFoundError):
+            return tomllib.loads(file.read_text())['revision'] == revision
+    until(f'confirmed profile revision {revision}', saved_revision)
+
     def selected_child():
         child = child_of(owner, engine_bin or d.args.drop, '--status-fd')
         if child and preset_sources(child[2]) == (sources or {}):
@@ -72,10 +77,6 @@ def confirm_drop(d, owner, file, revision, label, preset=None, deck_b=None, sour
     require(args[args.index('--output') + 1] == F['PEER'] and
             not {'--audio', '--audio-source', '--test-beat', '--export-still-png'}.intersection(args),
             f'wrong live flags: {args}')
-    def saved_revision():
-        with contextlib.suppress(FileNotFoundError):
-            return tomllib.loads(file.read_text())['revision'] == revision
-    until(f'confirmed profile revision {revision}', saved_revision)
     S['status'](d, label + '-confirmed', 'Confirmed MilkDrop')
     raw = file.read_bytes()
     cfg = tomllib.loads(raw.decode())
@@ -119,6 +120,74 @@ def choose_deck_b(d, label, value):
     receipt(d, label, control=f'Deck B: {value}', click=point)
     if scrolled:
         package['scroll_details'](d, -scrolled, sidebar=True)
+
+
+def cycle_wallpaper(d, cli, extra):
+    profile = d.root / 'drop-cycle-profile'
+    saved = profile / 'launcher.toml'
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    profile.mkdir(mode=0o700)
+    saved.write_text(f'version = 2\nrevision = 1\n[last_confirmed]\nselected_output = "{F["PEER"]}"\n'
+                     '[last_confirmed.engine]\nkind = "drop"\n'
+                     f'[last_confirmed.engine.settings.beat_clock]\nenabled = false\nport = {port}\n')
+    saved.chmod(0o600)
+    with d.process('drop-cycle', cli, '--drop-renderer', d.args.drop, '--output', F['PEER'],
+                   '--profile-dir', profile, extra=extra, service=False) as owner:
+        settings_window(d, owner)
+        def child():
+            return child_of(owner.pid, d.args.drop, '--status-fd')
+
+        log = d.logs / 'drop-cycle.log'
+        push(d, 'drop-cycle-apply-legacy-duration', 'Apply wallpaper')
+        initial = confirm_drop(d, owner.pid, saved, 2, 'drop-cycle-legacy-duration')
+        argv = child()[2]
+        require('--preset-duration' in argv and '--beat-clock' not in argv, str(argv))
+
+        def switched(since):
+            trace = log.read_bytes()[since:]
+            require(b'preset_switch_failed' not in trace, trace.decode(errors='replace'))
+            _, _, after_start = trace.partition(b'info: deck A: 01-everforest-pulse.milk\n')
+            return b'info: deck A: 02-neon-vortex.milk\n' in after_start
+
+        push(d, 'drop-cycle-seconds', 'Every N seconds')
+        pipes['type_field_below'](d, 'drop-cycle-seconds-value', 'Cycle seconds', '5', offset=34)
+        offset = log.stat().st_size
+        push(d, 'drop-cycle-apply-seconds', 'Apply wallpaper')
+        pid = confirm_drop(d, owner.pid, saved, 3, 'drop-cycle-seconds')
+        argv = child()[2]
+        require(pid != initial and gone(initial), 'legacy renderer survived the cycle mode change')
+        require('--preset-duration' not in argv and argv[argv.index('--cycle-seconds') + 1] == '5', str(argv))
+        require(tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']['cycle'] == {'seconds': 5},
+                'seconds cycling was not saved')
+        until('PaperDrop seconds rotation', lambda: switched(offset))
+
+        push(d, 'drop-cycle-bars', 'Every N bars')
+        pipes['type_field_below'](d, 'drop-cycle-bars-value', 'Cycle bars', '1', offset=34)
+        offset = log.stat().st_size
+        push(d, 'drop-cycle-apply-bars', 'Apply wallpaper')
+        bars_pid = confirm_drop(d, owner.pid, saved, 4, 'drop-cycle-bars')
+        argv = child()[2]
+        require(bars_pid != pid and gone(pid), 'changing cycle modes leaked the previous renderer')
+        require(not {'--preset-duration', '--cycle-seconds'} & set(argv) and
+                argv[argv.index('--cycle-bars') + 1] == '1', str(argv))
+        require(argv[argv.index('--beat-clock') + 1] == str(port), str(argv))
+        require(not switched(offset), 'PaperDrop switched without a transport clock')
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            start = time.monotonic()
+
+            def advance():
+                beat = (time.monotonic() - start) * 4
+                sender.sendto(f'PAPERBEAT/1 240 {beat:.3f} 4 1 {time.monotonic_ns()} runepaper'.encode(),
+                              ('127.0.0.1', port))
+                return switched(offset)
+
+            until('PaperDrop bar rotation on a private transport clock', advance)
+        push(d, 'drop-cycle-quit', 'Quit Papertoy Desktop')
+        require(owner.wait(timeout=8) == 0 and gone(bars_pid), 'cycling renderer survived Quit')
+        receipt(d, 'PaperDrop rotated Deck A in both modes and reaped both children', seconds=pid, bars=bars_pid)
+        return [owner.pid, initial, pid, bars_pid]
 
 
 def browse_and_mashup(d, cli, extra, bare):
@@ -179,8 +248,10 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'open-starter-browser', 'MilkDrop')
         preview('all-starters', 0, {})
         pipes['preview_animation'](d, 'drop-live-settings-frames')
-        require(sum(row['argv'] == ['--list-bundled-presets'] for row in entries()) == 1,
-                'Settings did not discover the bundled catalog once')
+        probes = [row['argv'] for row in entries() if row['argv'][0].startswith('--list-bundled-presets')]
+        require(probes in ([['--list-bundled-presets-json']],
+                           [['--list-bundled-presets-json'], ['--list-bundled-presets']]),
+                f'Settings did not discover the bundled catalog once: {probes}')
         package['scroll_details'](d, 12)
         S['status'](d, 'milkdrop-all-displays-control', 'All Displays')
         S['status'](d, 'milkdrop-per-monitor-control', 'Per Monitor')
@@ -189,10 +260,14 @@ def browse_and_mashup(d, cli, extra, bare):
         pipes['preview_animation'](d, 'drop-preview-visible-again')
 
         push(d, 'choose-starter-deck-b', 'Starter')
+        if probes == [['--list-bundled-presets-json']]:
+            push(d, 'filter-geometric-starters', 'Geometric')
         since = len(entries())
         push(d, 'pick-kaleido-lotus-deck-b', 'Kaleido Lotus')
         deck_b = {'--deck-b-bundled': lotus}
         preview('deck-b-only', since, deck_b)
+        if probes == [['--list-bundled-presets-json']]:
+            push(d, 'clear-starter-mood-filter', 'All moods')
 
         push(d, 'open-deck-a-starters', 'Pick Starter')
         since = len(entries())
@@ -322,7 +397,7 @@ def stalled_quit(d, cli, extra, bare):
     stub.write_text(f'#!{sys.executable}\n'
                     'import os, pathlib, signal, sys\n'
                     'args = sys.argv[1:]\n'
-                    'if args == ["--list-bundled-presets"]: sys.exit(2)\n'  # Older CLI behavior.
+                    'if args[0].startswith("--list-bundled-presets"): sys.exit(2)\n'  # Older CLI behavior.
                     'if "--preview-live" in args:\n' + reject_live +
                     'if "--status-fd" in args: args += ["--fps", "15"]\n'
                     f'if "--status-fd" in args:\n'
@@ -528,6 +603,8 @@ def exercise(d, stack):
     bare = F['pixels'](d, 'bare', F['PEER'])
     stopped = []
     with A['watch'](d, 'drop-silent', silent=True):
+        if d.args.r7:
+            stopped.extend(cycle_wallpaper(d, cli, extra))
         still = d.logs / 'external-preview.png'
         still_env = {**d.env, **extra}
         still_env.pop('WAYLAND_DISPLAY')
@@ -637,6 +714,7 @@ def main():
                        required=key in ('package', 'drop', 'renderer'))
     p.add_argument('--evidence', type=Path, required=True)
     p.add_argument('--older-drop', type=lambda value: Path(value).resolve(strict=True))
+    p.add_argument('--r7', action='store_true', help='exercise PaperDrop 9791650 cycling')
     args = p.parse_args()
     args.with_tray = False
     logs = args.evidence.resolve()

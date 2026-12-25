@@ -227,6 +227,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 hack,
                 fps,
                 render_scale,
+                transition_ms,
                 rotation,
                 category,
                 excluded_hacks,
@@ -258,9 +259,13 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                     text(&mut h, id);
                 }
             }
+            if *transition_ms != 0 {
+                h.update(b"paperx transition ms\0");
+                h.update(&transition_ms.to_le_bytes());
+            }
         }
         Engine::Drop { settings } => {
-            use papertoy_profile_store::{AudioMode, DropPreset, DropSettings};
+            use papertoy_profile_store::{AudioMode, DropCycle, DropPreset, DropSettings};
             let DropSettings {
                 preset,
                 deck_b,
@@ -272,6 +277,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 saturation,
                 brightness,
                 preset_duration,
+                cycle,
                 beat_sensitivity,
                 audio,
                 bloom,
@@ -359,6 +365,11 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 h.update(&[beat_clock.enabled as u8]);
                 h.update(&beat_clock.port.to_le_bytes());
             }
+            if let DropCycle::Seconds(n) | DropCycle::Bars(n) = cycle {
+                h.update(b"drop cycle\0");
+                h.update(&[u8::from(matches!(cycle, DropCycle::Bars(_)))]);
+                h.update(&n.to_le_bytes());
+            }
         }
         Engine::Pipes {
             theme,
@@ -372,6 +383,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             finish,
             wireframe,
             glow,
+            pulse,
             audio,
             beat_clock,
         } => {
@@ -390,12 +402,17 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                     PipesTheme::Amber => 9,
                     PipesTheme::Vapor => 10,
                     PipesTheme::Aurora => 11,
+                    PipesTheme::Catppuccin => 12,
+                    PipesTheme::Gruvbox => 13,
+                    PipesTheme::Dracula => 14,
+                    PipesTheme::Rosepine => 15,
                 },
                 match joints {
                     PipesJoints::Classic => 0,
                     PipesJoints::Mixed => 1,
                     PipesJoints::Teapot => 2,
                     PipesJoints::Crystal => 3,
+                    PipesJoints::Gear => 4,
                 },
                 seed.is_some() as u8,
             ]);
@@ -445,6 +462,10 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 h.update(&f64::from(*camera_speed).to_le_bytes());
                 h.update(&f64::from(*radius).to_le_bytes());
                 h.update(&[u8::from(*glow)]);
+            }
+            if !pulse.is_zero() {
+                h.update(b"pipes pulse\0");
+                h.update(&f64::from(*pulse).to_le_bytes());
             }
         }
     }
@@ -602,6 +623,7 @@ mod tests {
                 finish: Default::default(),
                 wireframe: false,
                 glow: false,
+                pulse: Default::default(),
                 camera_speed: store::DropNumber::one(),
                 radius: store::DropNumber::one(),
                 audio: Default::default(),
@@ -978,6 +1000,41 @@ mod tests {
     }
 
     #[test]
+    fn r7_nondefault_values_extend_recovery_identities() {
+        let mut hashes = std::collections::HashSet::new();
+        let mut pipes = crate::pipes::fixture();
+        for intensity in [0., 0.5, 2.] {
+            let Engine::Pipes { pulse, .. } = &mut pipes.engine else {
+                unreachable!()
+            };
+            *pulse = intensity.try_into().unwrap();
+            assert!(hashes.insert(identity(7, &pipes)));
+        }
+        let mut x = crate::paperx::fixture("bsod");
+        for ms in [0, 450, 2000] {
+            let Engine::PaperX { settings } = &mut x.engine else {
+                unreachable!()
+            };
+            settings.transition_ms = ms;
+            assert!(hashes.insert(identity(7, &x)));
+        }
+        let mut drop = crate::drop::fixture();
+        for cycle in [
+            store::DropCycle::Legacy,
+            store::DropCycle::Seconds(5),
+            store::DropCycle::Seconds(6),
+            store::DropCycle::Bars(5),
+        ] {
+            let Engine::Drop { settings } = &mut drop.engine else {
+                unreachable!()
+            };
+            settings.cycle = cycle;
+            settings.beat_clock.enabled = true;
+            assert!(hashes.insert(identity(7, &drop)));
+        }
+    }
+
+    #[test]
     fn new_engine_recovery_golden_vectors() {
         use store::{AudioVisualStyle, DropBlend, DropMirror};
         let mut hashes = Vec::new();
@@ -1029,6 +1086,7 @@ mod tests {
                 finish: Default::default(),
                 wireframe: false,
                 glow: false,
+                pulse: Default::default(),
                 camera_speed: store::DropNumber::one(),
                 radius: store::DropNumber::one(),
                 audio: Default::default(),

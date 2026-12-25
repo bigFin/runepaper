@@ -575,7 +575,12 @@ impl Engine {
     pub fn disable_beat_clock(&mut self) {
         match self {
             Self::PaperToy { audio, .. } => audio.beat_clock.enabled = false,
-            Self::Drop { settings } => settings.beat_clock.enabled = false,
+            Self::Drop { settings } => {
+                settings.beat_clock.enabled = false;
+                if matches!(settings.cycle, DropCycle::Bars(_)) {
+                    settings.cycle = DropCycle::Legacy;
+                }
+            }
             Self::Pipes { beat_clock, .. } => beat_clock.enabled = false,
             Self::PaperX { settings } => {
                 if matches!(settings.rotation, PaperXRotation::BeatBars { .. }) {
@@ -729,6 +734,8 @@ pub enum Engine {
         wireframe: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         glow: bool,
+        #[serde(default, skip_serializing_if = "DropNumber::is_zero")]
+        pulse: DropNumber,
         #[serde(default, skip_serializing_if = "AudioMode::is_off")]
         audio: AudioMode,
         #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
@@ -813,6 +820,10 @@ pub enum PipesTheme {
     Amber,
     Vapor,
     Aurora,
+    Catppuccin,
+    Gruvbox,
+    Dracula,
+    Rosepine,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -847,6 +858,7 @@ pub enum PipesJoints {
     Mixed,
     Teapot,
     Crystal,
+    Gear,
 }
 
 #[cfg(test)]
@@ -882,6 +894,7 @@ fn round_three_enums_preserve_wire_order_and_round_trip_toml() {
         (PipesJoints::Mixed, "mixed"),
         (PipesJoints::Teapot, "teapot"),
         (PipesJoints::Crystal, "crystal"),
+        (PipesJoints::Gear, "gear"),
     ] {
         let text = format!("joints = \"{name}\"\n");
         assert_eq!(toml::from_str::<Joints>(&text).unwrap().joints, joints);
@@ -1007,6 +1020,7 @@ impl ConfirmedProfile {
                 pipe_count,
                 camera_speed,
                 radius,
+                pulse,
                 audio,
                 beat_clock,
                 ..
@@ -1026,6 +1040,9 @@ impl ConfirmedProfile {
                 }
                 if !(0.5..=2.0).contains(&f64::from(*radius)) {
                     return Err("Pipe radius must be from 0.5 to 2.");
+                }
+                if !(0.0..=2.0).contains(&f64::from(*pulse)) {
+                    return Err("Pipe pulse must be from 0 to 2.");
                 }
                 if self.render.resolution.is_some()
                     || self.render.render_scale_percent.is_some()

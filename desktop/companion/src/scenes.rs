@@ -416,8 +416,8 @@ pub(super) mod tests {
                     Assignment {
                         render: Default::default(),
                         engine: Engine::Pipes {
-                            theme: PipesTheme::Everforest,
-                            joints: PipesJoints::Crystal,
+                            theme: PipesTheme::Dracula,
+                            joints: PipesJoints::Gear,
                             seed: Some(u64::MAX),
                             speed: Some(2.5.try_into().unwrap()),
                             pipe_count: Some(6),
@@ -425,10 +425,42 @@ pub(super) mod tests {
                             finish: Default::default(),
                             wireframe: false,
                             glow: true,
+                            pulse: 1.5.try_into().unwrap(),
                             camera_speed: 1.5.try_into().unwrap(),
                             radius: 1.25.try_into().unwrap(),
                             audio: Default::default(),
                             beat_clock: Default::default(),
+                        },
+                    },
+                ),
+                (
+                    "DP-4".into(),
+                    Assignment {
+                        render: Default::default(),
+                        engine: Engine::Drop {
+                            settings: DropSettings {
+                                cycle: papertoy_profile_store::DropCycle::Bars(4),
+                                beat_clock: papertoy_profile_store::BeatClockSettings {
+                                    enabled: true,
+                                    port: 41925,
+                                },
+                                ..Default::default()
+                            },
+                        },
+                    },
+                ),
+                (
+                    "DP-5".into(),
+                    Assignment {
+                        render: Default::default(),
+                        engine: Engine::PaperX {
+                            settings: papertoy_profile_store::PaperXSettings {
+                                transition_ms: 350,
+                                rotation: papertoy_profile_store::PaperXRotation::IntervalSeconds(
+                                    15,
+                                ),
+                                ..Default::default()
+                            },
                         },
                     },
                 ),

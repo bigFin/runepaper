@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+pub const MAX_PAPERX_TRANSITION_MS: u16 = 2_000;
+
 pub fn valid_paperx_hack(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
@@ -94,12 +96,17 @@ pub struct PaperXSettings {
     #[serde(deserialize_with = "fps")]
     pub fps: u32,
     pub render_scale: PaperXScale,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub transition_ms: u16,
     #[serde(skip_serializing_if = "PaperXCategory::is_all")]
     pub category: PaperXCategory,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excluded_hacks: Vec<String>,
     #[serde(skip_serializing_if = "PaperXRotation::is_fixed")]
     pub rotation: PaperXRotation,
+}
+fn is_zero(value: &u16) -> bool {
+    *value == 0
 }
 fn fps<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     i64::deserialize(d).map(|n| n.clamp(1, 60) as u32)
@@ -110,6 +117,7 @@ impl Default for PaperXSettings {
             hack: "glmatrix".into(),
             fps: 30,
             render_scale: Default::default(),
+            transition_ms: 0,
             rotation: Default::default(),
             category: Default::default(),
             excluded_hacks: Vec::new(),
@@ -123,6 +131,9 @@ impl PaperXSettings {
         }
         if !(1..=60).contains(&self.fps) {
             return Err("XScreenSaver FPS must be between 1 and 60.");
+        }
+        if self.transition_ms > MAX_PAPERX_TRANSITION_MS {
+            return Err("Enter a transition duration from 0 to 2000 milliseconds.");
         }
         match self.rotation {
             PaperXRotation::IntervalSeconds(n) if !(5..=86_400).contains(&n) => {

@@ -659,7 +659,7 @@ def test(d, stack):
             return next((row for row in P['engine_children'](owner.pid, d.args.paperx)
                          if flag in row[2] and (hack is None or row[2][row[2].index('--hack') + 1] == hack)), None)
 
-        def confirm(revision, kind, hack=None, fps=30, scale=.75):
+        def confirm(revision, kind, hack=None, fps=30, scale=.75, transition=0):
             def saved():
                 if file.is_file():
                     doc = tomllib.loads(file.read_text())
@@ -673,7 +673,10 @@ def test(d, stack):
             engine = profile['engine']
             require(engine['kind'] == kind, f'unexpected saved engine: {engine}')
             if hack:
-                require(engine['settings'] == {'hack': hack, 'fps': fps, 'render_scale': scale}, str(engine))
+                expected = {'hack': hack, 'fps': fps, 'render_scale': scale}
+                if transition:
+                    expected['transition_ms'] = transition
+                require(engine['settings'] == expected, str(engine))
             return doc
 
         def save_scene(name, count):
@@ -721,6 +724,14 @@ def test(d, stack):
         animated(d, 'round6-paperx-resized')
         receipt(d, 'FPS kept producers; SCALE swapped only producers', pid=live,
                 before=sorted(first_producer), after=sorted(resized))
+        transition = 400 if d.args.r7 else 0
+        offset = int(bool(transition))
+        if transition:
+            P['type_field_below'](d, 'paperx-crossfade-value', 'Hack crossfade', str(transition), offset=36)
+            push(d, 'apply-paperx-crossfade', 'Apply wallpaper')
+            confirm(4, 'paperx', 'glmatrix', fps=20, scale=.5, transition=transition)
+            require(paperx('--status-fd')[0] == live and producer(d, live, 'glmatrix') == resized,
+                    'TRANSITION replaced the wallpaper or its producers')
         package['scroll_details'](d, -9)
 
         click_words(d, 'focus-hack-search', ['search', 'hacks'])
@@ -730,7 +741,8 @@ def test(d, stack):
         preview_2 = until('Settings previews attraction', lambda: paperx('--preview-live', 'attraction'))
         observed |= {preview_2[0]} | producer(d, preview_2[0], 'attraction')
         require(gone(preview_pids), 'switching hacks leaked the old preview')
-        samples = swap_with_continuity_samples(d, lambda: confirm(4, 'paperx', 'attraction', fps=20, scale=.5))
+        samples = swap_with_continuity_samples(d, lambda: confirm(4 + offset, 'paperx', 'attraction',
+                                                                 fps=20, scale=.5, transition=transition))
         swapped = producer(d, live, 'attraction')
         require(paperx('--status-fd')[0] == live and resized.isdisjoint(swapped) and gone(resized),
                 'HACK did not keep the wallpaper PID or retire the original producers')
@@ -745,25 +757,28 @@ def test(d, stack):
         push(d, 'to-local', 'Local')
         push(d, 'select-magenta', 'Magenta')
         push(d, 'apply-magenta', 'Apply wallpaper')
-        confirm(5, 'paper-toy')
+        confirm(5 + offset, 'paper-toy')
         F['pixels'](d, 'magenta-before-scenes', PEER, F['COLORS']['Magenta'])
         require(gone({live} | swapped), 'GLSL handoff left paperx producers')
         g_scene = save_scene('Spectrum', 2)
         require(g_scene['wallpaper']['snapshot']['engine']['kind'] == 'paper-toy', str(g_scene))
         scene(d, 'Matrix', 'recall-matrix')
-        confirm(6, 'paperx', 'attraction', fps=20, scale=.5)
+        confirm(6 + offset, 'paperx', 'attraction', fps=20, scale=.5, transition=transition)
         recalled = until('scene-owned paperx', lambda: paperx('--status-fd', 'attraction'))
+        if transition:
+            argv = recalled[2]
+            require(argv[argv.index('--transition-ms') + 1] == str(transition), str(argv))
         recall_pids = {recalled[0]} | producer(d, recalled[0], 'attraction')
         observed |= recall_pids
         scene(d, 'Spectrum', 'recall-magenta')
-        confirm(7, 'paper-toy')
+        confirm(7 + offset, 'paper-toy')
         F['pixels'](d, 'magenta-after-scenes', PEER, F['COLORS']['Magenta'])
         require(gone(recall_pids), 'GLSL scene did not reap paperx and producers')
         receipt(d, 'Saved Scenes switched both ways', paperx=p_scene['name'], glsl=g_scene['name'])
         (d.logs / 'scenes.toml').write_bytes(scenes.read_bytes())
 
         scene(d, 'Matrix', 'recall-for-quit')
-        confirm(8, 'paperx', 'attraction', fps=20, scale=.5)
+        confirm(8 + offset, 'paperx', 'attraction', fps=20, scale=.5, transition=transition)
         final = until('paperx active before Quit', lambda: paperx('--status-fd', 'attraction'))
         observed |= {final[0]} | producer(d, final[0], 'attraction')
         push(d, 'quit-paperx', 'Quit Papertoy Desktop')
@@ -795,6 +810,7 @@ def main():
         p.add_argument('--' + key, type=lambda v: Path(v).resolve(strict=True),
                        required=key in ('package', 'paperx', 'renderer'))
     p.add_argument('--evidence', type=Path, required=True)
+    p.add_argument('--r7', action='store_true', help='exercise PaperX 89ee66f live crossfade duration')
     args = p.parse_args()
     args.with_tray = True
     logs = args.evidence.resolve()

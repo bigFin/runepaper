@@ -68,7 +68,7 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   The meter is off by default, uses the renderer's existing capture, and
   stops polling when the bars are hidden.
 - **External beat clock:** Enable **Beat clock** for PaperToy, 3D Pipes, or
-  MilkDrop, or use **Every N bars** in PaperX, to receive `PAPERBEAT/1` from
+  MilkDrop, or use **Every N bars** in MilkDrop or PaperX, to receive `PAPERBEAT/1` from
   Artery or an Ableton bridge on
   `127.0.0.1:41920`. You can change the port. Keep **Audio Source** set to
   **Off** for clock-only playback: this never opens an audio device. Each
@@ -128,11 +128,13 @@ then the environment variable, then `PATH`. An explicitly empty environment
 variable disables `PATH` discovery. In Home Manager, you can set
 `programs.papertoy.pipesPackage` to your chosen `paperpipes` package instead.
 
-Select **3D Pipes** in the **Wallpaper** engine row. Choose from twelve themes
-and Classic, Mixed, Teapot, or Crystal joints. You can adjust pipe radius,
+Select **3D Pipes** in the **Wallpaper** engine row. Choose from sixteen themes
+and Classic, Mixed, Teapot, Crystal, or Gear joints. You can adjust pipe radius,
 camera and camera speed, finish, wireframe, glow, growth speed, pipe count,
 seed, displays, and FPS cap. Use PaperPipes `bb0a65c` or newer for Crystal,
 radius, camera speed, and glow in wallpaper, preview, and video export.
+Use `1b7ed4c` or newer for Gear, energy pulse, and the Catppuccin, Gruvbox,
+Dracula, and Rose Pine themes. Pulse is off at `0` and can be set up to `2`.
 Compatible versions apply style changes without restarting the wallpaper.
 The preview never captures audio.
 Wallpaper audio is off by default;
@@ -161,6 +163,15 @@ confirmation. RunePaper hides the MilkDrop source if paperdrop is unavailable an
 MilkDrop profile unchanged. **Experimental → External Engines** shows which
 executables RunePaper found and how to configure missing engines.
 
+PaperDrop `9791650` adds a 48-starter catalog you can filter by mood in either
+deck. The filter changes what the picker shows, not the wallpaper playlist.
+With **All Starters** or **Folder** on Deck A, choose **Every N seconds**
+(5–86400) or **Every N bars** (1–64) to crossfade between presets; Deck B
+stays on its selected preset. Bar cycling enables the beat clock and only
+switches while the external transport is locked and playing. You can still use
+**Preset duration** for the previous behavior or with an older binary.
+Explicit cycling applies to wallpaper only, not previews or exports.
+
 ## Optional XScreenSaver wallpapers
 
 Install [paperx](https://github.com/bigFin/paperx) on `PATH`, or set
@@ -182,6 +193,9 @@ port. The bar boundary starts warming
 the next hack; it switches only once that hack is ready. This rotation is
 separate from the global Auto-Cycle Playlist. Previews and **Start XScreenSaver
 now** use the selected fixed hack without starting audio capture or a beat clock.
+With PaperX `89ee66f` or newer, set **Hack crossfade** to 0–2000 ms for live
+hack changes and rotation. Leave it at `0` for instant swaps and older engines.
+Previews and video exports do not use this setting.
 
 ## Import a local GLSL shader
 

@@ -93,16 +93,16 @@ impl DropMirror {
     }
 }
 
-fn is_zero(value: &DropNumber) -> bool {
-    value.0 == 0.0
-}
-
 /// A finite TOML number; finite values compare reflexively, including zero.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(try_from = "f64", into = "f64")]
 pub struct DropNumber(f64);
 impl Eq for DropNumber {}
 impl DropNumber {
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0.0
+    }
+
     pub const fn one() -> Self {
         Self(1.0)
     }
@@ -131,6 +131,22 @@ impl std::fmt::Display for DropNumber {
     }
 }
 
+/// Legacy leaves playlist pacing to projectM's preset duration.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DropCycle {
+    #[default]
+    Legacy,
+    Seconds(u32),
+    Bars(u32),
+}
+
+impl DropCycle {
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DropSettings {
@@ -146,21 +162,20 @@ pub struct DropSettings {
     pub saturation: DropNumber,
     pub brightness: DropNumber,
     pub preset_duration: DropNumber,
+    #[serde(skip_serializing_if = "DropCycle::is_legacy")]
+    pub cycle: DropCycle,
     pub beat_sensitivity: DropNumber,
     pub audio: AudioMode,
-    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "DropNumber::is_zero")]
     pub bloom: DropNumber,
     #[serde(default, skip_serializing_if = "DropMirror::is_off")]
     pub mirror: DropMirror,
-    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "DropNumber::is_zero")]
     pub vignette: DropNumber,
-    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "DropNumber::is_zero")]
     pub chromatic: DropNumber,
     #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
     pub beat_clock: BeatClockSettings,
-}
-fn zero() -> DropNumber {
-    DropNumber(0.0)
 }
 impl Default for DropSettings {
     fn default() -> Self {
@@ -175,12 +190,13 @@ impl Default for DropSettings {
             saturation: DropNumber(1.),
             brightness: DropNumber(1.),
             preset_duration: DropNumber(30.),
+            cycle: DropCycle::Legacy,
             beat_sensitivity: DropNumber(1.),
             audio: AudioMode::Off,
-            bloom: zero(),
+            bloom: Default::default(),
             mirror: DropMirror::Off,
-            vignette: zero(),
-            chromatic: zero(),
+            vignette: Default::default(),
+            chromatic: Default::default(),
             beat_clock: BeatClockSettings::default(),
         }
     }
@@ -247,6 +263,26 @@ impl DropSettings {
             return Err("MilkDrop supports one audio source at a time.");
         }
         self.beat_clock.validate()?;
+        if !self.cycle.is_legacy()
+            && !matches!(
+                self.preset,
+                DropPreset::Bundled {} | DropPreset::Directory { .. }
+            )
+        {
+            return Err("Cycling Deck A requires All Starters or a preset folder.");
+        }
+        match self.cycle {
+            DropCycle::Seconds(n) if !(5..=86_400).contains(&n) => {
+                return Err("Enter a cycle interval from 5 to 86400 seconds.");
+            }
+            DropCycle::Bars(n) if !(1..=64).contains(&n) => {
+                return Err("Enter a cycle interval from 1 to 64 bars.");
+            }
+            DropCycle::Bars(_) if self.beat_clock.active_port().is_none() => {
+                return Err("Cycling by bars requires the beat clock.");
+            }
+            _ => (),
+        }
         Ok(())
     }
 }

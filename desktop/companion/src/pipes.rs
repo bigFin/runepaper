@@ -28,6 +28,10 @@ fn theme_name(theme: PipesTheme) -> &'static str {
         PipesTheme::Amber => "amber",
         PipesTheme::Vapor => "vapor",
         PipesTheme::Aurora => "aurora",
+        PipesTheme::Catppuccin => "catppuccin",
+        PipesTheme::Gruvbox => "gruvbox",
+        PipesTheme::Dracula => "dracula",
+        PipesTheme::Rosepine => "rosepine",
     }
 }
 fn joints_name(joints: PipesJoints) -> &'static str {
@@ -36,6 +40,7 @@ fn joints_name(joints: PipesJoints) -> &'static str {
         PipesJoints::Mixed => "mixed",
         PipesJoints::Teapot => "teapot",
         PipesJoints::Crystal => "crystal",
+        PipesJoints::Gear => "gear",
     }
 }
 fn camera_name(camera: PipesCamera) -> &'static str {
@@ -66,6 +71,7 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         finish,
         wireframe,
         glow,
+        pulse,
         ..
     } = engine
     else {
@@ -103,6 +109,12 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     }
     if *glow {
         args.push("--glow".into());
+    }
+    if !(0.0..=2.0).contains(&f64::from(*pulse)) {
+        return Err(io::Error::other("Pipe pulse must be from 0 to 2."));
+    }
+    if !pulse.is_zero() {
+        args.extend(["--pulse".into(), pulse.to_string()]);
     }
     Ok(args)
 }
@@ -226,6 +238,7 @@ impl PipesRenderer {
             finish,
             wireframe,
             glow,
+            pulse,
             speed,
             pipe_count,
             ..
@@ -242,6 +255,7 @@ impl PipesRenderer {
             camera_speed: old_camera_speed,
             radius: old_radius,
             glow: old_glow,
+            pulse: old_pulse,
             ..
         } = &old.engine
         else {
@@ -272,6 +286,9 @@ impl PipesRenderer {
         if old_glow != glow {
             cmd.push_str(if *glow { " glow=on" } else { " glow=off" });
         }
+        if old_pulse != pulse {
+            cmd.push_str(&format!(" pulse={pulse}"));
+        }
         cmd.push('\n');
         self.0
             .control(&cmd, seq, Instant::now() + Duration::from_secs(2), guard)
@@ -299,6 +316,7 @@ pub fn fixture() -> ConfirmedProfile {
             finish: Default::default(),
             wireframe: false,
             glow: false,
+            pulse: Default::default(),
             camera_speed: papertoy_profile_store::DropNumber::one(),
             radius: papertoy_profile_store::DropNumber::one(),
             audio: Default::default(),
@@ -339,6 +357,7 @@ fn literal_arguments_and_capabilities() {
         finish: Default::default(),
         wireframe: false,
         glow: false,
+        pulse: Default::default(),
         camera_speed: papertoy_profile_store::DropNumber::one(),
         radius: papertoy_profile_store::DropNumber::one(),
         audio: Default::default(),
@@ -506,6 +525,48 @@ mod tests {
             )
         );
         assert_eq!(fs::read_to_string(root.join("native")).unwrap(), pid);
+    }
+
+    #[test]
+    fn gear_theme_and_pulse_launch_and_reset_without_restarting() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = mock_binary(root.path());
+        let old = fixture();
+        let mut p = old.clone();
+        let Engine::Pipes {
+            theme,
+            joints,
+            pulse,
+            ..
+        } = &mut p.engine
+        else {
+            unreachable!()
+        };
+        *theme = PipesTheme::Rosepine;
+        *joints = PipesJoints::Gear;
+        *pulse = 1.2.try_into().unwrap();
+        let preview = style(&p.engine).unwrap();
+        assert!(preview.starts_with(&[
+            "--theme".into(),
+            "rosepine".into(),
+            "--joints".into(),
+            "gear".into()
+        ]));
+        assert!(preview.ends_with(&["--pulse".into(), "1.2".into()]));
+        assert!(args(&p).unwrap().starts_with(&preview));
+        let mut renderer =
+            PipesRenderer::start(&bin, &old, &AtomicBool::new(false), || Ok(()), false)
+                .unwrap()
+                .unwrap();
+        let pid = renderer.0.pid();
+        renderer.update(&old, &p, || Ok(())).unwrap();
+        renderer.update(&p, &old, || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join("pipes-control")).unwrap(),
+            format!(
+                "{pid} STYLE 1 theme=rosepine joints=gear camera=static finish=glossy speed=1 pipes=1 pulse=1.2\n{pid} STYLE 2 theme=jade joints=mixed camera=static finish=glossy speed=1 pipes=1 pulse=0\n"
+            )
+        );
     }
 
     #[test]

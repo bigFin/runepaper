@@ -169,6 +169,7 @@ pub(super) struct PipesDraft {
     speed: rune::TextEdit,
     camera_speed: rune::TextEdit,
     radius: rune::TextEdit,
+    pulse: rune::TextEdit,
     pipe_count: rune::TextEdit,
     rate: rune::TextEdit,
     output: DisplayTarget,
@@ -233,6 +234,7 @@ impl Default for PipesDraft {
             speed: Default::default(),
             camera_speed: Default::default(),
             radius: Default::default(),
+            pulse: Default::default(),
             pipe_count: Default::default(),
             rate: Default::default(),
             output: DisplayTarget::All,
@@ -254,6 +256,7 @@ impl PipesDraft {
             finish,
             wireframe,
             glow,
+            pulse,
             audio,
             beat_clock,
         } = profile.engine
@@ -276,6 +279,7 @@ impl PipesDraft {
             speed: field(speed),
             camera_speed: field((!camera_speed.is_one()).then_some(camera_speed)),
             radius: field((!radius.is_one()).then_some(radius)),
+            pulse: field((!pulse.is_zero()).then_some(pulse)),
             pipe_count: field(pipe_count),
             rate: field(profile.render.fps_cap),
             output: profile.selected_output.clone(),
@@ -337,14 +341,15 @@ impl PipesDraft {
         } else {
             Default::default()
         };
-        fn multiplier(
+        fn number(
             field: &rune::TextEdit,
             range: std::ops::RangeInclusive<f64>,
+            default: papertoy_profile_store::DropNumber,
             error: &'static str,
         ) -> Result<papertoy_profile_store::DropNumber, &'static str> {
             let raw = field.text.trim();
             if raw.is_empty() {
-                return Ok(papertoy_profile_store::DropNumber::one());
+                return Ok(default);
             }
             raw.parse::<f64>()
                 .ok()
@@ -359,19 +364,27 @@ impl PipesDraft {
             speed,
             pipe_count,
             camera: self.camera,
-            camera_speed: multiplier(
+            camera_speed: number(
                 &self.camera_speed,
                 0.25..=4.,
+                papertoy_profile_store::DropNumber::one(),
                 "Enter a camera speed from 0.25 to 4, or leave it blank.",
             )?,
-            radius: multiplier(
+            radius: number(
                 &self.radius,
                 0.5..=2.,
+                papertoy_profile_store::DropNumber::one(),
                 "Enter a pipe radius from 0.5 to 2, or leave it blank.",
             )?,
             finish: self.finish,
             wireframe: self.wireframe,
             glow: self.glow,
+            pulse: number(
+                &self.pulse,
+                0.0..=2.,
+                Default::default(),
+                "Enter a pipe pulse from 0 to 2, or leave it blank.",
+            )?,
             audio: if live { self.audio } else { AudioMode::Off },
             beat_clock,
         })
@@ -413,7 +426,7 @@ pub struct Settings {
     pub(super) update_state: UpdateState,
     pub(super) last_update_check: Option<Instant>,
     pub(super) restart_notice: String,
-    pub(crate) drop_starters: Option<Vec<String>>,
+    pub(crate) drop_starters: Option<Vec<crate::drop::Starter>>,
     pub(super) mashup_export_pending: bool,
     pub(super) mashup_export_notice: String,
     pub(crate) drop_draft: DropDraft,
@@ -3912,6 +3925,10 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         ("Amber", PipesTheme::Amber),
         ("Vapor", PipesTheme::Vapor),
         ("Aurora", PipesTheme::Aurora),
+        ("Catppuccin", PipesTheme::Catppuccin),
+        ("Gruvbox", PipesTheme::Gruvbox),
+        ("Dracula", PipesTheme::Dracula),
+        ("Rose Pine", PipesTheme::Rosepine),
     ] {
         themes = themes.child(
             crate::displays::choice(k, label, s.pipes.theme == theme, move |s| {
@@ -4010,6 +4027,18 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                             .key("pipes-radius")
                             .w(110.),
                     ),
+                )
+                .child(
+                    col().child(caption("Energy pulse (0–2)")).child(
+                        TextInput::new(&s.pipes.pulse)
+                            .label("Energy pulse (0–2)")
+                            .placeholder("0 (off)")
+                            .on_edit(|s: &mut Settings| &mut s.pipes.pulse)
+                            .on_change(edit)
+                            .build(k)
+                            .key("pipes-pulse")
+                            .w(110.),
+                    ),
                 ),
         );
     col()
@@ -4025,7 +4054,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                 .child(caption("Joints"))
                 .child(
                     SegmentedControl::new(
-                        &["Classic", "Mixed", "Teapot", "Crystal"],
+                        &["Classic", "Mixed", "Teapot", "Crystal", "Gear"],
                         Some(s.pipes.joints as usize),
                     )
                     .label("Joints")
@@ -4038,6 +4067,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                             PipesJoints::Mixed,
                             PipesJoints::Teapot,
                             PipesJoints::Crystal,
+                            PipesJoints::Gear,
                         ][i];
                         s.request_preview();
                     })
@@ -6184,7 +6214,9 @@ print('RESTART_QUEUED')
     #[test]
     fn pipes_published_fields_round_trip_and_validate_for_wallpaper_and_preview() {
         let mut draft = PipesDraft::default();
-        draft.joints = PipesJoints::Crystal;
+        draft.joints = PipesJoints::Gear;
+        draft.theme = PipesTheme::Catppuccin;
+        draft.pulse = rune::TextEdit::new("1.6");
         draft.camera = PipesCamera::Drift;
         draft.glow = true;
         draft.camera_speed = rune::TextEdit::new("2.5");
@@ -6198,6 +6230,9 @@ print('RESTART_QUEUED')
             profile
         );
         assert_eq!(draft.engine_for(false).unwrap(), profile.engine);
+        draft.pulse = rune::TextEdit::new("2.01");
+        assert!(draft.engine_for(false).unwrap_err().contains("pulse"));
+        draft.pulse = rune::TextEdit::new("0");
         draft.radius = rune::TextEdit::new("NaN");
         assert!(draft.engine_for(false).unwrap_err().contains("pipe radius"));
         draft.radius = Default::default();
@@ -6227,6 +6262,7 @@ print('RESTART_QUEUED')
                         finish: Default::default(),
                         wireframe: false,
                         glow: false,
+                        pulse: Default::default(),
                         camera_speed: papertoy_profile_store::DropNumber::one(),
                         radius: papertoy_profile_store::DropNumber::one(),
                         audio: Default::default(),

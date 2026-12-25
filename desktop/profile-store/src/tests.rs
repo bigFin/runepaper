@@ -66,6 +66,7 @@ fn independent_fixture() -> WallpaperProfile {
                         finish: Default::default(),
                         wireframe: false,
                         glow: false,
+                        pulse: Default::default(),
                         camera_speed: DropNumber::one(),
                         radius: DropNumber::one(),
                         audio: Default::default(),
@@ -1324,6 +1325,7 @@ fn pipes(seed: Option<u64>) -> ConfirmedProfile {
             finish: Default::default(),
             wireframe: false,
             glow: false,
+            pulse: Default::default(),
             camera_speed: DropNumber::one(),
             radius: DropNumber::one(),
             audio: Default::default(),
@@ -1610,6 +1612,7 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
         saturation: 2.0.try_into().unwrap(),
         brightness: 0.0.try_into().unwrap(),
         preset_duration: 0.001.try_into().unwrap(),
+        cycle: DropCycle::Legacy,
         beat_sensitivity: (f32::MAX as f64).try_into().unwrap(),
         audio: AudioMode::Microphone,
         bloom: 0.0.try_into().unwrap(),
@@ -1889,6 +1892,7 @@ fn native_expansions_validate_and_keep_legacy_defaults_absent() {
                 finish: Default::default(),
                 wireframe: false,
                 glow: false,
+                pulse: Default::default(),
                 camera_speed: DropNumber::one(),
                 radius: DropNumber::one(),
                 audio: Default::default(),
@@ -2165,6 +2169,7 @@ fn round_six_beat_clock_defaults_validation_and_standalone_hybrid() {
                         finish: Default::default(),
                         wireframe: true,
                         glow: false,
+                        pulse: Default::default(),
                         camera_speed: DropNumber::one(),
                         radius: DropNumber::one(),
                         audio: AudioMode::Off,
@@ -2238,6 +2243,10 @@ fn round_six_pipes_twelve_themes_and_wireframe_round_trip() {
         (PipesTheme::Amber, "amber"),
         (PipesTheme::Vapor, "vapor"),
         (PipesTheme::Aurora, "aurora"),
+        (PipesTheme::Catppuccin, "catppuccin"),
+        (PipesTheme::Gruvbox, "gruvbox"),
+        (PipesTheme::Dracula, "dracula"),
+        (PipesTheme::Rosepine, "rosepine"),
     ] {
         for wireframe in [false, true] {
             let engine = Engine::Pipes {
@@ -2250,6 +2259,7 @@ fn round_six_pipes_twelve_themes_and_wireframe_round_trip() {
                 finish: Default::default(),
                 wireframe,
                 glow: false,
+                pulse: Default::default(),
                 camera_speed: DropNumber::one(),
                 radius: DropNumber::one(),
                 audio: AudioMode::Off,
@@ -2269,13 +2279,13 @@ fn pipes_published_geometry_round_trips_validates_and_omits_defaults() {
     let old = "kind = 'pipes'\ntheme = 'jade'\njoints = 'mixed'\n";
     let legacy: Engine = toml::from_str(old).unwrap();
     let explicit: Engine = toml::from_str(&format!(
-        "{old}camera_speed = 1.0\nradius = 1.0\nglow = false\n"
+        "{old}camera_speed = 1.0\nradius = 1.0\nglow = false\npulse = 0.0\n"
     ))
     .unwrap();
     assert_eq!(legacy, explicit);
     let text = toml::to_string(&explicit).unwrap();
     assert!(
-        ["camera_speed", "radius", "glow"]
+        ["camera_speed", "radius", "glow", "pulse"]
             .into_iter()
             .all(|key| !text.contains(key))
     );
@@ -2304,5 +2314,69 @@ fn pipes_published_geometry_round_trips_validates_and_omits_defaults() {
         assert_eq!(profile.validate().is_ok(), valid);
         let text = toml::to_string(&profile).unwrap();
         assert_eq!(toml::from_str::<ConfirmedProfile>(&text).unwrap(), profile);
+    }
+}
+
+#[test]
+fn drop_cycle_round_trips_and_releases_clock_on_copy() {
+    let legacy = DropSettings::default();
+    assert!(!toml::to_string(&legacy).unwrap().contains("cycle"));
+    for (cycle, valid) in [
+        (DropCycle::Seconds(4), false),
+        (DropCycle::Seconds(5), true),
+        (DropCycle::Seconds(86401), false),
+        (DropCycle::Bars(0), false),
+        (DropCycle::Bars(1), true),
+        (DropCycle::Bars(65), false),
+    ] {
+        let mut settings = DropSettings {
+            cycle,
+            beat_clock: BeatClockSettings {
+                enabled: true,
+                port: 41920,
+            },
+            ..legacy.clone()
+        };
+        assert_eq!(settings.validate().is_ok(), valid);
+        assert_eq!(
+            toml::from_str::<DropSettings>(&toml::to_string(&settings).unwrap()).unwrap(),
+            settings
+        );
+        settings.beat_clock.enabled = false;
+        if matches!(cycle, DropCycle::Bars(_)) {
+            assert!(settings.validate().is_err());
+        }
+        settings.preset = DropPreset::BundledPreset {
+            name: "valid.milk".into(),
+        };
+        assert!(settings.validate().is_err());
+    }
+    let mut engine = Engine::Drop {
+        settings: DropSettings {
+            cycle: DropCycle::Bars(4),
+            beat_clock: BeatClockSettings {
+                enabled: true,
+                port: 41920,
+            },
+            ..legacy.clone()
+        },
+    };
+    assert_eq!(engine.beat_clock_port(), Some(41920));
+    engine.disable_beat_clock();
+    assert_eq!(engine.beat_clock_port(), None);
+    assert_eq!(engine, Engine::Drop { settings: legacy });
+}
+
+#[test]
+fn paperx_transition_duration_round_trips_and_omits_zero() {
+    for (transition_ms, valid) in [(0, true), (1, true), (2000, true), (2001, false)] {
+        let settings = PaperXSettings {
+            transition_ms,
+            ..Default::default()
+        };
+        let text = toml::to_string(&settings).unwrap();
+        assert_eq!(text.contains("transition_ms"), transition_ms != 0);
+        assert_eq!(toml::from_str::<PaperXSettings>(&text).unwrap(), settings);
+        assert_eq!(settings.validate().is_ok(), valid);
     }
 }

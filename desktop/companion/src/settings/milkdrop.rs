@@ -1,5 +1,5 @@
 use super::*;
-use papertoy_profile_store::{DropMirror, DropNumber, DropPreset, DropSettings};
+use papertoy_profile_store::{DropCycle, DropMirror, DropNumber, DropPreset, DropSettings};
 
 const AUDIO: [AudioMode; 3] = [
     AudioMode::Off,
@@ -37,6 +37,14 @@ enum DeckBMode {
 }
 const DECK_B_MODES: [DeckBMode; 3] = [DeckBMode::Off, DeckBMode::Starter, DeckBMode::File];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CycleMode {
+    Legacy,
+    Seconds,
+    Bars,
+}
+const CYCLE_MODES: [CycleMode; 3] = [CycleMode::Legacy, CycleMode::Seconds, CycleMode::Bars];
+
 pub(crate) struct DropDraft {
     preset: PresetMode,
     path: rune::TextEdit,
@@ -46,6 +54,7 @@ pub(crate) struct DropDraft {
     deck_b_mode: DeckBMode,
     deck_b: rune::TextEdit,
     deck_b_starter: Option<String>,
+    starter_moods: [Option<crate::drop::Mood>; 2],
     blend: usize,
     kaleidoscope: usize,
     weight: rune::TextEdit,
@@ -57,6 +66,9 @@ pub(crate) struct DropDraft {
     chromatic: rune::TextEdit,
     mirror: usize,
     duration: rune::TextEdit,
+    cycle_mode: CycleMode,
+    cycle_seconds: rune::TextEdit,
+    cycle_bars: rune::TextEdit,
     beat: rune::TextEdit,
     rate: rune::TextEdit,
     audio: usize,
@@ -117,6 +129,11 @@ impl DropDraft {
             }
         };
         let number = |value: DropNumber| rune::TextEdit::new(value.to_string());
+        let (cycle_mode, seconds, bars) = match settings.cycle {
+            DropCycle::Legacy => (CycleMode::Legacy, 30, 4),
+            DropCycle::Seconds(n) => (CycleMode::Seconds, n, 4),
+            DropCycle::Bars(n) => (CycleMode::Bars, 30, n),
+        };
         Some(Self {
             preset,
             path: rune::TextEdit::new(path),
@@ -132,6 +149,7 @@ impl DropDraft {
             },
             deck_b: rune::TextEdit::new(settings.deck_b.unwrap_or_default()),
             deck_b_starter: settings.deck_b_bundled,
+            starter_moods: [None; 2],
             blend: crate::drop::BLENDS
                 .iter()
                 .position(|&v| v == settings.blend_mode)?,
@@ -147,6 +165,9 @@ impl DropDraft {
             chromatic: number(settings.chromatic),
             mirror: MIRRORS.iter().position(|&mode| mode == settings.mirror)?,
             duration: number(settings.preset_duration),
+            cycle_mode,
+            cycle_seconds: rune::TextEdit::new(seconds.to_string()),
+            cycle_bars: rune::TextEdit::new(bars.to_string()),
             beat: number(settings.beat_sensitivity),
             rate: rune::TextEdit::new(
                 profile
@@ -183,6 +204,39 @@ impl DropDraft {
     fn reroll(&mut self) {
         self.mashup_seed =
             rune::TextEdit::new(self.seed().unwrap_or_default().wrapping_add(1).to_string());
+    }
+
+    fn playlist(&self) -> bool {
+        matches!(self.preset, PresetMode::All | PresetMode::Folder)
+    }
+
+    fn cycle(&self, silent: bool) -> Result<DropCycle, &'static str> {
+        if silent || !self.playlist() {
+            return Ok(DropCycle::Legacy);
+        }
+        let interval = |edit: &rune::TextEdit, range: std::ops::RangeInclusive<u32>, error| {
+            edit.text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| range.contains(n))
+                .ok_or(error)
+        };
+        match self.cycle_mode {
+            CycleMode::Legacy => Ok(DropCycle::Legacy),
+            CycleMode::Seconds => interval(
+                &self.cycle_seconds,
+                5..=86400,
+                "Enter a cycle interval from 5 to 86400 seconds.",
+            )
+            .map(DropCycle::Seconds),
+            CycleMode::Bars => interval(
+                &self.cycle_bars,
+                1..=64,
+                "Enter a cycle interval from 1 to 64 bars.",
+            )
+            .map(DropCycle::Bars),
+        }
     }
 
     pub(crate) fn engine(&self, silent: bool) -> Result<Engine, String> {
@@ -234,6 +288,7 @@ impl DropDraft {
             chromatic: number(&self.chromatic, "chromatic")?,
             mirror: MIRRORS[self.mirror],
             preset_duration: number(&self.duration, "preset duration")?,
+            cycle: self.cycle(silent)?,
             beat_sensitivity: number(&self.beat, "beat sensitivity")?,
             audio: if silent { AudioMode::Off } else { self.audio() },
             beat_clock: if silent {
@@ -328,6 +383,11 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
                     "drop",
                     |s| {
                         s.drop_draft.beat_clock.enabled = !s.drop_draft.beat_clock.enabled;
+                        if !s.drop_draft.beat_clock.enabled
+                            && s.drop_draft.cycle_mode == CycleMode::Bars
+                        {
+                            s.drop_draft.cycle_mode = CycleMode::Legacy;
+                        }
                         edited(s, false);
                     },
                     |s| &mut s.drop_draft.beat_clock.port,
@@ -356,6 +416,9 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
             .unwrap(),
         |s, i| {
             s.drop_draft.preset = PRESET_MODES[i];
+            if !s.drop_draft.playlist() {
+                s.drop_draft.cycle_mode = CycleMode::Legacy;
+            }
             edited(s, true);
         },
     );
@@ -379,7 +442,66 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
     };
     section_card(k, "Deck A")
         .child(selection)
+        .children(d.playlist().then(|| cycle_controls(d, k)))
         .children(controls)
+}
+
+fn cycle_controls(d: &DropDraft, k: &Kit) -> El {
+    col()
+        .gap(space::S1)
+        .child(caption(k, "Wallpaper cycling"))
+        .child(choices(
+            k,
+            "Deck A cycling",
+            "drop-cycle",
+            &["Preset duration", "Every N seconds", "Every N bars"],
+            CYCLE_MODES
+                .iter()
+                .position(|&mode| mode == d.cycle_mode)
+                .unwrap(),
+            |s, i| {
+                s.drop_draft.cycle_mode = CYCLE_MODES[i];
+                if s.drop_draft.cycle_mode == CycleMode::Bars {
+                    s.drop_draft.beat_clock.enabled = true;
+                }
+                edited(s, false);
+            },
+        ))
+        .children(match d.cycle_mode {
+            CycleMode::Legacy => None,
+            CycleMode::Seconds => Some(
+                field(
+                    k,
+                    &d.cycle_seconds,
+                    "Cycle seconds (5–86400)",
+                    "30",
+                    "drop-cycle-seconds",
+                    |s| &mut s.drop_draft.cycle_seconds,
+                    false,
+                )
+                .w(180.),
+            ),
+            CycleMode::Bars => Some(
+                col()
+                    .gap(space::S1)
+                    .child(caption(
+                        k,
+                        "Cycles only while the beat clock is locked and playing.",
+                    ))
+                    .child(
+                        field(
+                            k,
+                            &d.cycle_bars,
+                            "Cycle bars (1–64)",
+                            "4",
+                            "drop-cycle-bars",
+                            |s| &mut s.drop_draft.cycle_bars,
+                            false,
+                        )
+                        .w(180.),
+                    ),
+            ),
+        })
 }
 
 fn mashup_controls(s: &Settings, k: &Kit) -> El {
@@ -526,6 +648,8 @@ fn starter_label(name: &str) -> String {
 }
 
 fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
+    let deck = usize::from(deck_b);
+    let selected_mood = s.drop_draft.starter_moods[deck];
     let active = if deck_b {
         &s.drop_draft.deck_b_starter
     } else {
@@ -536,6 +660,14 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
     } else {
         "drop-starter-a"
     };
+    let has_moods = s
+        .drop_starters
+        .as_ref()
+        .is_some_and(|entries| entries.iter().any(|entry| entry.mood.is_some()));
+    let visible = |entry: &&crate::drop::Starter| {
+        !has_moods || selected_mood.is_none() || entry.mood == selected_mood
+    };
+    let mut pane = col().gap(space::S1).min_w(0.);
     let mut list = row()
         .flex_wrap()
         .min_w(0.)
@@ -554,8 +686,31 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
                 "No starter list available. All Starters and local presets are still available.",
             ))
         }
-        Some(names) => {
-            for name in names {
+        Some(entries) => {
+            if has_moods {
+                let mut filters = row()
+                    .flex_wrap()
+                    .gap(space::S1)
+                    .role("group")
+                    .label("Starter mood");
+                for (label, mood) in std::iter::once(("All moods", None))
+                    .chain(crate::drop::Mood::CHOICES.map(|(label, mood)| (label, Some(mood))))
+                {
+                    filters = filters.child(
+                        crate::displays::choice(k, label, selected_mood == mood, move |s| {
+                            s.drop_draft.starter_moods[deck] = mood
+                        })
+                        .key(format!("{prefix}-mood-{label}")),
+                    );
+                }
+                pane = pane.child(filters);
+            }
+            let mut shown = entries.iter().filter(visible).peekable();
+            if shown.peek().is_none() {
+                list = list.child(caption(k, "No starters with this mood."));
+            }
+            for entry in shown {
+                let name = &entry.name;
                 let key = format!("{prefix}-{name}");
                 let selected = active.as_ref() == Some(name);
                 let name = name.clone();
@@ -574,19 +729,45 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
         }
     }
     if let Some(name) = active
-        && !s
-            .drop_starters
-            .as_ref()
-            .is_some_and(|names| names.contains(name))
+        && !s.drop_starters.as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .filter(visible)
+                .any(|entry| entry.name == *name)
+        })
     {
         list = list.child(caption(k, &format!("Selected: {}", starter_label(name))));
     }
-    list
+    pane.child(list)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle_draft_round_trips_and_keeps_previews_silent() {
+        for cycle in [DropCycle::Seconds(15), DropCycle::Bars(4)] {
+            let mut profile = crate::drop::fixture();
+            let Engine::Drop { settings } = &mut profile.engine else {
+                unreachable!()
+            };
+            settings.cycle = cycle;
+            settings.beat_clock.enabled = matches!(cycle, DropCycle::Bars(_));
+            let mut draft = DropDraft::from_profile(profile.clone()).unwrap();
+            assert_eq!(draft.profile().unwrap(), profile);
+            let Engine::Drop { settings } = draft.engine(true).unwrap() else {
+                unreachable!()
+            };
+            assert!(settings.cycle.is_legacy() && settings.beat_clock.is_default());
+            draft.preset = PresetMode::Starter;
+            draft.starter = Some("01-everforest-pulse.milk".into());
+            let Engine::Drop { settings } = draft.profile().unwrap().engine else {
+                unreachable!()
+            };
+            assert!(settings.cycle.is_legacy());
+        }
+    }
 
     #[test]
     fn drop_drafts_restore_every_blend_and_mirror_with_bloom() {
@@ -1174,7 +1355,11 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                     field(
                         k,
                         &d.duration,
-                        "Preset duration (seconds)",
+                        if d.playlist() && d.cycle_mode != CycleMode::Legacy {
+                            "Preset duration for previews and exports (seconds)"
+                        } else {
+                            "Preset duration (seconds)"
+                        },
                         "30",
                         "drop-duration",
                         |s| &mut s.drop_draft.duration,

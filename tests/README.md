@@ -132,6 +132,11 @@ Teapot/Mixed changes, both wallpaper handoffs, microphone consent, capture
 continuity and shutdown, and child cleanup
 on Hide, tab switch, and Quit. Pass `--older-pipes` with a pre-stream executable
 to verify still preview and wallpaper startup with the default settings.
+Pass `--r7` with PaperPipes `1b7ed4c` to check the four added themes, Gear
+joints and a live pulse edit/reset. With PaperDrop `9791650`, `--r7` on
+`drop-package.py` checks both wallpaper cycling modes, including the bar
+receiver starting without audio capture. With PaperX `89ee66f`, `--r7` on
+`paperx-package.py` checks live crossfade duration updates and Scene recall.
 
 To verify MilkDrop, build PaperDrop independently at `3b58870` or a compatible
 newer revision with the 24-starter catalog, offline export, and the `PRESET`

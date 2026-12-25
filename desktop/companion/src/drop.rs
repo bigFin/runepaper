@@ -3,8 +3,8 @@
 //! receive audio flags; still exports use synthetic beats in a headless EGL context.
 use crate::native::NativeRenderer;
 use papertoy_profile_store::{
-    AudioMode, ConfirmedProfile, DisplayTarget, DropBlend, DropPreset, DropSettings, Engine,
-    validate_bundled_preset,
+    AudioMode, ConfirmedProfile, DisplayTarget, DropBlend, DropCycle, DropPreset, DropSettings,
+    Engine, validate_bundled_preset,
 };
 use std::{
     ffi::OsStr,
@@ -188,22 +188,84 @@ pub fn discover(
     crate::native::discover("paperdrop", cli, env, path)
 }
 
-/// Run on a worker, never during layout or Settings initialization.
-pub fn list_bundled_presets(bin: &Path, stop: &AtomicBool) -> Vec<String> {
-    const LIMIT: usize = 64 * 1024;
-    if stop.load(Ordering::Acquire) {
-        return Vec::new();
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mood {
+    Ambient,
+    Geometric,
+    Psychedelic,
+    Cyber,
+    Organic,
+    Minimal,
+}
+
+impl Mood {
+    pub const CHOICES: [(&str, Self); 6] = [
+        ("Ambient", Self::Ambient),
+        ("Geometric", Self::Geometric),
+        ("Psychedelic", Self::Psychedelic),
+        ("Cyber", Self::Cyber),
+        ("Organic", Self::Organic),
+        ("Minimal", Self::Minimal),
+    ];
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct Starter {
+    index: usize,
+    pub name: String,
+    pub mood: Option<Mood>,
+}
+
+/// Run on a worker, never during layout or Settings initialization. The
+/// optional JSON probe and plain-text fallback share the same deadline.
+pub fn list_bundled_presets(bin: &Path, stop: &AtomicBool) -> Vec<Starter> {
     let deadline = Instant::now() + Duration::from_secs(2);
+    if let Some(bytes) = list_presets(bin, "--list-bundled-presets-json", stop, deadline)
+        && let Ok(mut entries) = serde_json::from_slice::<Vec<Starter>>(&bytes)
+    {
+        entries.sort_by_key(|entry| entry.index);
+        let mut seen = std::collections::BTreeSet::new();
+        entries.retain(|entry| {
+            validate_bundled_preset(&entry.name).is_ok() && seen.insert(entry.name.clone())
+        });
+        if !entries.is_empty() {
+            return entries;
+        }
+    }
+    let Some(bytes) = list_presets(bin, "--list-bundled-presets", stop, deadline) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter(|name| validate_bundled_preset(name).is_ok())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| Starter {
+            index,
+            name: name.into(),
+            mood: None,
+        })
+        .collect()
+}
+
+fn list_presets(bin: &Path, flag: &str, stop: &AtomicBool, deadline: Instant) -> Option<Vec<u8>> {
+    const LIMIT: usize = 64 * 1024;
+    if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return None;
+    }
     let mut cmd = Command::new(bin);
-    cmd.arg("--list-bundled-presets")
+    crate::native::headless(&mut cmd);
+    cmd.arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::native::protect_child(&mut cmd);
-    let Ok(mut child) = cmd.spawn() else {
-        return Vec::new();
-    };
+    let mut child = cmd.spawn().ok()?;
     let result = (|| -> io::Result<Vec<u8>> {
         let mut stdout = child.stdout.take().expect("piped stdout");
         crate::validator::nonblocking(&stdout)?;
@@ -243,17 +305,9 @@ pub fn list_bundled_presets(bin: &Path, stop: &AtomicBool) -> Vec<String> {
         // SIGKILL directly: a discovery command gets no shutdown grace period.
         let _ = child.kill();
         let _ = child.wait();
-        return Vec::new();
+        return None;
     };
-    let mut names: Vec<_> = bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok())
-        .filter(|name| validate_bundled_preset(name).is_ok())
-        .map(str::to_owned)
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
+    Some(bytes)
 }
 
 pub(crate) fn blend_name(mode: DropBlend) -> &'static str {
@@ -334,6 +388,10 @@ pub fn preflight(
 }
 
 pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
+    style_for(engine, false)
+}
+
+fn style_for(engine: &Engine, wallpaper: bool) -> io::Result<Vec<String>> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
     let mut args = Vec::new();
@@ -365,11 +423,14 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         s.saturation.to_string(),
         "--brightness".into(),
         s.brightness.to_string(),
-        "--preset-duration".into(),
-        s.preset_duration.to_string(),
-        "--beat-sensitivity".into(),
-        s.beat_sensitivity.to_string(),
     ]);
+    // Explicit cycling is live only and cannot be combined with preset-duration.
+    match (wallpaper, s.cycle) {
+        (true, DropCycle::Seconds(n)) => args.extend(["--cycle-seconds".into(), n.to_string()]),
+        (true, DropCycle::Bars(n)) => args.extend(["--cycle-bars".into(), n.to_string()]),
+        _ => args.extend(["--preset-duration".into(), s.preset_duration.to_string()]),
+    }
+    args.extend(["--beat-sensitivity".into(), s.beat_sensitivity.to_string()]);
     if f64::from(s.bloom) > 0.0 {
         args.extend(["--bloom".into(), s.bloom.to_string()]);
     }
@@ -386,7 +447,7 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
 
 pub fn args(profile: &ConfirmedProfile, microphone_confirmed: bool) -> io::Result<Vec<String>> {
     profile.validate().map_err(io::Error::other)?;
-    let mut args = style(&profile.engine)?;
+    let mut args = style_for(&profile.engine, true)?;
     if let DisplayTarget::Named(name) = &profile.selected_output {
         if !crate::wire::valid_output(name) {
             return Err(io::Error::other("Expected one literal output name"));
@@ -474,6 +535,7 @@ impl DropRenderer {
         };
         a.audio == b.audio
             && a.beat_clock == b.beat_clock
+            && a.cycle == b.cycle
             && ((a.deck_b == b.deck_b && a.deck_b_bundled == b.deck_b_bundled)
                 || (a.deck_b.is_none()
                     && b.deck_b.is_none()
@@ -733,7 +795,7 @@ mod tests {
             .lines()
             .next()
             .unwrap();
-        fs::write(&bin, format!("{python}\nimport os, pathlib, signal, sys\nassert sys.argv[1:] == ['--list-bundled-presets']\nassert sys.stdin.read() == ''\npathlib.Path(__file__).with_name('pid').write_text(str(os.getpid()))\n{body}\n")).unwrap();
+        fs::write(&bin, format!("{python}\nimport os, pathlib, signal, sys\nassert sys.stdin.read() == ''\nassert 'WAYLAND_DISPLAY' not in os.environ and os.environ['PIPEWIRE_RUNTIME_DIR'] == '/dev/null'\nroot = pathlib.Path(__file__).parent\nif sys.argv[1:] == ['--list-bundled-presets-json']:\n    if (root/'catalog.json').exists(): print((root/'catalog.json').read_text()); sys.exit(0)\n    sys.exit(2)\nassert sys.argv[1:] == ['--list-bundled-presets']\n(root/'pid').write_text(str(os.getpid()))\n{body}\n")).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
         bin
     }
@@ -757,10 +819,114 @@ os.write(1, b'z.milk\n../escape.milk\na.milk\nz.milk\nC:\\bad.milk\nwrong.MILK\n
 "#,
         );
         assert_eq!(
-            list_bundled_presets(&bin, &AtomicBool::new(false)),
+            list_bundled_presets(&bin, &AtomicBool::new(false))
+                .into_iter()
+                .map(|entry| {
+                    assert_eq!(entry.mood, None);
+                    entry.name
+                })
+                .collect::<Vec<_>>(),
             ["a.milk", "last.milk", "z.milk"]
         );
         assert_listing_reaped(root.path());
+    }
+
+    #[test]
+    fn mood_catalog_sorts_by_index_and_falls_back_on_bad_json() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = listing_fixture(root.path(), "print('legacy.milk')");
+        let json = root.path().join("catalog.json");
+        fs::write(
+            &json,
+            r#"[
+            {"index": 7, "name": "b.milk", "mood": "minimal"},
+            {"index": 0, "name": "../unsafe.milk", "mood": "ambient"},
+            {"index": 5, "name": "z.milk", "mood": "organic"},
+            {"index": 6, "name": "z.milk", "mood": "cyber"}
+        ]"#,
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            list_bundled_presets(&bin, &stop),
+            [
+                Starter {
+                    index: 5,
+                    name: "z.milk".into(),
+                    mood: Some(Mood::Organic)
+                },
+                Starter {
+                    index: 7,
+                    name: "b.milk".into(),
+                    mood: Some(Mood::Minimal)
+                },
+            ]
+        );
+        assert!(
+            !root.path().join("pid").exists(),
+            "rich catalog ran legacy probe"
+        );
+        fs::write(json, "invalid JSON").unwrap();
+        assert_eq!(
+            list_bundled_presets(&bin, &stop),
+            [Starter {
+                index: 0,
+                name: "legacy.milk".into(),
+                mood: None
+            },]
+        );
+        assert_listing_reaped(root.path());
+    }
+
+    #[test]
+    fn cycle_flags_are_wallpaper_only_and_follow_the_published_contract() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = mock_binary(root.path());
+        let base = fixture();
+        for (cycle, flags) in [
+            (DropCycle::Seconds(5), vec!["--cycle-seconds", "5"]),
+            (DropCycle::Bars(64), vec!["--beat-clock", "41925"]),
+        ] {
+            let mut p = base.clone();
+            let Engine::Drop { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.cycle = cycle;
+            if matches!(cycle, DropCycle::Bars(_)) {
+                settings.beat_clock = papertoy_profile_store::BeatClockSettings {
+                    enabled: true,
+                    port: 41925,
+                };
+                settings.preset = DropPreset::Directory {
+                    path: "/milk presets".into(),
+                };
+            }
+            let launch = args(&p, false).unwrap();
+            assert!(launch.windows(2).any(|pair| pair == flags));
+            assert_eq!(
+                launch.windows(2).any(|pair| pair == ["--cycle-bars", "64"]),
+                matches!(cycle, DropCycle::Bars(_))
+            );
+            assert!(!launch.iter().any(|arg| arg == "--preset-duration"
+                || arg.starts_with("--audio")
+                || arg == "--mood"));
+            let offline = style(&p.engine).unwrap();
+            assert!(
+                offline
+                    .windows(2)
+                    .any(|pair| pair == ["--preset-duration", "30"])
+            );
+            assert!(
+                !offline
+                    .iter()
+                    .any(|arg| arg.starts_with("--cycle") || arg == "--beat-clock")
+            );
+            let live = DropRenderer::start(&bin, &p, &AtomicBool::new(false), || Ok(()), false)
+                .unwrap()
+                .unwrap();
+            assert!(!live.can_update(&p, &base));
+            assert!(live.can_update(&p, &p));
+        }
     }
 
     #[test]

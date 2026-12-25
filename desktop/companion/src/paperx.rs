@@ -181,6 +181,9 @@ fn tuning(engine: &Engine) -> io::Result<Vec<String>> {
         "--render-scale".into(),
         f32::from(s.render_scale).to_string(),
     ]);
+    if s.transition_ms != 0 {
+        args.extend(["--transition-ms".into(), s.transition_ms.to_string()]);
+    }
     Ok(args)
 }
 
@@ -271,8 +274,13 @@ impl PaperXRenderer {
                 (settings(&old.engine), settings(&new.engine)),
                 (Ok(a), Ok(b))
                     if a.rotation.is_fixed() && b.rotation.is_fixed()
-                        && ((a.fps == b.fps && a.render_scale == b.render_scale)
-                            || a.hack == b.hack)
+                        && if a.transition_ms != b.transition_ms {
+                            // Keep transition updates transactional: no later HACK or
+                            // SCALE command can fail after changing the duration.
+                            a.hack == b.hack && a.fps == b.fps && a.render_scale == b.render_scale
+                        } else {
+                            (a.fps == b.fps && a.render_scale == b.render_scale) || a.hack == b.hack
+                        }
             )
     }
     pub fn update(
@@ -313,6 +321,16 @@ impl PaperXRenderer {
                     Err(error) => Err(error),
                 }
             };
+        if a.transition_ms != b.transition_ms {
+            self.sequence = self.sequence.wrapping_add(1);
+            let seq = self.sequence;
+            return send(
+                format!("TRANSITION {seq} {}\n", b.transition_ms),
+                seq,
+                Duration::from_secs(2),
+                false,
+            );
+        }
         if a.fps != b.fps {
             self.sequence = self.sequence.wrapping_add(1);
             let seq = self.sequence;
@@ -388,6 +406,9 @@ if live and (root/'legacy').exists():
     os.close(fd)
     time.sleep(.04)
     sys.exit(1)
+if '--transition-ms' in args and (root/'legacy-transition').exists():
+    (root/'rejected-transition-pid').write_text(str(os.getpid()))
+    sys.exit(3)
 if (root/'reject-resized-start').exists() and args[args.index('--render-scale') + 1] == '0.5':
     (root/'rejected-resized-pid').write_text(str(os.getpid()))
     sys.exit(3)
@@ -397,10 +418,12 @@ os.write(fd, b'RE'); os.write(fd, b'ADY\n')
 if not live: signal.pause()
 for command in sys.stdin:
     verb, seq, value = command.split()
-    assert verb in ('HACK', 'FPS', 'SCALE')
+    assert verb in ('HACK', 'FPS', 'SCALE', 'TRANSITION')
     with (root/'paperx-control').open('a') as log: log.write(command)
     if seq != '1' and (root/'stall-rollback').exists(): continue
-    if verb in ('FPS', 'SCALE') and (root/'legacy-tuning').exists():
+    if verb == 'TRANSITION' and (root/'legacy-transition').exists():
+        os.write(fd, f'ERR {seq} UnknownCommand\n'.encode())
+    elif verb in ('FPS', 'SCALE') and (root/'legacy-tuning').exists():
         os.write(fd, f'ERR {seq} UnknownCommand\n'.encode())
     elif verb == 'SCALE' and (root/'reject-scale').exists():
         os.write(fd, f'ERR {seq} WarmupTimeout\n'.encode())
@@ -574,6 +597,46 @@ else:
         p.selected_output = DisplayTarget::Named("DP-1,DP-2".into());
         assert!(args(&p).is_err());
         assert!(args(&fixture("x\nHACK 2 bsod")).is_err());
+    }
+
+    #[test]
+    fn transition_duration_is_live_and_wallpaper_only_except_screensaver() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = mock_binary(root.path());
+        let old = fixture("bsod");
+        let mut p = old.clone();
+        let Engine::PaperX { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.transition_ms = 2000;
+        assert!(
+            args(&p)
+                .unwrap()
+                .ends_with(&["--transition-ms".into(), "2000".into()])
+        );
+        assert!(
+            screensaver_args(&p.engine)
+                .unwrap()
+                .ends_with(&["--transition-ms".into(), "2000".into()])
+        );
+        assert_eq!(style(&p.engine).unwrap(), ["--hack", "bsod"]);
+        assert_eq!(scene_export_style(&p.engine).unwrap(), ["--hack", "bsod"]);
+        let mut renderer = PaperXRenderer::start(&bin, &p, &AtomicBool::new(false), || Ok(()))
+            .unwrap()
+            .unwrap();
+        let pid = renderer.native.pid();
+        renderer.update(&p, &old, || Ok(())).unwrap();
+        renderer.update(&old, &p, || Ok(())).unwrap();
+        assert_eq!(renderer.native.pid(), pid);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("paperx-control")).unwrap(),
+            "TRANSITION 1 0\nTRANSITION 2 2000\n"
+        );
+        let Engine::PaperX { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.hack = "xmatrix".into();
+        assert!(!renderer.can_update(&old, &p));
     }
 
     #[test]

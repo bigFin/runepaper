@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use papertoy_profile_store::{
-    DEFAULT_BEAT_CLOCK_PORT, PaperXCategory, PaperXRotation, PaperXSettings,
+    DEFAULT_BEAT_CLOCK_PORT, MAX_PAPERX_TRANSITION_MS, PaperXCategory, PaperXRotation,
+    PaperXSettings,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub(crate) struct Draft {
     pub(super) hack: String,
     fps: rune::TextEdit,
     scale: rune::TextEdit,
+    transition: rune::TextEdit,
     search: rune::TextEdit,
     pub(super) mode: Mode,
     category: PaperXCategory,
@@ -57,6 +59,7 @@ impl Draft {
             hack: settings.hack,
             fps: rune::TextEdit::new(settings.fps.to_string()),
             scale: rune::TextEdit::new((f32::from(settings.render_scale) * 100.).to_string()),
+            transition: rune::TextEdit::new(settings.transition_ms.to_string()),
             search: Default::default(),
             mode,
             category: settings.category,
@@ -145,6 +148,14 @@ impl Draft {
             hack: self.hack.clone(),
             fps,
             render_scale: (scale / 100.).into(),
+            transition_ms: self
+                .transition
+                .text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|v| *v <= MAX_PAPERX_TRANSITION_MS)
+                .ok_or("Enter a transition duration from 0 to 2000 milliseconds.")?,
             ..Default::default()
         })
     }
@@ -307,6 +318,21 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                         .key("paperx-scale")
                         .w(110.),
                 )
+                .child(caption(
+                    k,
+                    "Hack crossfade (0–2000 ms, 0 switches instantly)",
+                ))
+                .child(
+                    TextInput::new(&d.transition)
+                        .label("Hack crossfade in milliseconds")
+                        .on_edit(|s: &mut Settings| {
+                            s.paperx_draft.touched = true;
+                            &mut s.paperx_draft.transition
+                        })
+                        .build(k)
+                        .key("paperx-transition")
+                        .w(110.),
+                )
                 .children(d.profile().err().map(|message| caption(k, message)))
                 .child(
                     Button::new("Start XScreenSaver now")
@@ -388,4 +414,24 @@ fn rotation_controls(d: &Draft, k: &Kit) -> El {
             .child(caption(k, "Beat clock port (1024–65535)"))
             .child(input(&d.port, "XScreenSaver beat clock port", "paperx-beat-port", |d| &mut d.port))
     }
+}
+
+#[test]
+fn crossfade_draft_round_trips_without_replacing_preview() {
+    let settings = PaperXSettings {
+        transition_ms: 400,
+        rotation: PaperXRotation::BeatBars {
+            bars: 2,
+            port: 41926,
+        },
+        ..Default::default()
+    };
+    let mut draft = Draft::new(settings.clone(), DisplayTarget::All);
+    let profile = draft.profile().unwrap();
+    assert_eq!(crate::paperx::settings(&profile.engine).unwrap(), &settings);
+    let preview = draft.preview_engine();
+    assert_eq!(crate::paperx::settings(&preview).unwrap().transition_ms, 0);
+    draft.transition = rune::TextEdit::new("2001");
+    assert!(draft.profile().is_err());
+    assert_eq!(draft.preview_engine(), preview);
 }

@@ -6522,6 +6522,47 @@ fn paperx_rotation_preflight_preserves_playback_and_launcher_on_apply_and_scene_
 }
 
 #[test]
+fn old_paperx_transition_rejection_restores_the_confirmed_wallpaper() {
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("legacy-transition"), "").unwrap();
+        let mut c = multi_fixture(root);
+        c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+        let apply = |transition_ms| {
+            let mut p = crate::paperx::fixture("glmatrix");
+            let store::Engine::PaperX { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.transition_ms = transition_ms;
+            if monitor {
+                p.selected_output = DisplayTarget::Named("DP-1".into());
+                Action::PerMonitor(Box::new(Action::ApplyPaperX(p)))
+            } else {
+                Action::ApplyPaperX(p)
+            }
+        };
+        c.work(Job(1, apply(0), 0)).unwrap();
+        let saved = c.dir.join("launcher.toml");
+        let before = fs::read(&saved).unwrap();
+        assert!(c.work(Job(2, apply(400), 0)).is_err());
+        assert_eq!(fs::read(saved).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(root.join("paperx-control")).unwrap(),
+            "TRANSITION 1 400\n"
+        );
+        let pid = |name| Path::new("/proc").join(fs::read_to_string(root.join(name)).unwrap());
+        assert!(!pid("rejected-transition-pid").exists());
+        assert!(pid("paperx-pid").exists() && c.active.is_running());
+        assert!(
+            !fs::read_to_string(root.join("paperx-args"))
+                .unwrap()
+                .contains("--transition-ms")
+        );
+    }
+}
+
+#[test]
 fn paperx_partial_tuning_restarts_or_restores_the_confirmed_wallpaper() {
     for monitor in [false, true] {
         for reject_start in [false, true] {

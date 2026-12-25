@@ -98,11 +98,14 @@ PUBLISHED_FLAGS = {'--glow'}
 
 def edit_published_style(d, label, *, reset=False):
     package['scroll_details'](d, -30, sidebar=True)
-    push(d, label + '-joints', 'Teapot' if reset else 'Crystal')
+    joints = 'Gear' if d.args.r7 else 'Crystal'
+    push(d, label + '-joints', 'Teapot' if reset else joints)
     package['scroll_details'](d, 10, sidebar=True)
     package['click_scene_widget'](d, label + '-glow', ['glow'])
     type_field_below(d, label + '-camera-speed', 'Camera speed', '1' if reset else '1.5')
     type_field_below(d, label + '-radius', 'Pipe radius', '1' if reset else '1.25')
+    if d.args.r7:
+        type_field_below(d, label + '-pulse', 'Energy pulse', '0' if reset else '1.2')
 
 
 def legacy_preview(d, cli, extra, bare):
@@ -317,6 +320,10 @@ def test(d, stack):
         for theme in ('Jade', 'Cyber', 'Mono', 'Tokyo', 'Amber', 'Vapor', 'Aurora'):
             push(d, 'theme-' + theme.lower(), theme)
             active_preview(theme + ' animated preview', lambda: themed(theme.lower()))
+        if d.args.r7:
+            for theme in ('Catppuccin', 'Gruvbox', 'Dracula', 'Rose Pine'):
+                push(d, 'theme-' + theme.lower(), theme)
+                active_preview(theme + ' animated preview', lambda: themed(theme.lower().replace(' ', '')))
         push(d, 'theme-everforest', 'Everforest')
         ever = active_preview('Everforest animated preview', lambda: themed('everforest'))
         preview_animation(d, 'everforest-live-preview')
@@ -401,6 +408,9 @@ def test(d, stack):
         for offset, reset in published_edits:
             label = 'published-style-reset' if reset else 'published-style-edit'
             edit_published_style(d, label, reset=reset)
+            expected_style = dict(PUBLISHED_STYLE)
+            if d.args.r7:
+                expected_style.update({'--joints': 'gear', '--pulse': '1.2'})
 
             def style_preview():
                 row = themed('sunset')
@@ -410,9 +420,9 @@ def test(d, stack):
                 pairs = set(zip(args, args[1:]))
                 if reset:
                     return row if ('--joints', 'teapot') in pairs and not {
-                        '--camera-speed', '--pipe-radius', '--glow',
+                        '--camera-speed', '--pipe-radius', '--glow', '--pulse',
                     }.intersection(args) else None
-                if PUBLISHED_STYLE.items() <= pairs and PUBLISHED_FLAGS <= set(args):
+                if expected_style.items() <= pairs and PUBLISHED_FLAGS <= set(args):
                     return row
 
             row = active_preview(label + '-preview', style_preview)
@@ -426,12 +436,15 @@ def test(d, stack):
             until('saved published style', lambda: tomllib.loads(saved.read_text())['revision'] == start_revision + offset)
             engine = tomllib.loads(saved.read_text())['last_confirmed']['engine']
             require(find_pipes()[0] == first, 'published STYLE restarted the renderer')
-            fields = {'radius', 'camera_speed', 'glow'}
+            fields = {'radius', 'camera_speed', 'glow', 'pulse'}
             expected = {'radius': 1.25, 'camera_speed': 1.5, 'glow': True}
+            if d.args.r7:
+                expected['pulse'] = 1.2
             if reset:
                 require(engine['joints'] == 'teapot' and not fields.intersection(engine), str(engine))
             else:
-                require(engine['joints'] == 'crystal' and all(engine[k] == v for k, v in expected.items()), str(engine))
+                require(engine['joints'] == expected_style['--joints'] and
+                        all(engine[k] == v for k, v in expected.items()), str(engine))
             animation(d, label + '-wallpaper-frames')
             receipt(d, label + '-kept-wallpaper', pid=first, engine=engine)
 
@@ -528,7 +541,9 @@ def main():
     p.add_argument('--evidence', type=Path, required=True)
     p.add_argument('--older-pipes', type=lambda value: Path(value).resolve(strict=True))
     p.add_argument('--published-pipes-style', action='store_true', help='exercise PaperPipes bb0a65c style controls')
+    p.add_argument('--r7', action='store_true', help='exercise PaperPipes 1b7ed4c themes, gear and pulse')
     args = p.parse_args()
+    args.published_pipes_style |= args.r7
     args.with_tray = False
     logs = args.evidence.resolve()
     logs.mkdir(parents=True, exist_ok=False)
