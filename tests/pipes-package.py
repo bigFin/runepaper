@@ -72,12 +72,13 @@ def preview_animation(d, label):
     receipt(d, label, frames=until('two different frames inside Settings preview', changed), crop=[x,y,width,height])
 
 
-def type_field_below(d, label, words, value, *, offset=25):
+def type_field_below(d, label, words, value, *, offset=25, sidebar=False):
     def locate():
         rect = F['window'](d)['rect']
         # Read the sidebar without the moving shader preview beside it.
         crop = (rect['x'], rect['y'], min(310, rect['width']), rect['height'])
-        for line in F['read_ui'](d, label, enlarge=True, crop=crop):
+        options = {'crop': crop} if sidebar else {}
+        for line in F['read_ui'](d, label, enlarge=True, **options):
             for i, word in enumerate(line):
                 if ' '.join(w['text'] for w in line[i:]).casefold().startswith(words.casefold()):
                     return int(word['left']) + 12, int(word['top']) + offset
@@ -107,10 +108,10 @@ def edit_published_style(d, label, *, reset=False):
     push(d, label + '-joints', 'Teapot' if reset else joints)
     package['scroll_details'](d, 10, sidebar=True)
     package['click_scene_widget'](d, label + '-glow', ['glow'])
-    type_field_below(d, label + '-camera-speed', 'Camera speed', '1' if reset else '1.5')
-    type_field_below(d, label + '-radius', 'Pipe radius', '1' if reset else '1.25')
+    type_field_below(d, label + '-camera-speed', 'Camera speed', '1' if reset else '1.5', sidebar=True)
+    type_field_below(d, label + '-radius', 'Pipe radius', '1' if reset else '1.25', sidebar=True)
     if r7:
-        type_field_below(d, label + '-pulse', 'Energy pulse', '0' if reset else '1.2')
+        type_field_below(d, label + '-pulse', 'Energy pulse', '0' if reset else '1.2', sidebar=True)
 
 
 def legacy_preview(d, cli, extra, bare):
