@@ -24,6 +24,10 @@ fn theme_name(theme: PipesTheme) -> &'static str {
         PipesTheme::Mono => "mono",
         PipesTheme::Nord => "nord",
         PipesTheme::Sunset => "sunset",
+        PipesTheme::Tokyo => "tokyo",
+        PipesTheme::Amber => "amber",
+        PipesTheme::Vapor => "vapor",
+        PipesTheme::Aurora => "aurora",
     }
 }
 fn joints_name(joints: PipesJoints) -> &'static str {
@@ -31,6 +35,7 @@ fn joints_name(joints: PipesJoints) -> &'static str {
         PipesJoints::Classic => "classic",
         PipesJoints::Mixed => "mixed",
         PipesJoints::Teapot => "teapot",
+        PipesJoints::Crystal => "crystal",
     }
 }
 fn camera_name(camera: PipesCamera) -> &'static str {
@@ -56,7 +61,11 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
         speed,
         pipe_count,
         camera,
+        camera_speed,
+        radius,
         finish,
+        wireframe,
+        glow,
         ..
     } = engine
     else {
@@ -80,8 +89,20 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
     if *camera != PipesCamera::Static {
         args.extend(["--camera".into(), camera_name(*camera).into()]);
     }
+    if !camera_speed.is_one() {
+        args.extend(["--camera-speed".into(), camera_speed.to_string()]);
+    }
+    if !radius.is_one() {
+        args.extend(["--pipe-radius".into(), radius.to_string()]);
+    }
     if *finish != PipesFinish::Glossy {
         args.extend(["--finish".into(), finish_name(*finish).into()]);
+    }
+    if *wireframe {
+        args.push("--wireframe".into());
+    }
+    if *glow {
+        args.push("--glow".into());
     }
     Ok(args)
 }
@@ -104,6 +125,11 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
             "desktop"
         };
         args.extend(["--audio".into(), "--audio-source".into(), source.into()]);
+    }
+    if let Engine::Pipes { beat_clock, .. } = &profile.engine
+        && let Some(port) = beat_clock.active_port()
+    {
+        args.extend(["--beat-clock".into(), port.to_string()]);
     }
     Ok(args)
 }
@@ -160,8 +186,23 @@ impl PipesRenderer {
         self.0.has_control()
             && old.selected_output == new.selected_output
             && old.render.fps_cap == new.render.fps_cap
-            && matches!((&old.engine, &new.engine),
-                (Engine::Pipes { seed: a, audio: x, .. }, Engine::Pipes { seed: b, audio: y, .. }) if a == b && x == y)
+            && matches!(
+                (&old.engine, &new.engine),
+                (
+                    Engine::Pipes {
+                        seed: a,
+                        audio: x,
+                        beat_clock: ca,
+                        ..
+                    },
+                    Engine::Pipes {
+                        seed: b,
+                        audio: y,
+                        beat_clock: cb,
+                        ..
+                    },
+                ) if a == b && x == y && ca == cb
+            )
     }
 
     pub fn update(
@@ -180,7 +221,11 @@ impl PipesRenderer {
             theme,
             joints,
             camera,
+            camera_speed,
+            radius,
             finish,
+            wireframe,
+            glow,
             speed,
             pipe_count,
             ..
@@ -192,13 +237,42 @@ impl PipesRenderer {
         let seq = self.2;
         let speed = speed.map_or_else(|| "1".into(), |v| v.to_string());
         let pipes = pipe_count.unwrap_or(1);
-        let cmd = format!(
-            "STYLE {seq} theme={} joints={} camera={} finish={} speed={speed} pipes={pipes}\n",
+        let Engine::Pipes {
+            wireframe: old_wireframe,
+            camera_speed: old_camera_speed,
+            radius: old_radius,
+            glow: old_glow,
+            ..
+        } = &old.engine
+        else {
+            unreachable!()
+        };
+        let mut cmd = format!(
+            "STYLE {seq} theme={} joints={} camera={} finish={} speed={speed} pipes={pipes}",
             theme_name(*theme),
             joints_name(*joints),
             camera_name(*camera),
             finish_name(*finish)
         );
+        // Older live-control engines reject unrecognized keys. Only send
+        // new keys when changed, including a reset to the engine default.
+        if old_wireframe != wireframe {
+            cmd.push_str(if *wireframe {
+                " wireframe=on"
+            } else {
+                " wireframe=off"
+            });
+        }
+        if old_camera_speed != camera_speed {
+            cmd.push_str(&format!(" camera-speed={camera_speed}"));
+        }
+        if old_radius != radius {
+            cmd.push_str(&format!(" radius={radius}"));
+        }
+        if old_glow != glow {
+            cmd.push_str(if *glow { " glow=on" } else { " glow=off" });
+        }
+        cmd.push('\n');
         self.0
             .control(&cmd, seq, Instant::now() + Duration::from_secs(2), guard)
     }
@@ -223,7 +297,12 @@ pub fn fixture() -> ConfirmedProfile {
             seed: Some(u64::MAX),
             camera: Default::default(),
             finish: Default::default(),
+            wireframe: false,
+            glow: false,
+            camera_speed: papertoy_profile_store::DropNumber::one(),
+            radius: papertoy_profile_store::DropNumber::one(),
             audio: Default::default(),
+            beat_clock: Default::default(),
         },
         render: papertoy_profile_store::RenderPreferences {
             fps_cap: Some(25),
@@ -258,7 +337,12 @@ fn literal_arguments_and_capabilities() {
         seed: None,
         camera: Default::default(),
         finish: Default::default(),
+        wireframe: false,
+        glow: false,
+        camera_speed: papertoy_profile_store::DropNumber::one(),
+        radius: papertoy_profile_store::DropNumber::one(),
         audio: Default::default(),
+        beat_clock: Default::default(),
     };
     p.render.fps_cap = None;
     assert_eq!(
@@ -365,6 +449,64 @@ pub fn stalled_preview_pid(root: &Path) -> u32 {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn published_geometry_launches_and_live_resets_without_restarting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = mock_binary(root);
+        let old = fixture();
+        let mut edited = old.clone();
+        let Engine::Pipes {
+            joints,
+            camera,
+            camera_speed,
+            radius,
+            glow,
+            ..
+        } = &mut edited.engine
+        else {
+            unreachable!()
+        };
+        *joints = PipesJoints::Crystal;
+        *camera = PipesCamera::Orbit;
+        *camera_speed = 1.5.try_into().unwrap();
+        *radius = 1.25.try_into().unwrap();
+        *glow = true;
+        let style = style(&edited.engine).unwrap();
+        assert_eq!(
+            style,
+            [
+                "--theme",
+                "jade",
+                "--joints",
+                "crystal",
+                "--seed",
+                "18446744073709551615",
+                "--camera",
+                "orbit",
+                "--camera-speed",
+                "1.5",
+                "--pipe-radius",
+                "1.25",
+                "--glow"
+            ]
+        );
+        assert!(args(&edited).unwrap().starts_with(&style));
+        let mut r = PipesRenderer::start(&bin, &old, &AtomicBool::new(false), || Ok(()), false)
+            .unwrap()
+            .unwrap();
+        let pid = fs::read_to_string(root.join("native")).unwrap();
+        r.update(&old, &edited, || Ok(())).unwrap();
+        r.update(&edited, &old, || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("pipes-control")).unwrap(),
+            format!(
+                "{pid} STYLE 1 theme=jade joints=crystal camera=orbit finish=glossy speed=1 pipes=1 camera-speed=1.5 radius=1.25 glow=on\n{pid} STYLE 2 theme=jade joints=mixed camera=static finish=glossy speed=1 pipes=1 camera-speed=1 radius=1 glow=off\n"
+            )
+        );
+        assert_eq!(fs::read_to_string(root.join("native")).unwrap(), pid);
+    }
 
     #[test]
     fn parent_death_kills_a_sigterm_ignoring_preview() {

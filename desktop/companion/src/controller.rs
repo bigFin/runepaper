@@ -117,6 +117,7 @@ pub enum Action {
         AudioMode,
         AudioRecipe,
         AudioControls,
+        store::BeatClockSettings,
         OutputOverrides,
         u8,
     ),
@@ -355,6 +356,7 @@ pub struct Report {
     pub has_saved_wallpaper: bool,
     pub restored_bundle: Option<store::BundleRef>,
     pub restored_brightness: Option<u8>,
+    pub restored_beat_clock: Option<store::BeatClockSettings>,
     pub confirmed_apply: Option<u64>,
     pub waiting_apply: Option<u64>,
     pub retry: bool,
@@ -515,6 +517,7 @@ pub struct Controller {
     #[cfg(test)]
     before_quiet_publication: Option<BeforeProfileOperation>,
     restored_brightness: Option<u8>,
+    restored_beat_clock: Option<store::BeatClockSettings>,
     confirmed_apply: Option<u64>,
     waiting: Option<Candidate>,
     microphone_prompt: Option<(u64, Candidate)>,
@@ -646,6 +649,7 @@ impl Controller {
             #[cfg(test)]
             before_quiet_publication: None,
             restored_brightness: None,
+            restored_beat_clock: None,
             confirmed_apply: None,
             waiting: None,
             microphone_prompt: None,
@@ -1031,6 +1035,7 @@ impl Controller {
             return Ok(None);
         }
         let shader = wire::shader(profile)?;
+        self.restored_beat_clock = Some(shader.beat_clock);
         self.restored = Some((
             profile.selected_output.clone(),
             profile.render,
@@ -1632,13 +1637,14 @@ impl Controller {
                 audio,
                 recipe,
                 mut audio_controls,
+                beat_clock,
                 overrides,
                 brightness,
             ) => {
                 if matches!(&output, DisplayTarget::Named(name) if !wire::valid_output(name)) {
                     return Err("Expected one literal output name.".into());
                 }
-                audio_controls.validate(audio, recipe)?;
+                audio_controls.validate_with_beat_clock(audio, recipe, beat_clock)?;
                 store::validate_brightness(brightness)?;
                 render.validate()?;
                 store::validate_overrides(&overrides)?;
@@ -1746,7 +1752,9 @@ impl Controller {
                     }
                 };
                 // Bundle channels come from the manifest, not the GLSL preference.
-                if matches!(content, store::PaperToyContent::Bundle { .. }) {
+                if matches!(content, store::PaperToyContent::Bundle { .. })
+                    || audio == AudioMode::Off
+                {
                     audio_controls.bind_audio_channel0 = false;
                 }
                 ConfirmedProfile {
@@ -1760,6 +1768,7 @@ impl Controller {
                             mode: audio,
                             recipe,
                             controls: audio_controls,
+                            beat_clock,
                         },
                     },
                 }
@@ -2286,6 +2295,7 @@ impl Controller {
             || r.render != profile.render
             || (profile.selected_output == DisplayTarget::All && r.overrides != profile.overrides)
             || r.audio != shader.audio
+            || r.beat_clock != shader.beat_clock
             || r.audio_controls.bind_audio_channel0 != shader.audio_controls.bind_audio_channel0
         {
             return ApplyPlan::StartOrReplace;
@@ -2293,7 +2303,15 @@ impl Controller {
         let params = r.brightness != shader.brightness
             || r.recipe != shader.recipe
             || r.audio_controls != shader.audio_controls;
-        if params && !r.supports_params {
+        // The pinned renderer accepts clock-only effects at startup, but
+        // managed parameter trials still require capture for reactive values.
+        if params
+            && (!r.supports_params
+                || (r.audio == AudioMode::Off
+                    && (shader.recipe != store::AudioRecipe::ShaderOnly
+                        || shader.audio_controls.time_reactive
+                        || shader.audio_controls.visual_reactive)))
+        {
             return ApplyPlan::StartOrReplace;
         }
         match (r.content_id != shader.content_id(), params) {
@@ -2469,7 +2487,10 @@ impl Controller {
                 // Never overlap surfaces or restart after a rejected live trial.
                 *may_restore = self.take_renderer().is_some_and(|r| {
                     r.papertoy().is_none_or(|r| {
-                        r.brightness != shader.brightness || r.version != shader.version()
+                        r.brightness != shader.brightness
+                            || r.version != shader.version()
+                            || r.beat_clock != shader.beat_clock
+                            || (r.beat_clock.enabled && r.audio == AudioMode::Off)
                     })
                 });
                 *may_restore |= self.stop_renderers();
@@ -2806,6 +2827,7 @@ impl Controller {
             restored_drop: self.restored_drop.take(),
             restored_paperx: self.restored_paperx.take(),
             restored_brightness: self.restored_brightness.take(),
+            restored_beat_clock: self.restored_beat_clock.take(),
             confirmed_apply: self.confirmed_apply.take(),
             ..self.status_report(id, text, quiet_event)
         }

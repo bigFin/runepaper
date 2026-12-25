@@ -251,6 +251,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 mirror,
                 vignette,
                 chromatic,
+                beat_clock,
             } = settings;
             h.update(&[2]);
             match preset {
@@ -326,6 +327,11 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 h.update(&f64::from(*vignette).to_le_bytes());
                 h.update(&f64::from(*chromatic).to_le_bytes());
             }
+            if !beat_clock.is_default() {
+                h.update(b"drop-beat-clock\0");
+                h.update(&[beat_clock.enabled as u8]);
+                h.update(&beat_clock.port.to_le_bytes());
+            }
         }
         Engine::Pipes {
             theme,
@@ -334,8 +340,13 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             speed,
             pipe_count,
             camera,
+            camera_speed,
+            radius,
             finish,
+            wireframe,
+            glow,
             audio,
+            beat_clock,
         } => {
             h.update(&[
                 1,
@@ -348,11 +359,16 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                     PipesTheme::Mono => 5,
                     PipesTheme::Nord => 6,
                     PipesTheme::Sunset => 7,
+                    PipesTheme::Tokyo => 8,
+                    PipesTheme::Amber => 9,
+                    PipesTheme::Vapor => 10,
+                    PipesTheme::Aurora => 11,
                 },
                 match joints {
                     PipesJoints::Classic => 0,
                     PipesJoints::Mixed => 1,
                     PipesJoints::Teapot => 2,
+                    PipesJoints::Crystal => 3,
                 },
                 seed.is_some() as u8,
             ]);
@@ -388,6 +404,21 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                     },
                 ]);
             }
+            if *wireframe {
+                h.update(b"pipes-wireframe\0");
+                h.update(&[1]);
+            }
+            if !beat_clock.is_default() {
+                h.update(b"pipes-beat-clock\0");
+                h.update(&[beat_clock.enabled as u8]);
+                h.update(&beat_clock.port.to_le_bytes());
+            }
+            if !camera_speed.is_one() || !radius.is_one() || *glow {
+                h.update(b"pipes-geometry-motion-glow\0");
+                h.update(&f64::from(*camera_speed).to_le_bytes());
+                h.update(&f64::from(*radius).to_le_bytes());
+                h.update(&[u8::from(*glow)]);
+            }
         }
     }
     match selected_output {
@@ -406,6 +437,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 mode: audio,
                 recipe,
                 controls,
+                beat_clock,
             },
         content: _,
     } = engine
@@ -420,7 +452,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             },
             recipe.wire_id(),
         ]);
-        Some(controls)
+        Some((controls, beat_clock))
     } else {
         None
     };
@@ -431,7 +463,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
         preferences(&mut h, *prefs);
     }
     // Keep existing v1 recovery witnesses valid for default controls.
-    if let Some(audio_controls) = controls
+    if let Some((audio_controls, beat_clock)) = controls
         && (!legacy || *audio_controls != Default::default())
     {
         h.update(&[
@@ -450,6 +482,11 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 audio_controls.visual_style.wire_id(),
                 audio_controls.bind_audio_channel0 as u8,
             ]);
+        }
+        if !legacy && !beat_clock.is_default() {
+            h.update(b"papertoy-beat-clock\0");
+            h.update(&[beat_clock.enabled as u8]);
+            h.update(&beat_clock.port.to_le_bytes());
         }
     }
     h.finalize()
@@ -510,6 +547,7 @@ mod tests {
                     mode,
                     recipe: AudioRecipe::SoftGlow,
                     controls: Default::default(),
+                    beat_clock: Default::default(),
                 },
             },
         }
@@ -535,7 +573,12 @@ mod tests {
                 seed: Some(u64::MAX),
                 camera: Default::default(),
                 finish: Default::default(),
+                wireframe: false,
+                glow: false,
+                camera_speed: store::DropNumber::one(),
+                radius: store::DropNumber::one(),
                 audio: Default::default(),
+                beat_clock: Default::default(),
             },
             ..bundle.clone()
         };
@@ -698,16 +741,17 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hashes.len(), 396);
+        assert_eq!(hashes.len(), 540);
     }
 
     #[test]
-    fn teapot_joints_do_not_alias_legacy_joints_in_recovery() {
+    fn new_joints_do_not_alias_legacy_joints_in_recovery() {
         let mut profile = crate::pipes::fixture();
         let hashes: std::collections::HashSet<_> = [
             PipesJoints::Classic,
             PipesJoints::Mixed,
             PipesJoints::Teapot,
+            PipesJoints::Crystal,
         ]
         .into_iter()
         .map(|value| {
@@ -718,7 +762,38 @@ mod tests {
             identity(7, &profile)
         })
         .collect();
-        assert_eq!(hashes.len(), 3);
+        assert_eq!(hashes.len(), 4);
+    }
+
+    #[test]
+    fn pipes_geometry_fields_independently_extend_recovery_identity() {
+        let base = crate::pipes::fixture();
+        let mut hashes = std::collections::HashSet::new();
+        for motion in [false, true] {
+            for thickness in [false, true] {
+                for lighting in [false, true] {
+                    let mut profile = base.clone();
+                    let Engine::Pipes {
+                        camera_speed,
+                        radius,
+                        glow,
+                        ..
+                    } = &mut profile.engine
+                    else {
+                        unreachable!()
+                    };
+                    if motion {
+                        *camera_speed = 1.25.try_into().unwrap();
+                    }
+                    if thickness {
+                        *radius = 1.25.try_into().unwrap();
+                    }
+                    *glow = lighting;
+                    assert!(hashes.insert(identity(7, &profile)));
+                }
+            }
+        }
+        assert_eq!(hashes.len(), 8);
     }
 
     #[test]
@@ -862,7 +937,12 @@ mod tests {
                 pipe_count: Some(4),
                 camera: Default::default(),
                 finish: Default::default(),
+                wireframe: false,
+                glow: false,
+                camera_speed: store::DropNumber::one(),
+                radius: store::DropNumber::one(),
                 audio: Default::default(),
+                beat_clock: Default::default(),
             };
             p.validate().unwrap();
             hashes.push(identity(7, &p).to_string());

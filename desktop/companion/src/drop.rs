@@ -162,7 +162,7 @@ if sys.argv[4] == '2':
 }
 
 pub const MISSING: &str = "MilkDrop needs the external paperdrop executable. Install it or configure --drop-renderer, then reopen RunePaper.";
-pub const BLENDS: [DropBlend; 10] = [
+pub const BLENDS: [DropBlend; 14] = [
     DropBlend::Mix,
     DropBlend::Add,
     DropBlend::Screen,
@@ -173,6 +173,10 @@ pub const BLENDS: [DropBlend; 10] = [
     DropBlend::RadialSplit,
     DropBlend::BeatCrossfade,
     DropBlend::SpiralWipe,
+    DropBlend::LumaMask,
+    DropBlend::KaleidoMerge,
+    DropBlend::WaveWipe,
+    DropBlend::RingBurst,
 ];
 pub const KALEIDOSCOPES: [u8; 4] = [1, 2, 4, 6];
 
@@ -264,6 +268,10 @@ pub(crate) fn blend_name(mode: DropBlend) -> &'static str {
         DropBlend::RadialSplit => "radial-split",
         DropBlend::BeatCrossfade => "beat-crossfade",
         DropBlend::SpiralWipe => "spiral-wipe",
+        DropBlend::LumaMask => "luma-mask",
+        DropBlend::KaleidoMerge => "kaleido-merge",
+        DropBlend::WaveWipe => "wave-wipe",
+        DropBlend::RingBurst => "ring-burst",
     }
 }
 
@@ -397,6 +405,9 @@ pub fn args(profile: &ConfirmedProfile, microphone_confirmed: bool) -> io::Resul
     if let Some(source) = source {
         args.extend(["--audio".into(), "--audio-source".into(), source.into()]);
     }
+    if let Some(port) = settings(&profile.engine)?.beat_clock.active_port() {
+        args.extend(["--beat-clock".into(), port.to_string()]);
+    }
     Ok(args)
 }
 
@@ -462,6 +473,7 @@ impl DropRenderer {
             return false;
         };
         a.audio == b.audio
+            && a.beat_clock == b.beat_clock
             && ((a.deck_b == b.deck_b && a.deck_b_bundled == b.deck_b_bundled)
                 || (a.deck_b.is_none()
                     && b.deck_b.is_none()
@@ -513,6 +525,17 @@ impl DropRenderer {
         }
         let next_fx = fx(new);
         if fx(old) != next_fx {
+            let mut old_with_blend = old.clone();
+            old_with_blend.blend_mode = new.blend_mode;
+            if fx(&old_with_blend) == next_fx {
+                match send("BLEND", blend_name(new.blend_mode)) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if crate::native::is_unknown_command(&e) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            // Combined FX updates stay atomic; older engines also take the
+            // previous blend modes through FX when BLEND is unavailable.
             send("FX", &next_fx)?;
         }
         Ok(())
@@ -597,10 +620,13 @@ while not (root/'drop-lose-output').exists():
     with (root/'drop-control').open('a') as log:
         log.write(f'{os.getpid()} {command}')
     verb, seq, _ = command.split(' ', 2)
-    assert verb in ('MASHUP', 'FX', 'PRESET', 'DECK_B')
+    assert verb in ('MASHUP', 'FX', 'PRESET', 'DECK_B', 'BLEND')
     if (root/'drop-control-stall').exists() or (seq != '1' and (root/'drop-control-stall-after-first').exists()): continue
     reject = (root/'drop-control-error').exists() or (verb in ('PRESET', 'DECK_B') and (root/'drop-legacy-commands').exists())
-    reply = f'ERR {seq} Refused\n' if reject else f'OK {seq}\n'
+    if verb == 'BLEND' and (root/'drop-legacy-blend').exists():
+        reply = f'ERR {seq} UnknownCommand\n'
+    else:
+        reply = f'ERR {seq} Refused\n' if reject else f'OK {seq}\n'
     os.write(fd, reply.encode())
 os.write(fd,b'WAITING_FOR_OUTPUT\n')
 sys.exit(0)

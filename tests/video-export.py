@@ -246,7 +246,14 @@ def exercise(d, stack, ffmpeg, ffprobe):
     def open_export_options(name):
         if a.source == 'pipes':
             push(d, f'{name}-open-pipes-draft', '3D Pipes')
-            push(d, f'{name}-set-teapot-joints', 'Teapot')
+            if a.published_pipes_style:
+                P['scroll_details'](d, 9, sidebar=True)
+                push(d, f'{name}-set-orbit-camera', 'Orbit')
+                pipes_ui = runpy.run_path(str(Path(__file__).with_name('pipes-package.py')))
+                pipes_ui['edit_published_style'](d, name)
+                P['scroll_details'](d, -25, sidebar=True)
+            else:
+                push(d, f'{name}-set-teapot-joints', 'Teapot')
         elif a.source == 'drop':
             push(d, f'{name}-open-milkdrop-draft', 'MilkDrop')
             push(d, f'{name}-open-deck-a-starters', 'Pick Starter')
@@ -394,8 +401,15 @@ def exercise(d, stack, ffmpeg, ffprobe):
         if a.source in ('pipes', 'drop'):
             argv = json.loads(trace.read_text())
             flag, value = ('--joints', 'teapot') if a.source == 'pipes' else ('--bundled-preset', '10-aurora-warp.milk')
-            require((flag, value) in zip(argv, argv[1:]) and ('--fps', '30') in zip(argv, argv[1:])
-                    and not {'--audio', '--audio-source', '--status-fd', '--output'}.intersection(argv),
+            pairs = set(zip(argv, argv[1:]))
+            expected = {(flag, value), ('--fps', '30')}
+            if a.published_pipes_style:
+                expected.remove((flag, value))
+                expected.update({('--joints', 'crystal'), ('--camera', 'orbit'),
+                                 ('--camera-speed', '1.5'), ('--pipe-radius', '1.25')})
+                require('--glow' in argv, f'missing glow: {argv}')
+            require(expected <= pairs
+                    and not {'--audio', '--audio-source', '--status-fd', '--output', '--beat-clock'}.intersection(argv),
                     f'wrong native renderer arguments (watermark {state}): {argv}')
             shutil.copyfile(trace, d.logs / f'offline-engine-argv-{state}.json')
             receipt(d, 'native draft rendered without live flags', source=a.source, watermark=watermark, argv=argv)
@@ -447,8 +461,11 @@ def main():
         parser.add_argument('--' + name, type=lambda s: Path(s).resolve(strict=True), required=name == 'package')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--silent', action='store_true', help='verify the default 10-second silent export')
+    parser.add_argument('--published-pipes-style', action='store_true', help='exercise PaperPipes bb0a65c style controls')
     parser.add_argument('--source', choices=('glsl', 'pipes', 'drop', 'paperx'), default='glsl')
     args = parser.parse_args()
+    if args.published_pipes_style and args.source != 'pipes':
+        parser.error('--published-pipes-style requires --source pipes')
     if args.source == 'paperx' and not args.paperx and os.environ.get('RUNEPAPER_PAPERX'):
         args.paperx = Path(os.environ['RUNEPAPER_PAPERX']).resolve(strict=True)
     if args.source != 'glsl' and not getattr(args, args.source):

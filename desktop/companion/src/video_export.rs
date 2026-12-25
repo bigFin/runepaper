@@ -235,7 +235,7 @@ fn request(s: &Settings) -> Result<Request, String> {
         Choice::Pipes => Source::Native {
             choice: Choice::Pipes,
             bin: s.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
-            style: crate::pipes::style(&s.pipes.engine()?).map_err(|e| e.to_string())?,
+            style: crate::pipes::style(&s.pipes.engine_for(false)?).map_err(|e| e.to_string())?,
         },
         Choice::Drop => Source::Native {
             choice: Choice::Drop,

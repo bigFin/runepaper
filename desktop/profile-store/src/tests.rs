@@ -64,7 +64,12 @@ fn independent_fixture() -> WallpaperProfile {
                         pipe_count: None,
                         camera: Default::default(),
                         finish: Default::default(),
+                        wireframe: false,
+                        glow: false,
+                        camera_speed: DropNumber::one(),
+                        radius: DropNumber::one(),
                         audio: Default::default(),
+                        beat_clock: Default::default(),
                         joints: PipesJoints::Mixed,
                         seed: Some(u64::MAX),
                     },
@@ -1190,7 +1195,12 @@ fn pipes(seed: Option<u64>) -> ConfirmedProfile {
             pipe_count: None,
             camera: Default::default(),
             finish: Default::default(),
+            wireframe: false,
+            glow: false,
+            camera_speed: DropNumber::one(),
+            radius: DropNumber::one(),
             audio: Default::default(),
+            beat_clock: Default::default(),
             joints: PipesJoints::Mixed,
             seed,
         },
@@ -1479,6 +1489,7 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
         mirror: DropMirror::Off,
         vignette: 0.0.try_into().unwrap(),
         chromatic: 0.0.try_into().unwrap(),
+        beat_clock: Default::default(),
     };
     let profile = ConfirmedProfile {
         engine: Engine::Drop { settings },
@@ -1749,7 +1760,12 @@ fn native_expansions_validate_and_keep_legacy_defaults_absent() {
                 pipe_count: Some(pipe_count),
                 camera: Default::default(),
                 finish: Default::default(),
+                wireframe: false,
+                glow: false,
+                camera_speed: DropNumber::one(),
+                radius: DropNumber::one(),
                 audio: Default::default(),
+                beat_clock: Default::default(),
             };
             let text = toml::to_string(&engine).unwrap();
             assert_eq!(toml::from_str::<Engine>(&text).unwrap(), engine);
@@ -1871,5 +1887,295 @@ fn drop_new_preset_kinds_reject_unknown_fields_and_invalid_seeds() {
             toml::from_str::<DropSettings>(&format!("preset = {{ {preset} }}")).is_err(),
             "{preset}"
         );
+    }
+}
+
+#[test]
+fn round_six_beat_recipes_preserve_wire_ids_and_round_trip() {
+    let all = [
+        (AudioRecipe::ShaderOnly, 0, "shader-only", None),
+        (AudioRecipe::SoftGlow, 1, "soft-glow", None),
+        (AudioRecipe::PulseZoom, 2, "pulse-zoom", None),
+        (AudioRecipe::HeatShift, 3, "heat-shift", None),
+        (AudioRecipe::ImpactFlash, 4, "impact-flash", None),
+        (AudioRecipe::ShockRing, 5, "shock-ring", None),
+        (AudioRecipe::PrismBloom, 6, "prism-bloom", Some(65)),
+        (AudioRecipe::BassRipple, 7, "bass-ripple", Some(65)),
+        (AudioRecipe::KaleidoPulse, 8, "kaleido-pulse", Some(60)),
+        (AudioRecipe::FilmGrain, 9, "film-grain", Some(55)),
+        (AudioRecipe::RadialBlur, 10, "radial-blur", Some(60)),
+        (AudioRecipe::VignettePulse, 11, "vignette-pulse", Some(70)),
+        (AudioRecipe::ScanlineSync, 12, "scanline-sync", Some(65)),
+        (AudioRecipe::ChromaSplit, 13, "chroma-split", Some(70)),
+        (AudioRecipe::ZoomTwist, 14, "zoom-twist", Some(70)),
+    ];
+    let tmp = tempdir().unwrap();
+    let mut prior = None;
+    for (recipe, id, kebab, strength) in all {
+        assert_eq!(recipe.wire_id(), id);
+        assert_eq!(recipe.new_recipe_strength(), strength);
+        if id >= 11 {
+            let mut p = profile("round6");
+            let a = audio(&mut p);
+            a.mode = AudioMode::SystemPlayback;
+            a.recipe = recipe;
+            assert!(p.legacy_glsl().is_none());
+            save_confirmed(tmp.path(), prior.as_ref(), &p).unwrap();
+            let text = fs::read_to_string(tmp.path().join(PROFILE_FILENAME)).unwrap();
+            assert!(text.starts_with("version = 2\n"));
+            assert!(text.contains(&format!("recipe = \"{kebab}\"")));
+            prior = load(tmp.path()).unwrap();
+            assert_eq!(prior.as_ref().unwrap().profile, p);
+        }
+    }
+}
+
+#[test]
+fn round_six_beat_clock_defaults_validation_and_standalone_hybrid() {
+    assert_eq!(
+        BeatClockSettings::default(),
+        BeatClockSettings {
+            enabled: false,
+            port: 41920,
+        }
+    );
+    assert!(BeatClockSettings::default().active_port().is_none());
+    for (port, valid) in [
+        (0, false),
+        (1023, false),
+        (1024, true),
+        (41920, true),
+        (65535, true),
+    ] {
+        let clock = BeatClockSettings {
+            enabled: true,
+            port,
+        };
+        assert_eq!(clock.validate().is_ok(), valid);
+        assert_eq!(clock.active_port(), Some(port));
+    }
+
+    // Backward-compatible omission when default; v2 round-trip when enabled.
+    let tmp = tempdir().unwrap();
+    let mut p = profile("clock");
+    save_confirmed(tmp.path(), None, &p).unwrap();
+    let raw_default = fs::read_to_string(tmp.path().join(PROFILE_FILENAME)).unwrap();
+    assert!(!raw_default.contains("beat_clock"));
+
+    // Standalone beat clock works with AudioMode::Off + recipe + modulation,
+    // does not count as PipeWire audio capture, and still blocks channel0.
+    let mut prior = load(tmp.path()).unwrap();
+    let a = audio(&mut p);
+    a.mode = AudioMode::Off;
+    a.beat_clock = BeatClockSettings {
+        enabled: true,
+        port: 41920,
+    };
+    a.recipe = AudioRecipe::ChromaSplit;
+    a.controls.time_reactive = true;
+    a.controls.visual_reactive = true;
+    a.controls.visual_style = AudioVisualStyle::Vortex;
+    assert!(!p.engine.uses_audio());
+    assert!(p.legacy_glsl().is_none());
+    save_confirmed(tmp.path(), prior.as_ref(), &p).unwrap();
+    let text = fs::read_to_string(tmp.path().join(PROFILE_FILENAME)).unwrap();
+    assert!(text.starts_with("version = 2\n") && text.contains("beat_clock"));
+    prior = load(tmp.path()).unwrap();
+    assert_eq!(prior.as_ref().unwrap().profile, p);
+
+    audio(&mut p).controls.bind_audio_channel0 = true;
+    assert!(p.validate().is_err());
+
+    // Hybrid mode (SystemPlayback + BeatClock + channel0) validates and round-trips.
+    audio(&mut p).mode = AudioMode::SystemPlayback;
+    audio(&mut p).beat_clock.port = 50000;
+    assert!(p.engine.uses_audio());
+    save_confirmed(tmp.path(), prior.as_ref(), &p).unwrap();
+    assert_eq!(load(tmp.path()).unwrap().unwrap().profile, p);
+
+    // Invalid port rejected on PaperToy, Pipes, and Drop.
+    audio(&mut p).beat_clock.port = 1023;
+    assert!(p.validate().is_err());
+    let bad_drop = DropSettings {
+        beat_clock: BeatClockSettings {
+            enabled: true,
+            port: 80,
+        },
+        ..Default::default()
+    };
+    assert!(bad_drop.validate().is_err());
+    let ok_drop = DropSettings {
+        beat_clock: BeatClockSettings {
+            enabled: true,
+            port: 41920,
+        },
+        ..Default::default()
+    };
+    ok_drop.validate().unwrap();
+    let drop_toml = toml::to_string(&ok_drop).unwrap();
+    assert!(drop_toml.contains("beat_clock"));
+    assert_eq!(toml::from_str::<DropSettings>(&drop_toml).unwrap(), ok_drop);
+    assert!(
+        !toml::to_string(&DropSettings::default())
+            .unwrap()
+            .contains("beat_clock")
+    );
+
+    // Separate ports can coexist without sharing a socket or capture stream.
+    let mut multi = WallpaperProfile::Independent {
+        assignments: BTreeMap::from([
+            (
+                "DP-1".into(),
+                Assignment {
+                    render: Default::default(),
+                    engine: Engine::Pipes {
+                        theme: PipesTheme::Tokyo,
+                        joints: PipesJoints::Classic,
+                        seed: None,
+                        speed: None,
+                        pipe_count: None,
+                        camera: Default::default(),
+                        finish: Default::default(),
+                        wireframe: true,
+                        glow: false,
+                        camera_speed: DropNumber::one(),
+                        radius: DropNumber::one(),
+                        audio: AudioMode::Off,
+                        beat_clock: BeatClockSettings {
+                            enabled: true,
+                            port: 41920,
+                        },
+                    },
+                },
+            ),
+            (
+                "DP-2".into(),
+                Assignment {
+                    render: Default::default(),
+                    engine: Engine::Drop { settings: ok_drop },
+                },
+            ),
+        ]),
+        overrides: Default::default(),
+    };
+    assert!(
+        multi
+            .validate()
+            .unwrap_err()
+            .contains("unique across monitors")
+    );
+    let WallpaperProfile::Independent { assignments, .. } = &mut multi else {
+        unreachable!();
+    };
+    let Engine::Drop { settings } = &mut assignments.get_mut("DP-2").unwrap().engine else {
+        unreachable!();
+    };
+    settings.beat_clock.port += 1;
+    multi.validate().unwrap();
+}
+
+#[test]
+fn round_six_drop_blends_round_trip() {
+    for (blend_mode, name) in [
+        (DropBlend::LumaMask, "luma-mask"),
+        (DropBlend::KaleidoMerge, "kaleido-merge"),
+        (DropBlend::WaveWipe, "wave-wipe"),
+        (DropBlend::RingBurst, "ring-burst"),
+    ] {
+        let settings = DropSettings {
+            blend_mode,
+            ..Default::default()
+        };
+        let text = toml::to_string(&settings).unwrap();
+        assert!(text.contains(&format!("blend_mode = \"{name}\"")));
+        assert_eq!(toml::from_str::<DropSettings>(&text).unwrap(), settings);
+    }
+}
+
+#[test]
+fn round_six_pipes_twelve_themes_and_wireframe_round_trip() {
+    let legacy = "kind = 'pipes'\ntheme = 'jade'\njoints = 'mixed'\n";
+    let old: Engine = toml::from_str(legacy).unwrap();
+    let encoded = toml::to_string(&old).unwrap();
+    assert!(!encoded.contains("wireframe") && !encoded.contains("beat_clock"));
+    for (theme, name) in [
+        (PipesTheme::Classic, "classic"),
+        (PipesTheme::Jade, "jade"),
+        (PipesTheme::Everforest, "everforest"),
+        (PipesTheme::Cyber, "cyber"),
+        (PipesTheme::Copper, "copper"),
+        (PipesTheme::Mono, "mono"),
+        (PipesTheme::Nord, "nord"),
+        (PipesTheme::Sunset, "sunset"),
+        (PipesTheme::Tokyo, "tokyo"),
+        (PipesTheme::Amber, "amber"),
+        (PipesTheme::Vapor, "vapor"),
+        (PipesTheme::Aurora, "aurora"),
+    ] {
+        for wireframe in [false, true] {
+            let engine = Engine::Pipes {
+                theme,
+                joints: PipesJoints::Teapot,
+                seed: Some(7),
+                speed: None,
+                pipe_count: None,
+                camera: Default::default(),
+                finish: Default::default(),
+                wireframe,
+                glow: false,
+                camera_speed: DropNumber::one(),
+                radius: DropNumber::one(),
+                audio: AudioMode::Off,
+                beat_clock: Default::default(),
+            };
+            let text = toml::to_string(&engine).unwrap();
+            assert!(text.contains(&format!("theme = \"{name}\"")));
+            assert_eq!(text.contains("wireframe = true"), wireframe);
+            assert_eq!(toml::from_str::<Engine>(&text).unwrap(), engine);
+        }
+    }
+}
+
+#[test]
+fn pipes_published_geometry_round_trips_validates_and_omits_defaults() {
+    let mut profile = pipes(None);
+    let old = "kind = 'pipes'\ntheme = 'jade'\njoints = 'mixed'\n";
+    let legacy: Engine = toml::from_str(old).unwrap();
+    let explicit: Engine = toml::from_str(&format!(
+        "{old}camera_speed = 1.0\nradius = 1.0\nglow = false\n"
+    ))
+    .unwrap();
+    assert_eq!(legacy, explicit);
+    let text = toml::to_string(&explicit).unwrap();
+    assert!(
+        ["camera_speed", "radius", "glow"]
+            .into_iter()
+            .all(|key| !text.contains(key))
+    );
+    for (cam, rad, valid) in [
+        (0.25, 0.5, true),
+        (4., 2., true),
+        (0.249, 1., false),
+        (4.001, 1., false),
+        (1., 0.499, false),
+        (1., 2.001, false),
+    ] {
+        let Engine::Pipes {
+            joints,
+            camera_speed,
+            radius,
+            glow,
+            ..
+        } = &mut profile.engine
+        else {
+            unreachable!()
+        };
+        *joints = PipesJoints::Crystal;
+        *camera_speed = cam.try_into().unwrap();
+        *radius = rad.try_into().unwrap();
+        *glow = true;
+        assert_eq!(profile.validate().is_ok(), valid);
+        let text = toml::to_string(&profile).unwrap();
+        assert_eq!(toml::from_str::<ConfirmedProfile>(&text).unwrap(), profile);
     }
 }

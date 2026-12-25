@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import socket
 import tempfile
 import time
 import tomllib
@@ -17,6 +18,145 @@ F = P['F']
 require, until, live, receipt, push = (F[n] for n in ('require', 'until', 'live', 'receipt', 'push'))
 A, B = F['TARGET'], F['PEER']
 MAGENTA, CYAN, GREEN = (255, 0, 255), (0, 255, 255), (0, 255, 0)
+
+
+def udp_owner(pid, port):
+    addr = f'0100007F:{port:04X}'
+    with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+        entries = Path(f'/proc/{pid}/net/udp').read_text().splitlines()[1:]
+        owned = set()
+        for fd in Path(f'/proc/{pid}/fd').iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                owned.add(os.readlink(fd))
+        return sum(f'socket:[{fields[9]}]' in owned for line in entries
+                   if (fields := line.split())[1] == addr) == 1
+    return False
+
+
+def renderer_argv(pid):
+    return os.fsdecode(Path(f'/proc/{pid}/cmdline').read_bytes()).rstrip('\0').split('\0')
+
+
+def clock_controls(d):
+    click_words = P['click_scene_widget']
+    for i in range(8):
+        lines = F['read_ui'](d, 'beat-clock-controls', enlarge=True)
+        words = ' '.join(w['text'].casefold() for line in lines for w in line)
+        if 'paperbeat' in words or 'beat clock' in words:
+            click_words(d, 'enable-beat-clock', ['beat', 'clock'])
+            return
+        if i == 0 and 'shader & audio' in words and 'audio source' not in words:
+            click_words(d, 'expand-shader-audio', ['shader', '&', 'audio'])
+        P['scroll_details'](d, 3)
+    raise AssertionError('Beat clock control was not rendered')
+
+
+def clock_recipe(d, title):
+    words = title.casefold().split()
+    for _ in range(6):
+        for cutoff in (100, 80, False):
+            for line in F['read_ui'](d, 'find-clock-recipe', threshold=cutoff, enlarge=True):
+                for i in range(len(line) - len(words) + 1):
+                    choice = line[i:i + len(words)]
+                    if [w['text'].casefold() for w in choice] != words:
+                        continue
+                    first, last = choice[0], choice[-1]
+                    x = (int(first['left']) + int(last['left']) + int(last['width'])) // 2
+                    y = int(first['top']) + int(first['height']) // 2
+                    F['click'](d, x, y)
+                    receipt(d, 'pick-clock-recipe', title=title, click=[x, y])
+                    return
+        P['scroll_details'](d, 2)
+    raise AssertionError(f'Beat recipe not rendered: {title}')
+
+
+def round_six_clock(d, profile, children, expect_children):
+    # Require an isolated network namespace for the fixed default port.
+    require([name for _, name in socket.if_nameindex()] == ['lo'], 'run the clock gate in private loopback')
+    earlier = expect_children(A, B)
+    original = profile.read_bytes()
+    P['scroll_details'](d, -40)
+    monitor(d, A)
+    clock_controls(d)
+    clock_recipe(d, 'Vignette Pulse')
+    require(children() == earlier and not udp_owner(earlier[A], 41920)
+            and profile.read_bytes() == original, 'draft-only edits changed playback or saved')
+    push(d, 'apply-default-beat-clock', f'Apply to {A}')
+    first = until('real PaperToy listener on default UDP port', lambda: (pid if (pid := children().get(A))
+                                                                        and udp_owner(pid, 41920) else None))
+    until('default port saved', lambda: profile.read_bytes() != original)
+    expect_children(A, B)
+    argv = renderer_argv(first)
+    require('--no-audio' in argv and 'vignette-pulse' in argv and '--audio-reactive' not in argv
+            and children()[B] == earlier[B], 'clock-only Apply opened capture or touched its peer')
+    receipt(d, 'clock-only applied with default loopback socket', pid=first, port=41920, peer=earlier[B])
+    F['pixels'](d, 'clock-no-signal-is-neutral', A, GREEN, corners_only=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        def painted_beat():
+            sender.sendto(b'PAPERBEAT/1 120 64 4 1 0 runepaper-test', ('127.0.0.1', 41920))
+            w, h, rgb, ppm = F['frame'](d, A)
+            corners = [rgb[(y*w+x)*3+1] for x, y in [(2, 2), (w-3, h-3)]]
+            if all(10 < g < 250 for g in corners):
+                (d.logs / 'clock-signal-pixels.ppm').write_bytes(ppm)
+                return corners
+        receipt(d, 'PAPERBEAT packet visibly dimmed the vignette corners', green=until('beat-clock pixels', painted_beat))
+    F['pixels'](d, 'clock-expired-is-neutral', A, GREEN, corners_only=True)
+
+    before = profile.read_bytes()
+    # The last argument is a per-launch staging filename, not a renderer setting.
+    previous_args = renderer_argv(earlier[B])[:-1]
+    require('--beat-clock' not in previous_args, 'peer already has a beat clock')
+    F['pixels'](d, 'busy-port-baseline', B, CYAN)
+    receipt(d, 'saved peer before clock edits', pid=earlier[B], argv=previous_args)
+    P['scroll_details'](d, -40)
+    monitor(d, B)
+    clock_controls(d)
+    push(d, 'reject-duplicate-port', f'Apply to {B}')
+    P['S']['status'](d, 'duplicate-port-message', 'must be unique across monitors')
+    require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before,
+            'duplicate port replaced a renderer or changed the profile')
+
+    P['click_scene_widget'](d, 'beat-clock-port-edit', ['41920'])
+    P['ctrl_key'](d, 'a')
+    d.run('wtype', '-s', '150', '-d', '70', '41921', '-s', '100')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+        blocker.bind(('127.0.0.1', 41921))
+        push(d, 'apply-busy-port', f'Apply to {B}')
+
+        def restored_peer():
+            pid = children().get(B)
+            if pid is not None and not Path(f'/proc/{earlier[B]}').exists():
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    if renderer_argv(pid)[:-1] == previous_args:
+                        return pid
+
+        restored = until('busy port restored the saved peer renderer arguments', restored_peer)
+        F['pixels'](d, 'busy-port-restored-wallpaper', B, CYAN)
+        require(expect_children(A, B) == {A: first, B: restored} and restored_peer() == restored
+                and not udp_owner(restored, 41921) and profile.read_bytes() == before,
+                'busy port did not keep the restored wallpaper and saved profile')
+        receipt(d, 'saved peer repainted while alternate port was still blocked', pid=restored,
+                argv=renderer_argv(restored)[:-1], port=41921, unchanged_pid=first)
+    push(d, 'apply-available-port', f'Apply to {B}')
+    second = until('real PaperToy listener on alternate port', lambda: (pid if (pid := children().get(B))
+                                                                       and udp_owner(pid, 41921) else None))
+    until('alternate port saved', lambda: profile.read_bytes() != before)
+    expect_children(A, B)
+    require(children()[A] == first, 'starting the second clock touched the first monitor')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        for port in (41920, 41921):
+            sender.sendto(b'PAPERBEAT/1 120 64.25 4 1 0 runepaper-test', ('127.0.0.1', port))
+    receipt(d, 'separate sockets after duplicate and busy-port failures', monitors={A: first, B: second})
+    push(d, 'pause-beat-clock', 'Pause wallpaper')
+    expect_children()
+    until('paused clock renderer PIDs were reaped', lambda: not any(
+        Path(f'/proc/{pid}').exists() for pid in (first, second)))
+    for port in (41920, 41921):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(('127.0.0.1', port))
+    push(d, 'restore-beat-clock', 'Resume wallpaper')
+    resumed = expect_children(A, B)
+    until('Resume restored both clocks', lambda: udp_owner(resumed[A], 41920) and udp_owner(resumed[B], 41921))
 
 
 def monitor(d, output):
@@ -150,6 +290,9 @@ def test(d, stack):
             require(profile.read_bytes() == raw, 'Pause, Resume, or Quiet wrote launcher.toml')
             receipt(d, 'both monitors restored', quiet=quiet, children=resumed)
 
+        if d.args.round6_clock:
+            round_six_clock(d, profile, children, expect_children)
+
         push(d, 'quit', 'Quit Papertoy Desktop')
         quit_status = app.wait(timeout=8)
         remaining = [pid for pid in sorted(pids) if Path(f'/proc/{pid}').exists()]
@@ -164,6 +307,7 @@ def main():
         parser.add_argument('--' + option, type=lambda value: Path(value).resolve(strict=True),
                             required=option in ('package', 'renderer'))
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--round6-clock', action='store_true')
     parser.set_defaults(with_tray=False)
     args = parser.parse_args()
     evidence = args.evidence.resolve()

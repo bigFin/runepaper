@@ -161,9 +161,14 @@ pub(super) struct PipesDraft {
     joints: PipesJoints,
     camera: PipesCamera,
     finish: PipesFinish,
+    wireframe: bool,
+    glow: bool,
     audio: AudioMode,
+    beat_clock: crate::audio_editor::BeatClockDraft,
     seed: rune::TextEdit,
     speed: rune::TextEdit,
+    camera_speed: rune::TextEdit,
+    radius: rune::TextEdit,
     pipe_count: rune::TextEdit,
     rate: rune::TextEdit,
     output: DisplayTarget,
@@ -190,6 +195,7 @@ pub(super) struct MonitorDraft {
     audio: AudioMode,
     recipe: AudioRecipe,
     audio_draft: crate::audio_editor::Draft,
+    beat_clock: crate::audio_editor::BeatClockDraft,
     audio_editor: crate::audio_editor::Editor,
 }
 
@@ -219,9 +225,14 @@ impl Default for PipesDraft {
             joints: PipesJoints::Classic,
             camera: Default::default(),
             finish: Default::default(),
+            wireframe: false,
+            glow: false,
             audio: Default::default(),
+            beat_clock: Default::default(),
             seed: Default::default(),
             speed: Default::default(),
+            camera_speed: Default::default(),
+            radius: Default::default(),
             pipe_count: Default::default(),
             rate: Default::default(),
             output: DisplayTarget::All,
@@ -238,8 +249,13 @@ impl PipesDraft {
             speed,
             pipe_count,
             camera,
+            camera_speed,
+            radius,
             finish,
+            wireframe,
+            glow,
             audio,
+            beat_clock,
         } = profile.engine
         else {
             return None;
@@ -252,9 +268,14 @@ impl PipesDraft {
             joints,
             camera,
             finish,
+            wireframe,
+            glow,
             audio,
+            beat_clock: beat_clock.into(),
             seed: field(seed),
             speed: field(speed),
+            camera_speed: field((!camera_speed.is_one()).then_some(camera_speed)),
+            radius: field((!radius.is_one()).then_some(radius)),
             pipe_count: field(pipe_count),
             rate: field(profile.render.fps_cap),
             output: profile.selected_output.clone(),
@@ -267,7 +288,11 @@ impl PipesDraft {
             ..Self::default()
         }
     }
-    pub(super) fn engine(&self) -> Result<Engine, &'static str> {
+    fn engine(&self) -> Result<Engine, &'static str> {
+        self.engine_for(true)
+    }
+
+    pub(super) fn engine_for(&self, live: bool) -> Result<Engine, &'static str> {
         let seed = if self.seed.text.is_empty() {
             None
         } else {
@@ -307,6 +332,26 @@ impl PipesDraft {
                     .ok_or("Enter a pipe count from 1 to 8, or leave it blank.")?,
             )
         };
+        let beat_clock = if live {
+            self.beat_clock.settings()?
+        } else {
+            Default::default()
+        };
+        fn multiplier(
+            field: &rune::TextEdit,
+            range: std::ops::RangeInclusive<f64>,
+            error: &'static str,
+        ) -> Result<papertoy_profile_store::DropNumber, &'static str> {
+            let raw = field.text.trim();
+            if raw.is_empty() {
+                return Ok(papertoy_profile_store::DropNumber::one());
+            }
+            raw.parse::<f64>()
+                .ok()
+                .filter(|v| range.contains(v))
+                .and_then(|v| papertoy_profile_store::DropNumber::try_from(v).ok())
+                .ok_or(error)
+        }
         Ok(Engine::Pipes {
             theme: self.theme,
             joints: self.joints,
@@ -314,8 +359,21 @@ impl PipesDraft {
             speed,
             pipe_count,
             camera: self.camera,
+            camera_speed: multiplier(
+                &self.camera_speed,
+                0.25..=4.,
+                "Enter a camera speed from 0.25 to 4, or leave it blank.",
+            )?,
+            radius: multiplier(
+                &self.radius,
+                0.5..=2.,
+                "Enter a pipe radius from 0.5 to 2, or leave it blank.",
+            )?,
             finish: self.finish,
-            audio: self.audio,
+            wireframe: self.wireframe,
+            glow: self.glow,
+            audio: if live { self.audio } else { AudioMode::Off },
+            beat_clock,
         })
     }
     fn profile(&self) -> Result<ConfirmedProfile, &'static str> {
@@ -455,6 +513,7 @@ pub struct Settings {
     pub supports_wallpaper_audio: bool,
     pub audio_preferences: crate::audio_preferences::Store,
     pub audio_draft: crate::audio_editor::Draft,
+    pub(crate) beat_clock: crate::audio_editor::BeatClockDraft,
     pub audio_editor: crate::audio_editor::Editor,
     pub(super) preference_draft: PreferenceDraftState,
     pub(super) listing: Arc<Listing>,
@@ -635,6 +694,7 @@ impl Settings {
             audio: std::mem::take(&mut self.audio),
             recipe: std::mem::take(&mut self.recipe),
             audio_draft: std::mem::take(&mut self.audio_draft),
+            beat_clock: std::mem::take(&mut self.beat_clock),
             audio_editor: std::mem::take(&mut self.audio_editor),
         }
     }
@@ -658,6 +718,7 @@ impl Settings {
         self.audio = d.audio;
         self.recipe = d.recipe;
         self.audio_draft = d.audio_draft;
+        self.beat_clock = d.beat_clock;
         self.audio_editor = d.audio_editor;
         self.editing_overrides = false;
         self.editing_name = None;
@@ -712,6 +773,7 @@ impl Settings {
                 draft.audio = audio.mode;
                 draft.recipe = audio.recipe;
                 draft.audio_draft = audio.controls.into();
+                draft.beat_clock = audio.beat_clock.into();
             }
             Engine::Pipes { .. } => {
                 draft.workspace = Workspace::Pipes;
@@ -816,6 +878,7 @@ impl Settings {
             return;
         };
         profile.engine.disable_audio();
+        profile.engine.disable_beat_clock();
         let mut draft = Self::monitor_draft_from(profile, Some(source));
         let generation = self.next_draft_generation();
         draft.source_generation = generation;
@@ -967,6 +1030,7 @@ impl Settings {
                         if effects == submitted[AudioEdit::Effects as usize] {
                             self.recipe = a.recipe;
                             self.audio_draft = a.controls.into();
+                            self.beat_clock = a.beat_clock.into();
                             self.audio_editor.clear_effects();
                         }
                     }
@@ -993,6 +1057,7 @@ impl Settings {
                         if effects == submitted[AudioEdit::Effects as usize] {
                             draft.recipe = a.recipe;
                             draft.audio_draft = a.controls.into();
+                            draft.beat_clock = a.beat_clock.into();
                             draft.audio_editor.clear_effects();
                         }
                     }
@@ -1364,7 +1429,10 @@ impl Settings {
             }
             Workspace::Pipes => {
                 return Some((
-                    Document::Pipes(self.pipes_renderer.clone()?, self.pipes.engine().ok()?),
+                    Document::Pipes(
+                        self.pipes_renderer.clone()?,
+                        self.pipes.engine_for(false).ok()?,
+                    ),
                     None,
                 ));
             }
@@ -1965,8 +2033,12 @@ impl Settings {
                             _ => origin.clone(),
                         };
                         let spec = spec.as_ref()?;
+                        let mut global = self.audio_preferences.global().unwrap_or_default();
+                        if per_monitor && let Ok(shader) = crate::wire::shader(spec) {
+                            global.beat_clock = shader.beat_clock;
+                        }
                         let (audio, recipe, controls) = crate::audio_preferences::resolve(
-                            self.audio_preferences.global().unwrap_or_default(),
+                            global,
                             self.audio_preferences.item(&preferences_path),
                         );
                         if automatic && audio.uses_microphone() {
@@ -1988,6 +2060,7 @@ impl Settings {
                             audio,
                             recipe,
                             controls,
+                            global.beat_clock,
                             spec.overrides.clone(),
                             brightness,
                         );
@@ -2564,6 +2637,7 @@ impl Settings {
                     audio,
                     recipe,
                     controls,
+                    beat_clock: r.restored_beat_clock.unwrap_or_default(),
                 });
             }
             if !self.draft_explicit {
@@ -2772,10 +2846,9 @@ impl Settings {
         };
         let effective = self.effective_render(defaults, connector);
         // Save the raw defaults separately from the resolved Apply snapshot.
-        let (audio, recipe, controls) = if self.supports_wallpaper_audio {
+        let (audio, recipe, controls, beat_clock) = if self.supports_wallpaper_audio {
             match if self.per_monitor {
-                self.preview_draft(self.selected().map(PathBuf::as_path))
-                    .map(|(mode, recipe, controls, _)| (mode, recipe, controls))
+                self.monitor_audio_for_apply(self.selected().map(PathBuf::as_path))
             } else {
                 self.save_audio_for_apply()
             } {
@@ -2786,7 +2859,12 @@ impl Settings {
                 }
             }
         } else {
-            (AudioMode::Off, AudioRecipe::ShaderOnly, Default::default())
+            (
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                Default::default(),
+            )
         };
         let wallpaper = Wallpaper { policy, defaults };
         let saved = self.render_preferences.wallpaper();
@@ -2799,7 +2877,7 @@ impl Settings {
             return;
         }
         self.send_wallpaper(Action::Apply(
-            shader, output, effective, audio, recipe, controls, overrides, brightness,
+            shader, output, effective, audio, recipe, controls, beat_clock, overrides, brightness,
         ));
     }
     pub fn ready(&mut self) {
@@ -2860,8 +2938,18 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
     let controls = col().gap(space::S3).child(section_card(k, "Audio Source")
         .child(modes)
         .children(s.meter_available().then(|| meter_controls(s, k, Page::Wallpaper)))
-        .child(caption(k, "System playback listens to desktop audio. Microphone needs confirmation each time wallpaper starts.")));
-    if s.audio == AudioMode::Off {
+        .child(caption(k, "System playback listens to desktop audio. Microphone needs confirmation each time wallpaper starts."))
+        .child(crate::audio_editor::beat_clock_row(
+            k,
+            &s.beat_clock,
+            "papertoy",
+            Settings::toggle_beat_clock,
+            |s| &mut s.beat_clock.port,
+            |s, _| {
+                s.mark_audio_edit(AudioEdit::Effects);
+            },
+        )));
+    if s.audio == AudioMode::Off && !s.beat_clock.enabled {
         return controls;
     }
     let mut recipes = row().flex_wrap().gap(space::S2);
@@ -2961,7 +3049,7 @@ impl Settings {
         }
         self.mark_audio_edit(AudioEdit::Mode);
         let previous_recipe = self.recipe;
-        if mode == AudioMode::Off {
+        if mode == AudioMode::Off && !self.beat_clock.enabled {
             self.recipe = AudioRecipe::ShaderOnly;
         } else if self.audio == AudioMode::Off
             && self.recipe == AudioRecipe::ShaderOnly
@@ -2972,6 +3060,15 @@ impl Settings {
         self.audio = mode;
         if self.recipe != previous_recipe {
             self.audio_edits[AudioEdit::Effects as usize] = self.next_draft_generation();
+        }
+        self.refresh_test_beat();
+    }
+
+    pub(crate) fn toggle_beat_clock(&mut self) {
+        self.mark_audio_edit(AudioEdit::Effects);
+        self.beat_clock.enabled = !self.beat_clock.enabled;
+        if !self.beat_clock.enabled && self.audio == AudioMode::Off {
+            self.recipe = AudioRecipe::ShaderOnly;
         }
         self.refresh_test_beat();
     }
@@ -3809,6 +3906,10 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
         ("Mono", PipesTheme::Mono),
         ("Nord", PipesTheme::Nord),
         ("Sunset", PipesTheme::Sunset),
+        ("Tokyo", PipesTheme::Tokyo),
+        ("Amber", PipesTheme::Amber),
+        ("Vapor", PipesTheme::Vapor),
+        ("Aurora", PipesTheme::Aurora),
     ] {
         themes = themes.child(
             crate::displays::choice(k, label, s.pipes.theme == theme, move |s| {
@@ -3850,6 +3951,64 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                 edit(s, tx);
             })
             .build(k),
+        )
+        .child(
+            row()
+                .flex_wrap()
+                .gap(space::S3)
+                .child(
+                    Checkbox::new(s.pipes.wireframe)
+                        .label("Wireframe")
+                        .on_toggle(|s: &mut Settings| {
+                            s.invalidate_microphone_prompt();
+                            s.pipes.touched = true;
+                            s.pipes.wireframe = !s.pipes.wireframe;
+                            s.request_preview();
+                        })
+                        .build(k)
+                        .key("pipes-wireframe"),
+                )
+                .child(
+                    Checkbox::new(s.pipes.glow)
+                        .label("Glow")
+                        .on_toggle(|s: &mut Settings| {
+                            s.invalidate_microphone_prompt();
+                            s.pipes.touched = true;
+                            s.pipes.glow = !s.pipes.glow;
+                            s.request_preview();
+                        })
+                        .build(k)
+                        .key("pipes-glow"),
+                ),
+        )
+        .child(
+            row()
+                .flex_wrap()
+                .gap(space::S2)
+                .child(
+                    col().child(caption("Camera speed (0.25–4.0)")).child(
+                        TextInput::new(&s.pipes.camera_speed)
+                            .label("Camera speed (0.25–4.0)")
+                            .placeholder("1 (default)")
+                            .on_edit(|s: &mut Settings| &mut s.pipes.camera_speed)
+                            .on_change(edit)
+                            .build(k)
+                            .key("pipes-camera-speed")
+                            .w(110.),
+                    ),
+                )
+                .child(
+                    col().child(caption("Pipe radius (0.5–2.0)")).child(
+                        TextInput::new(&s.pipes.radius)
+                            .label("Pipe radius (0.5–2.0)")
+                            .placeholder("1 (default)")
+                            .on_edit(|s: &mut Settings| &mut s.pipes.radius)
+                            .on_change(edit)
+                            .build(k)
+                            .key("pipes-radius")
+                            .w(110.),
+                    ),
+                ),
         );
     col()
         .min_w(0.)
@@ -3864,7 +4023,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                 .child(caption("Joints"))
                 .child(
                     SegmentedControl::new(
-                        &["Classic", "Mixed", "Teapot"],
+                        &["Classic", "Mixed", "Teapot", "Crystal"],
                         Some(s.pipes.joints as usize),
                     )
                     .label("Joints")
@@ -3876,6 +4035,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                             PipesJoints::Classic,
                             PipesJoints::Mixed,
                             PipesJoints::Teapot,
+                            PipesJoints::Crystal,
                         ][i];
                         s.request_preview();
                     })
@@ -3955,6 +4115,21 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                 )
                 .child(caption(
                     "Preview does not use audio devices. Microphone capture requires confirmation.",
+                ))
+                .child(crate::audio_editor::beat_clock_row(
+                    k,
+                    &s.pipes.beat_clock,
+                    "pipes",
+                    |s| {
+                        s.invalidate_microphone_prompt();
+                        s.pipes.touched = true;
+                        s.pipes.beat_clock.enabled = !s.pipes.beat_clock.enabled;
+                    },
+                    |s| &mut s.pipes.beat_clock.port,
+                    |s, _| {
+                        s.invalidate_microphone_prompt();
+                        s.pipes.touched = true;
+                    },
                 )),
         )
         .children(s.pipes.engine().err().map(caption))
@@ -6001,6 +6176,30 @@ print('RESTART_QUEUED')
     }
 
     #[test]
+    fn pipes_published_fields_round_trip_and_validate_for_wallpaper_and_preview() {
+        let mut draft = PipesDraft::default();
+        draft.joints = PipesJoints::Crystal;
+        draft.camera = PipesCamera::Drift;
+        draft.glow = true;
+        draft.camera_speed = rune::TextEdit::new("2.5");
+        draft.radius = rune::TextEdit::new("0.75");
+        let profile = draft.profile().unwrap();
+        assert_eq!(
+            PipesDraft::from_profile(&profile)
+                .unwrap()
+                .profile()
+                .unwrap(),
+            profile
+        );
+        assert_eq!(draft.engine_for(false).unwrap(), profile.engine);
+        draft.radius = rune::TextEdit::new("NaN");
+        assert!(draft.engine_for(false).unwrap_err().contains("pipe radius"));
+        draft.radius = Default::default();
+        draft.camera_speed = rune::TextEdit::new("4.01");
+        assert!(draft.profile().unwrap_err().contains("camera speed"));
+    }
+
+    #[test]
     fn pipes_drafts_restore_themes_and_optional_motion() {
         for theme in [
             PipesTheme::Classic,
@@ -6020,7 +6219,12 @@ print('RESTART_QUEUED')
                         pipe_count,
                         camera: Default::default(),
                         finish: Default::default(),
+                        wireframe: false,
+                        glow: false,
+                        camera_speed: papertoy_profile_store::DropNumber::one(),
+                        radius: papertoy_profile_store::DropNumber::one(),
                         audio: Default::default(),
+                        beat_clock: Default::default(),
                     },
                     ..crate::pipes::fixture()
                 };
@@ -6402,6 +6606,7 @@ print('RESTART_QUEUED')
                 AudioRecipe::ShaderOnly,
                 Default::default(),
                 Default::default(),
+                Default::default(),
                 100,
             ));
             let Job(id, _, _) = jobs.recv().unwrap();
@@ -6593,7 +6798,7 @@ print('RESTART_QUEUED')
         s.apply(&mut Tx::default());
         let Job(
             _,
-            Action::Apply(_, _, _, AudioMode::Off, AudioRecipe::ShaderOnly, controls, _, _),
+            Action::Apply(_, _, _, AudioMode::Off, AudioRecipe::ShaderOnly, controls, _, _, _),
             _,
         ) = jobs.try_recv().unwrap()
         else {
@@ -6626,6 +6831,7 @@ print('RESTART_QUEUED')
                 time_strength_percent: 200,
                 ..Default::default()
             },
+            beat_clock: Default::default(),
         };
         let report = || Report {
             id: 1,
@@ -6642,7 +6848,12 @@ print('RESTART_QUEUED')
         };
         s.generation = 1;
         s.report(report());
-        assert_eq!(s.audio_draft.global(s.audio, s.recipe).unwrap(), global);
+        assert_eq!(
+            s.audio_draft
+                .global(s.audio, s.recipe, s.beat_clock.settings().unwrap())
+                .unwrap(),
+            global
+        );
         s.audio_preferences
             .save_item(
                 &path,
@@ -6655,8 +6866,11 @@ print('RESTART_QUEUED')
             .unwrap();
         assert!(jobs.try_recv().is_err());
         s.apply(&mut Tx::default());
-        let Job(_, Action::Apply(ShaderSource::Confirmed, _, _, audio, recipe, controls, _, _), _) =
-            jobs.try_recv().unwrap()
+        let Job(
+            _,
+            Action::Apply(ShaderSource::Confirmed, _, _, audio, recipe, controls, _, _, _),
+            _,
+        ) = jobs.try_recv().unwrap()
         else {
             panic!("expected Apply")
         };
@@ -6675,7 +6889,14 @@ print('RESTART_QUEUED')
         restored.restored.as_mut().unwrap().4 = controls;
         fresh.report(restored);
         assert_eq!(
-            fresh.audio_draft.global(fresh.audio, fresh.recipe).unwrap(),
+            fresh
+                .audio_draft
+                .global(
+                    fresh.audio,
+                    fresh.recipe,
+                    fresh.beat_clock.settings().unwrap(),
+                )
+                .unwrap(),
             global
         );
     }
@@ -7203,6 +7424,7 @@ print('RESTART_QUEUED')
             AudioRecipe::ShaderOnly,
             Default::default(),
             Default::default(),
+            Default::default(),
             100,
         ));
         assert!(jobs.try_recv().is_err());
@@ -7455,6 +7677,7 @@ print('RESTART_QUEUED')
             AudioRecipe::ShaderOnly,
             Default::default(),
             Default::default(),
+            Default::default(),
             40,
         ));
         assert!(matches!(rx.try_recv(), Ok(Job(1, Action::Apply(..), 0))));
@@ -7498,7 +7721,7 @@ print('RESTART_QUEUED')
                 .or_default()
                 .quality = Quality::Economy;
             s.apply(&mut Tx::default());
-            let Job(_, Action::Apply(_, DisplayTarget::All, global, _, _, _, overrides, _), _) =
+            let Job(_, Action::Apply(_, DisplayTarget::All, global, _, _, _, _, overrides, _), _) =
                 rx.try_recv().unwrap()
             else {
                 panic!("expected Apply on All Displays")
@@ -7539,7 +7762,7 @@ print('RESTART_QUEUED')
         s.override_drafts.entry("DP-1".into()).or_default().quality = Quality::Economy;
         s.override_drafts.entry("DP-2".into()).or_default();
         s.apply(&mut Tx::default());
-        let Job(_, Action::Apply(_, _, effective, _, _, _, overrides, _), _) =
+        let Job(_, Action::Apply(_, _, effective, _, _, _, _, overrides, _), _) =
             rx.try_recv().unwrap()
         else {
             panic!("expected Apply")
@@ -7760,12 +7983,13 @@ print('RESTART_QUEUED')
             AudioRecipe::ShaderOnly,
             Default::default(),
             Default::default(),
+            Default::default(),
             100,
         ));
         s.draft = Some("/second".into());
         s.send(Action::Retry);
         assert!(
-            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,_,100),0)) if p==std::path::Path::new("/first"))
+            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,_,_,100),0)) if p==std::path::Path::new("/first"))
         );
         assert!(rx.try_recv().is_err());
         s.report(Report {

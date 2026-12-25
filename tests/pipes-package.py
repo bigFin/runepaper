@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 package = runpy.run_path(str(Path(__file__).with_name('desktop-package.py')))
@@ -71,16 +72,37 @@ def preview_animation(d, label):
     receipt(d, label, frames=until('two different frames inside Settings preview', changed), crop=[x,y,width,height])
 
 
-def type_field_below(d, label, words, value):
+def type_field_below(d, label, words, value, *, offset=25):
     def locate():
         for line in F['read_ui'](d, label, enlarge=True):
             for i, word in enumerate(line):
                 if ' '.join(w['text'] for w in line[i:]).casefold().startswith(words.casefold()):
-                    return int(word['left']) + 12, int(word['top']) + 25
-    x, y = until(f'visible field label {words}', locate)
+                    return int(word['left']) + 12, int(word['top']) + offset
+    def settled():
+        first = locate()
+        if first is not None:
+            time.sleep(.35)
+            if locate() == first:
+                return first
+    x, y = until(f'visible settled field label {words}', settled)
     F['click'](d, x, y)
-    d.run('wtype', '-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '-s', '150', '-d', '100', value)
+    package['ctrl_key'](d, 'a')
+    d.run('wtype', '-s', '150', '-d', '70', value, '-s', '100')
     receipt(d, label, value=value, click=[x,y])
+
+
+PUBLISHED_STYLE = {'--joints': 'crystal', '--camera': 'orbit',
+                   '--camera-speed': '1.5', '--pipe-radius': '1.25'}
+PUBLISHED_FLAGS = {'--glow'}
+
+
+def edit_published_style(d, label, *, reset=False):
+    package['scroll_details'](d, -30, sidebar=True)
+    push(d, label + '-joints', 'Teapot' if reset else 'Crystal')
+    package['scroll_details'](d, 10, sidebar=True)
+    package['click_scene_widget'](d, label + '-glow', ['glow'])
+    type_field_below(d, label + '-camera-speed', 'Camera speed', '1' if reset else '1.5')
+    type_field_below(d, label + '-radius', 'Pipe radius', '1' if reset else '1.25')
 
 
 def legacy_preview(d, cli, extra, bare):
@@ -115,7 +137,8 @@ def legacy_preview(d, cli, extra, bare):
         pid, _, argv = until('owned legacy Pipes wallpaper', lambda: next(
             (child for child in engine_children(owner.pid, old) if '--status-fd' in child[2]), None))
         require((d.args.older_pipes or control_marker.exists()) and
-                not {'--camera', '--finish', '--audio', '--audio-source', '--live-control'}.intersection(argv), str(argv))
+                not {'--camera', '--camera-speed', '--pipe-radius', '--glow', '--finish',
+                     '--audio', '--audio-source', '--live-control'}.intersection(argv), str(argv))
         S['status'](d, 'older-pipes-confirmed', 'Confirmed 3D Pipes')
         animation(d, 'legacy-defaults-wallpaper-frames')
         receipt(d, 'legacy Pipes wallpaper omitted new default flags', pid=pid, argv=argv)
@@ -291,7 +314,7 @@ def test(d, stack):
             return row
 
         active_preview('Classic animated preview', lambda: themed('classic'))
-        for theme in ('Jade', 'Cyber', 'Mono'):
+        for theme in ('Jade', 'Cyber', 'Mono', 'Tokyo', 'Amber', 'Vapor', 'Aurora'):
             push(d, 'theme-' + theme.lower(), theme)
             active_preview(theme + ' animated preview', lambda: themed(theme.lower()))
         push(d, 'theme-everforest', 'Everforest')
@@ -355,6 +378,63 @@ def test(d, stack):
                     'STYLE restarted renderer or saved the wrong joints')
             animation(d, 'wallpaper-after-' + value)
         receipt(d, 'Teapot and Mixed STYLE kept the same wallpaper PID', pid=first, revisions=[start_revision + 1, start_revision + 2])
+        for offset, (theme, wireframe) in enumerate([('Aurora', True), ('Sunset', False)], 3):
+            push(d, 'live-theme-' + theme.lower(), theme)
+            package['scroll_details'](d, 9, sidebar=True)
+            package['click_scene_widget'](d, 'wireframe', ['wireframe'])
+            package['scroll_details'](d, -9, sidebar=True)
+            def wire_preview():
+                row = themed(theme.lower())
+                if row and ('--wireframe' in row[2]) == wireframe:
+                    return row
+            row = active_preview(theme + ' wireframe preview', wire_preview)
+            require(('--wireframe' in row[2]) == wireframe, 'wrong preview wireframe')
+            push(d, 'apply-theme-' + theme.lower(), 'Apply wallpaper')
+            until('saved live theme and wireframe', lambda: tomllib.loads(saved.read_text())['revision'] == start_revision + offset)
+            engine = tomllib.loads(saved.read_text())['last_confirmed']['engine']
+            require(find_pipes()[0] == first and engine['theme'] == theme.lower()
+                    and engine.get('wireframe', False) == wireframe,
+                    'STYLE restarted or saved the wrong theme/wireframe')
+            animation(d, 'wallpaper-after-' + theme.lower())
+
+        published_edits = [(5, False), (6, True)] if d.args.published_pipes_style else []
+        for offset, reset in published_edits:
+            label = 'published-style-reset' if reset else 'published-style-edit'
+            edit_published_style(d, label, reset=reset)
+
+            def style_preview():
+                row = themed('sunset')
+                if not row:
+                    return None
+                args = row[2]
+                pairs = set(zip(args, args[1:]))
+                if reset:
+                    return row if ('--joints', 'teapot') in pairs and not {
+                        '--camera-speed', '--pipe-radius', '--glow',
+                    }.intersection(args) else None
+                if PUBLISHED_STYLE.items() <= pairs and PUBLISHED_FLAGS <= set(args):
+                    return row
+
+            row = active_preview(label + '-preview', style_preview)
+            require(not {'--beat-clock', '--audio', '--audio-source', '--status-fd'}.intersection(row[2]),
+                    'advanced preview opened a live receiver or capture')
+            receipt(d, label + '-preview-argv', pid=row[0], argv=row[2])
+            if not reset:
+                preview_animation(d, label + '-preview-frames')
+            package['scroll_details'](d, -10, sidebar=True)
+            push(d, label + '-apply', 'Apply wallpaper')
+            until('saved published style', lambda: tomllib.loads(saved.read_text())['revision'] == start_revision + offset)
+            engine = tomllib.loads(saved.read_text())['last_confirmed']['engine']
+            require(find_pipes()[0] == first, 'published STYLE restarted the renderer')
+            fields = {'radius', 'camera_speed', 'glow'}
+            expected = {'radius': 1.25, 'camera_speed': 1.5, 'glow': True}
+            if reset:
+                require(engine['joints'] == 'teapot' and not fields.intersection(engine), str(engine))
+            else:
+                require(engine['joints'] == 'crystal' and all(engine[k] == v for k, v in expected.items()), str(engine))
+            animation(d, label + '-wallpaper-frames')
+            receipt(d, label + '-kept-wallpaper', pid=first, engine=engine)
+
         def reaped(label, child):
             until(f'reaped preview after {label}', lambda: not Path('/proc', str(child)).exists())
             assert_active_preview(d, label, owner.pid, d.args.pipes, None, seen)
@@ -447,6 +527,7 @@ def main():
                        required=key in ('package', 'pipes', 'renderer'))
     p.add_argument('--evidence', type=Path, required=True)
     p.add_argument('--older-pipes', type=lambda value: Path(value).resolve(strict=True))
+    p.add_argument('--published-pipes-style', action='store_true', help='exercise PaperPipes bb0a65c style controls')
     args = p.parse_args()
     args.with_tray = False
     logs = args.evidence.resolve()

@@ -60,6 +60,7 @@ pub(crate) struct DropDraft {
     beat: rune::TextEdit,
     rate: rune::TextEdit,
     audio: usize,
+    beat_clock: crate::audio_editor::BeatClockDraft,
     pub(super) output: DisplayTarget,
     pub(super) touched: bool,
 }
@@ -154,6 +155,7 @@ impl DropDraft {
                     .map_or_else(String::new, |n| n.to_string()),
             ),
             audio: AUDIO.iter().position(|&v| v == settings.audio)?,
+            beat_clock: settings.beat_clock.into(),
             output: profile.selected_output,
             touched: false,
         })
@@ -234,6 +236,11 @@ impl DropDraft {
             preset_duration: number(&self.duration, "preset duration")?,
             beat_sensitivity: number(&self.beat, "beat sensitivity")?,
             audio: if silent { AudioMode::Off } else { self.audio() },
+            beat_clock: if silent {
+                Default::default()
+            } else {
+                self.beat_clock.settings()?
+            },
         };
         settings.validate()?;
         Ok(Engine::Drop { settings })
@@ -314,6 +321,17 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
                 .child(caption(
                     k,
                     "Preview uses a test beat, never your audio devices.",
+                ))
+                .child(crate::audio_editor::beat_clock_row(
+                    k,
+                    &d.beat_clock,
+                    "drop",
+                    |s| {
+                        s.drop_draft.beat_clock.enabled = !s.drop_draft.beat_clock.enabled;
+                        edited(s, false);
+                    },
+                    |s| &mut s.drop_draft.beat_clock.port,
+                    |s, _| edited(s, false),
                 )),
         )
         .children(d.profile().err().map(|message| caption(k, &message)))
@@ -1023,6 +1041,10 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                 "Radial Split",
                 "Beat Crossfade",
                 "Spiral Wipe",
+                "Luma Mask",
+                "Kaleido Merge",
+                "Wave Wipe",
+                "Ring Burst",
             ],
             d.blend,
             |s, i| {

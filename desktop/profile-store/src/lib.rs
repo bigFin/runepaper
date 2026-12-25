@@ -121,6 +121,44 @@ impl AudioMode {
     }
 }
 
+pub const DEFAULT_BEAT_CLOCK_PORT: u16 = 41920;
+pub const MIN_BEAT_CLOCK_PORT: u16 = 1024;
+
+/// Optional loopback UDP `PAPERBEAT/1` beat-clock receiver settings.
+/// Does not open PipeWire streams or require microphone consent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BeatClockSettings {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for BeatClockSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_BEAT_CLOCK_PORT,
+        }
+    }
+}
+
+impl BeatClockSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn active_port(self) -> Option<u16> {
+        self.enabled.then_some(self.port)
+    }
+
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self.port < MIN_BEAT_CLOCK_PORT {
+            return Err("Beat clock port must be a whole number from 1024 to 65535.");
+        }
+        Ok(())
+    }
+}
+
 /// Built-in rendering intent. Never interpret IDs as paths or shader source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -137,6 +175,10 @@ pub enum AudioRecipe {
     KaleidoPulse,
     FilmGrain,
     RadialBlur,
+    VignettePulse,
+    ScanlineSync,
+    ChromaSplit,
+    ZoomTwist,
 }
 impl AudioRecipe {
     pub fn wire_id(self) -> u8 {
@@ -152,6 +194,10 @@ impl AudioRecipe {
             Self::KaleidoPulse => 8,
             Self::FilmGrain => 9,
             Self::RadialBlur => 10,
+            Self::VignettePulse => 11,
+            Self::ScanlineSync => 12,
+            Self::ChromaSplit => 13,
+            Self::ZoomTwist => 14,
         }
     }
     pub fn new_recipe_strength(self) -> Option<u8> {
@@ -160,6 +206,8 @@ impl AudioRecipe {
             Self::KaleidoPulse => Some(60),
             Self::FilmGrain => Some(55),
             Self::RadialBlur => Some(60),
+            Self::VignettePulse | Self::ChromaSplit | Self::ZoomTwist => Some(70),
+            Self::ScanlineSync => Some(65),
             _ => None,
         }
     }
@@ -167,7 +215,14 @@ impl AudioRecipe {
         *self == Self::ShaderOnly
     }
     pub fn validate(self, mode: AudioMode) -> Result<(), &'static str> {
-        if self != Self::ShaderOnly && mode == AudioMode::Off {
+        self.validate_with_beat_clock(mode, BeatClockSettings::default())
+    }
+    pub fn validate_with_beat_clock(
+        self,
+        mode: AudioMode,
+        beat_clock: BeatClockSettings,
+    ) -> Result<(), &'static str> {
+        if self != Self::ShaderOnly && mode == AudioMode::Off && !beat_clock.enabled {
             return Err(if self == Self::SoftGlow {
                 "Soft Glow requires enabled audio."
             } else {
@@ -256,10 +311,24 @@ impl AudioControls {
     }
 
     pub fn validate(self, audio: AudioMode, recipe: AudioRecipe) -> Result<(), &'static str> {
-        recipe.validate(audio)?;
+        self.validate_with_beat_clock(audio, recipe, BeatClockSettings::default())
+    }
+
+    pub fn validate_with_beat_clock(
+        self,
+        audio: AudioMode,
+        recipe: AudioRecipe,
+        beat_clock: BeatClockSettings,
+    ) -> Result<(), &'static str> {
+        beat_clock.validate()?;
+        recipe.validate_with_beat_clock(audio, beat_clock)?;
         self.validate_strengths()?;
-        if audio == AudioMode::Off && !self.is_default() {
+        let reactive = audio != AudioMode::Off || beat_clock.enabled;
+        if !reactive && !self.is_default() {
             return Err("Audio controls require enabled audio.");
+        }
+        if audio == AudioMode::Off && self.bind_audio_channel0 {
+            return Err("Channel 0 audio binding requires enabled audio capture.");
         }
         if recipe == AudioRecipe::ShaderOnly
             && self.recipe_strength_percent != Self::default().recipe_strength_percent
@@ -474,10 +543,41 @@ impl Engine {
 
     pub fn disable_audio(&mut self) {
         match self {
-            Self::PaperToy { audio, .. } => *audio = AudioSettings::default(),
+            Self::PaperToy { audio, .. } => {
+                if audio.beat_clock.enabled {
+                    audio.mode = AudioMode::Off;
+                    audio.controls.bind_audio_channel0 = false;
+                } else {
+                    *audio = AudioSettings {
+                        beat_clock: audio.beat_clock,
+                        ..AudioSettings::default()
+                    };
+                }
+            }
             Self::Drop { settings } => settings.audio = AudioMode::Off,
             Self::Pipes { audio, .. } => *audio = AudioMode::Off,
             Self::PaperX { .. } => (),
+        }
+    }
+
+    pub fn beat_clock_port(&self) -> Option<u16> {
+        match self {
+            Self::PaperToy { audio, .. } => audio.beat_clock.active_port(),
+            Self::Drop { settings } => settings.beat_clock.active_port(),
+            Self::Pipes { beat_clock, .. } => beat_clock.active_port(),
+            Self::PaperX { .. } => None,
+        }
+    }
+
+    pub fn disable_beat_clock(&mut self) {
+        match self {
+            Self::PaperToy { audio, .. } => audio.beat_clock.enabled = false,
+            Self::Drop { settings } => settings.beat_clock.enabled = false,
+            Self::Pipes { beat_clock, .. } => beat_clock.enabled = false,
+            Self::PaperX { .. } => (),
+        }
+        if !self.uses_audio() {
+            self.disable_audio();
         }
     }
 }
@@ -536,11 +636,19 @@ impl WallpaperProfile {
                 // These are retained editor preferences, not launch inputs.
                 // Old documents allowed more spellings for override keys.
                 validate_overrides(overrides)?;
+                let mut ports = std::collections::BTreeSet::new();
                 for (output, assignment) in assignments {
                     if !valid_output(output) {
                         return Err("Expected one literal output name.");
                     }
                     assignment.launch(output).validate()?;
+                    if let Some(port) = assignment.engine.beat_clock_port()
+                        && !ports.insert(port)
+                    {
+                        return Err(
+                            "Beat-clock ports must be unique across monitors. Choose another port or turn off one receiver.",
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -598,10 +706,26 @@ pub enum Engine {
         pipe_count: Option<u8>,
         #[serde(default, skip_serializing_if = "PipesCamera::is_static")]
         camera: PipesCamera,
+        #[serde(
+            default = "DropNumber::one",
+            skip_serializing_if = "DropNumber::is_one"
+        )]
+        camera_speed: DropNumber,
+        #[serde(
+            default = "DropNumber::one",
+            skip_serializing_if = "DropNumber::is_one"
+        )]
+        radius: DropNumber,
         #[serde(default, skip_serializing_if = "PipesFinish::is_glossy")]
         finish: PipesFinish,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wireframe: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        glow: bool,
         #[serde(default, skip_serializing_if = "AudioMode::is_off")]
         audio: AudioMode,
+        #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
+        beat_clock: BeatClockSettings,
     },
 }
 
@@ -664,6 +788,8 @@ pub struct AudioSettings {
     pub mode: AudioMode,
     pub recipe: AudioRecipe,
     pub controls: AudioControls,
+    #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
+    pub beat_clock: BeatClockSettings,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -676,6 +802,10 @@ pub enum PipesTheme {
     Mono,
     Nord,
     Sunset,
+    Tokyo,
+    Amber,
+    Vapor,
+    Aurora,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -709,6 +839,7 @@ pub enum PipesJoints {
     Classic,
     Mixed,
     Teapot,
+    Crystal,
 }
 
 #[cfg(test)]
@@ -743,6 +874,7 @@ fn round_three_enums_preserve_wire_order_and_round_trip_toml() {
         (PipesJoints::Classic, "classic"),
         (PipesJoints::Mixed, "mixed"),
         (PipesJoints::Teapot, "teapot"),
+        (PipesJoints::Crystal, "crystal"),
     ] {
         let text = format!("joints = \"{name}\"\n");
         assert_eq!(toml::from_str::<Joints>(&text).unwrap().joints, joints);
@@ -766,6 +898,7 @@ impl From<ProfileV1> for ConfirmedProfile {
                     mode: p.audio,
                     recipe: p.recipe,
                     controls: p.audio_controls,
+                    beat_clock: BeatClockSettings::default(),
                 },
             },
         }
@@ -783,6 +916,11 @@ pub struct LegacyGlsl<'a> {
 }
 impl ConfirmedProfile {
     pub fn legacy_glsl(&self) -> Option<LegacyGlsl<'_>> {
+        if let Engine::PaperToy { audio, .. } = &self.engine
+            && !audio.beat_clock.is_default()
+        {
+            return None;
+        }
         self.glsl().filter(|g| {
             !g.audio.uses_microphone()
                 && matches!(g.recipe, AudioRecipe::ShaderOnly | AudioRecipe::SoftGlow)
@@ -860,9 +998,13 @@ impl ConfirmedProfile {
             Engine::Pipes {
                 speed,
                 pipe_count,
+                camera_speed,
+                radius,
                 audio,
+                beat_clock,
                 ..
             } => {
+                beat_clock.validate()?;
                 if *audio == AudioMode::SystemAndMicrophone {
                     return Err("3D Pipes supports one audio source at a time.");
                 }
@@ -871,6 +1013,12 @@ impl ConfirmedProfile {
                 }
                 if pipe_count.is_some_and(|v| !(1..=8).contains(&v)) {
                     return Err("Pipe count must be from 1 to 8.");
+                }
+                if !(0.25..=4.0).contains(&f64::from(*camera_speed)) {
+                    return Err("Camera speed must be from 0.25 to 4.");
+                }
+                if !(0.5..=2.0).contains(&f64::from(*radius)) {
+                    return Err("Pipe radius must be from 0.5 to 2.");
                 }
                 if self.render.resolution.is_some()
                     || self.render.render_scale_percent.is_some()
@@ -885,7 +1033,11 @@ impl ConfirmedProfile {
                 audio,
             } => {
                 validate_brightness(*brightness)?;
-                audio.controls.validate(audio.mode, audio.recipe)?;
+                audio.controls.validate_with_beat_clock(
+                    audio.mode,
+                    audio.recipe,
+                    audio.beat_clock,
+                )?;
                 match content {
                     PaperToyContent::Glsl {
                         shader_path,

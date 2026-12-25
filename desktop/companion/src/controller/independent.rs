@@ -294,7 +294,9 @@ impl Controller {
                         content,
                         ..
                     } => {
+                        let keep_clock = target.beat_clock;
                         *target = audio;
+                        target.beat_clock = keep_clock;
                         if matches!(content, store::PaperToyContent::Bundle { .. }) {
                             target.controls.bind_audio_channel0 = false;
                         }
@@ -320,6 +322,7 @@ impl Controller {
                     let mut engine = profile.engine.clone();
                     if i != 0 {
                         engine.disable_audio();
+                        engine.disable_beat_clock();
                     }
                     let render = overrides.get(&output).map_or(profile.render, |prefs| {
                         crate::render_preferences::layer(profile.render, *prefs)
@@ -402,6 +405,16 @@ impl Controller {
                 "Another running monitor still owns audio. Pause and Resume before moving capture."
                     .into(),
             );
+        }
+        if let Some(port) = profile.engine.beat_clock_port()
+            && self
+                .active
+                .named()
+                .any(|(_, slot)| slot.applied.engine.beat_clock_port() == Some(port))
+        {
+            return Err(format!(
+                "Another running monitor still owns beat-clock port {port}. Pause and Resume before moving it."
+            ));
         }
         let mut quiet = self.quiet.guard(&self.dir);
         let mut guard = || {
@@ -768,6 +781,33 @@ impl Controller {
                 .cloned()
                 .collect();
             for key in removed {
+                if let Some(old) = self.remove_slot(&key) {
+                    replaced.insert(key, old);
+                }
+            }
+            // A scene can swap two valid ports. Release replaced owners before
+            // opening any new socket, regardless of monitor sort order.
+            let next_ports: BTreeMap<_, _> = prepared
+                .iter()
+                .filter_map(|(key, p)| p.profile.engine.beat_clock_port().map(|port| (port, key)))
+                .collect();
+            let transfers: Vec<_> = self
+                .active
+                .named()
+                .filter_map(|(key, slot)| {
+                    let port = slot.applied.engine.beat_clock_port()?;
+                    (next_ports.get(&port).is_some_and(|owner| *owner != key)
+                        && prepared.iter().any(|(name, p)| {
+                            name == key && p.profile.engine.beat_clock_port() != Some(port)
+                        }))
+                    .then(|| key.clone())
+                })
+                .collect();
+            for key in transfers {
+                self.check_quiet_transaction()?;
+                if stop.requested() {
+                    return Err("Wallpaper change cancelled.".into());
+                }
                 if let Some(old) = self.remove_slot(&key) {
                     replaced.insert(key, old);
                 }

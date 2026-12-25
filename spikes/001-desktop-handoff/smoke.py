@@ -196,20 +196,22 @@ def read_ui(d, label, threshold=False, enlarge=False):
     path = d.logs / (label + '.ppm')
     w, h, data, ppm = frame(d, TARGET)
     path.write_bytes(ppm)
+    gray = data[1::3]
     if threshold:
         # Tesseract can give an empty page on light lettering on a dark surface.
-        path = path.with_suffix('.pgm')
-        mask = data[1::3].translate(bytes(255 if i < 140 else 0 for i in range(256)))
-        path.write_bytes(f'P5\n{w} {h}\n255\n'.encode() + mask)
-    elif enlarge:
+        cutoff = 140 if threshold is True else threshold
+        gray = gray.translate(bytes(255 if i < cutoff else 0 for i in range(256)))
+    if enlarge:
         # Sparse OCR sometimes splits a small control label in two. Sample the
         # same rendered frame at 2x, then map word boxes back to native pixels.
-        gray = data[1::3]
         row2 = bytearray(2 * len(gray))
         row2[::2] = row2[1::2] = gray
         mask = b''.join(row2[i:i+2*w] * 2 for i in range(0, len(row2), 2*w))
         path = path.with_suffix('.pgm')
         path.write_bytes(f'P5\n{2*w} {2*h}\n255\n'.encode() + mask)
+    elif threshold:
+        path = path.with_suffix('.pgm')
+        path.write_bytes(f'P5\n{w} {h}\n255\n'.encode() + gray)
     tsv = d.run('tesseract', path, 'stdout', '-l', 'eng', '--psm', '11', 'tsv').decode(errors='replace')
     (d.logs / (label + '.tsv')).write_text(tsv)
     lines = {}
@@ -264,7 +266,7 @@ def push(d, label, text):
         want = [normalize(word) for word in text.split()]
         if want in (['library'], ['settings']) and (tab := locate_tab(want[0])):
             return tab
-        for threshold, enlarge in ((False, False), (True, False), (False, True)):
+        for threshold, enlarge in ((False, False), (True, False), (False, True), (100, True)):
             for line in read_ui(d, label, threshold, enlarge):
                 # At 2x sparse OCR occasionally joins adjacent buttons in one
                 # line and merges words in a button. Split only across the

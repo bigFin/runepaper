@@ -6,10 +6,95 @@ use crate::{
     render_preferences::source_key,
     settings::{AudioEdit, Settings},
 };
-use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe, AudioVisualStyle};
-use rune::{El, LiveRegion, TextEdit, col, row, text, tok::space};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use papertoy_profile_store::{
+    AudioControls, AudioMode, AudioRecipe, AudioVisualStyle, BeatClockSettings,
+    DEFAULT_BEAT_CLOCK_PORT, MIN_BEAT_CLOCK_PORT,
+};
+use rune::{El, LiveRegion, TextEdit, Tx, col, row, text, tok::space};
+use rune_kit::{Button, ButtonVariant, Checkbox, Kit, TextInput};
 use std::{collections::BTreeMap, path::Path};
+
+pub(crate) struct BeatClockDraft {
+    pub enabled: bool,
+    pub port: TextEdit,
+}
+
+impl Default for BeatClockDraft {
+    fn default() -> Self {
+        Self::from(BeatClockSettings::default())
+    }
+}
+
+impl From<BeatClockSettings> for BeatClockDraft {
+    fn from(settings: BeatClockSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            port: TextEdit::new(settings.port.to_string()),
+        }
+    }
+}
+
+impl BeatClockDraft {
+    pub(crate) fn settings(&self) -> Result<BeatClockSettings, &'static str> {
+        let raw = self.port.text.trim();
+        let parsed = if raw.is_empty() {
+            Ok(DEFAULT_BEAT_CLOCK_PORT)
+        } else {
+            raw.parse::<u16>()
+                .ok()
+                .filter(|&port| {
+                    port >= MIN_BEAT_CLOCK_PORT && raw.bytes().all(|b| b.is_ascii_digit())
+                })
+                .ok_or("Beat clock port must be a whole number from 1024 to 65535.")
+        };
+        if self.enabled {
+            Ok(BeatClockSettings {
+                enabled: true,
+                port: parsed?,
+            })
+        } else {
+            Ok(BeatClockSettings {
+                enabled: false,
+                port: parsed.unwrap_or(DEFAULT_BEAT_CLOCK_PORT),
+            })
+        }
+    }
+}
+
+pub(crate) fn beat_clock_row(
+    k: &Kit,
+    draft: &BeatClockDraft,
+    key_prefix: &'static str,
+    on_toggle: fn(&mut Settings),
+    on_edit: fn(&mut Settings) -> &mut TextEdit,
+    on_change: fn(&mut Settings, &mut Tx),
+) -> El {
+    let toggle = Checkbox::new(draft.enabled)
+        .label("Beat clock (Artery / Ableton PAPERBEAT/1)")
+        .on_toggle(on_toggle)
+        .build(k)
+        .key(format!("{key_prefix}-beat-clock-enabled"));
+    let mut line = row()
+        .flex_wrap()
+        .items_center()
+        .gap(space::S2)
+        .child(toggle);
+    if draft.enabled {
+        line = line
+            .child(text("Port").font(k.ty.ui).color(k.c.text_base))
+            .child(
+                TextInput::new(&draft.port)
+                    .label("Beat clock UDP port")
+                    .width(Some(88.))
+                    .placeholder("41920")
+                    .on_edit(on_edit)
+                    .on_change(on_change)
+                    .build(k)
+                    .key(format!("{key_prefix}-beat-clock-port")),
+            );
+    }
+    line
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -118,15 +203,21 @@ impl Draft {
         Ok(item)
     }
 
-    pub fn global(&self, audio: AudioMode, recipe: AudioRecipe) -> Result<Global, &'static str> {
+    pub fn global(
+        &self,
+        audio: AudioMode,
+        recipe: AudioRecipe,
+        beat_clock: BeatClockSettings,
+    ) -> Result<Global, &'static str> {
         let time_reactive = self.choices.time_reactive.unwrap_or(false);
         let visual_reactive = self.choices.visual_reactive.unwrap_or(false);
         let defaults = AudioControls::default();
+        let reactive = audio != AudioMode::Off || beat_clock.enabled;
         // Keep valid dormant values for items that opt in. Never block Apply
         // on an unfinished edit that is hidden after switching a response off.
         let value = |field, max, enabled, fallback| {
             let parsed = percent(field, max);
-            if audio != AudioMode::Off && enabled {
+            if reactive && enabled {
                 parsed?.ok_or("Enter a whole percentage for each enabled audio strength.")
             } else {
                 Ok(parsed.ok().flatten().unwrap_or(fallback))
@@ -159,6 +250,7 @@ impl Draft {
                 visual_style: self.choices.visual_style.unwrap_or_default(),
                 bind_audio_channel0: self.choices.bind_audio_channel0.unwrap_or_default(),
             },
+            beat_clock,
         })
     }
 
@@ -173,6 +265,7 @@ impl Settings {
         self.audio = global.audio;
         self.recipe = global.recipe;
         self.audio_draft = global.controls.into();
+        self.beat_clock = global.beat_clock.into();
     }
 
     fn selected_audio_key(&self) -> Option<&str> {
@@ -189,8 +282,24 @@ impl Settings {
             .unwrap_or(self.audio)
     }
 
-    fn audio_choices(&self, path: Option<&Path>) -> Result<(Global, Option<Override>), String> {
-        let global = self.audio_draft.global(self.audio, self.recipe)?;
+    fn audio_choices(
+        &self,
+        path: Option<&Path>,
+        live: bool,
+    ) -> Result<(Global, Option<Override>), String> {
+        let beat_clock = if live {
+            self.beat_clock.settings()?
+        } else {
+            // A synthetic preview or WAV export can still use the selected
+            // effects, but must never consult or listen on the live port.
+            BeatClockSettings {
+                enabled: self.beat_clock.enabled,
+                ..Default::default()
+            }
+        };
+        let global = self
+            .audio_draft
+            .global(self.audio, self.recipe, beat_clock)?;
         let item = path
             .and_then(|path| {
                 source_key(path)
@@ -228,26 +337,35 @@ impl Settings {
         &self,
         path: Option<&Path>,
     ) -> Result<(AudioMode, AudioRecipe, AudioControls, u8), String> {
-        let (global, item) = self.audio_choices(path)?;
+        let (global, item) = self.audio_choices(path, false)?;
         let (mode, recipe, controls) = self.resolve_choices(path, global, item);
         Ok((mode, recipe, controls, self.brightness.percent()?))
     }
 
+    pub(super) fn monitor_audio_for_apply(
+        &self,
+        path: Option<&Path>,
+    ) -> Result<(AudioMode, AudioRecipe, AudioControls, BeatClockSettings), String> {
+        let (global, item) = self.audio_choices(path, true)?;
+        let (mode, recipe, controls) = self.resolve_choices(path, global, item);
+        Ok((mode, recipe, controls, global.beat_clock))
+    }
+
     pub(super) fn save_audio_for_apply(
         &mut self,
-    ) -> Result<(AudioMode, AudioRecipe, AudioControls), String> {
+    ) -> Result<(AudioMode, AudioRecipe, AudioControls, BeatClockSettings), String> {
         let path = self
             .selected()
             .cloned()
             .ok_or("Choose a shader before applying audio settings.")?;
-        let (global, item) = self.audio_choices(Some(&path))?;
-        let resolved = self.resolve_choices(Some(&path), global, item);
+        let (global, item) = self.audio_choices(Some(&path), true)?;
+        let (mode, recipe, controls) = self.resolve_choices(Some(&path), global, item);
         if let Some(item) = item {
             self.audio_preferences.save_with_item(global, &path, item)?;
         } else {
             self.audio_preferences.save_global(global)?;
         }
-        Ok(resolved)
+        Ok((mode, recipe, controls, global.beat_clock))
     }
 }
 
@@ -646,6 +764,7 @@ mod tests {
                 audio,
                 recipe,
                 audio_controls,
+                beat_clock,
                 overrides,
                 brightness,
             ),
@@ -680,6 +799,7 @@ mod tests {
                     mode: audio,
                     recipe,
                     controls: audio_controls,
+                    beat_clock,
                 },
             },
         })
@@ -916,7 +1036,7 @@ mod tests {
                 );
             }
         }
-        for _ in 0..24 {
+        for _ in 0..crate::audio_preferences::RECIPES.len() + 16 {
             press(&mut rt, Key::Tab);
             if rt.presented_focus_key() == Some("audio-Time response:On") {
                 break;
@@ -956,7 +1076,11 @@ fn editing_browsing_saving_and_reset_never_queue_playback() {
     global.time = TextEdit::new("1001");
     assert!(
         global
-            .global(AudioMode::SystemPlayback, AudioRecipe::ShaderOnly)
+            .global(
+                AudioMode::SystemPlayback,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+            )
             .is_err()
     );
     global.time = TextEdit::new("255");

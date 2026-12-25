@@ -1,6 +1,6 @@
 //! Saved paperdrop intent. Filesystem availability is checked at launch, not
 //! while reading the saved record: a removed drive must not corrupt a profile.
-use crate::{AudioMode, MAX_IDENTIFIER_BYTES};
+use crate::{AudioMode, BeatClockSettings, MAX_IDENTIFIER_BYTES};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -63,6 +63,10 @@ pub enum DropBlend {
     RadialSplit,
     BeatCrossfade,
     SpiralWipe,
+    LumaMask,
+    KaleidoMerge,
+    WaveWipe,
+    RingBurst,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -98,6 +102,15 @@ fn is_zero(value: &DropNumber) -> bool {
 #[serde(try_from = "f64", into = "f64")]
 pub struct DropNumber(f64);
 impl Eq for DropNumber {}
+impl DropNumber {
+    pub const fn one() -> Self {
+        Self(1.0)
+    }
+
+    pub fn is_one(&self) -> bool {
+        *self == Self::one()
+    }
+}
 impl TryFrom<f64> for DropNumber {
     type Error = &'static str;
     fn try_from(value: f64) -> Result<Self, Self::Error> {
@@ -143,6 +156,8 @@ pub struct DropSettings {
     pub vignette: DropNumber,
     #[serde(default = "zero", skip_serializing_if = "is_zero")]
     pub chromatic: DropNumber,
+    #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
+    pub beat_clock: BeatClockSettings,
 }
 fn zero() -> DropNumber {
     DropNumber(0.0)
@@ -166,6 +181,7 @@ impl Default for DropSettings {
             mirror: DropMirror::Off,
             vignette: zero(),
             chromatic: zero(),
+            beat_clock: BeatClockSettings::default(),
         }
     }
 }
@@ -230,6 +246,7 @@ impl DropSettings {
         if self.audio == AudioMode::SystemAndMicrophone {
             return Err("MilkDrop supports one audio source at a time.");
         }
+        self.beat_clock.validate()?;
         Ok(())
     }
 }

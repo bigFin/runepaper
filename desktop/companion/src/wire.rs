@@ -291,6 +291,7 @@ pub struct Renderer {
     pub audio: AudioMode,
     pub recipe: papertoy_profile_store::AudioRecipe,
     pub audio_controls: papertoy_profile_store::AudioControls,
+    pub beat_clock: papertoy_profile_store::BeatClockSettings,
     child: Child,
     tx: Option<ChildStdin>,
     rx: ChildStdout,
@@ -318,6 +319,7 @@ pub(super) struct Shader<'a> {
     pub audio: AudioMode,
     pub recipe: store::AudioRecipe,
     pub audio_controls: store::AudioControls,
+    pub beat_clock: store::BeatClockSettings,
     pub brightness: u8,
 }
 impl<'a> Shader<'a> {
@@ -354,7 +356,7 @@ pub(super) fn shader(profile: &ConfirmedProfile) -> Result<Shader<'_>, &'static 
     };
     // Older bundle profiles may still have the GLSL-only override set.
     let mut audio_controls = audio.controls;
-    if matches!(content, PaperToyContent::Bundle { .. }) {
+    if matches!(content, PaperToyContent::Bundle { .. }) || audio.mode == AudioMode::Off {
         audio_controls.bind_audio_channel0 = false;
     }
     Ok(Shader {
@@ -363,6 +365,7 @@ pub(super) fn shader(profile: &ConfirmedProfile) -> Result<Shader<'_>, &'static 
         audio: audio.mode,
         recipe: audio.recipe,
         audio_controls,
+        beat_clock: audio.beat_clock,
         brightness: *brightness,
     })
 }
@@ -381,7 +384,10 @@ pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> 
         DisplayTarget::All => args.len(),
     };
     args.splice(at..at, audio.iter().copied().map(String::from));
-    if shader.audio != AudioMode::Off {
+    if let Some(port) = shader.beat_clock.active_port() {
+        args.extend(["--beat-clock".into(), port.to_string()]);
+    }
+    if shader.audio != AudioMode::Off || shader.beat_clock.enabled {
         append_audio_effect_args(
             &mut args,
             shader.recipe,
@@ -440,6 +446,10 @@ pub(super) fn append_audio_effect_args(
         AudioRecipe::KaleidoPulse => Some("kaleido-pulse"),
         AudioRecipe::FilmGrain => Some("film-grain"),
         AudioRecipe::RadialBlur => Some("radial-blur"),
+        AudioRecipe::VignettePulse => Some("vignette-pulse"),
+        AudioRecipe::ScanlineSync => Some("scanline-sync"),
+        AudioRecipe::ChromaSplit => Some("chroma-split"),
+        AudioRecipe::ZoomTwist => Some("zoom-twist"),
     };
     if let Some(recipe_id) = recipe_id {
         args.extend(["--audio-recipe".into(), recipe_id.into()]);
@@ -560,6 +570,7 @@ impl Renderer {
             audio: shader.audio,
             recipe: shader.recipe,
             audio_controls: shader.audio_controls,
+            beat_clock: shader.beat_clock,
             child,
             tx: Some(tx),
             rx,
@@ -1255,6 +1266,10 @@ while h := sys.stdin.buffer.read(16):
             KaleidoPulse,
             FilmGrain,
             RadialBlur,
+            VignettePulse,
+            ScanlineSync,
+            ChromaSplit,
+            ZoomTwist,
         ]
         .into_iter()
         .enumerate()
@@ -1350,6 +1365,10 @@ while h := sys.stdin.buffer.read(16):
                 (AudioRecipe::KaleidoPulse, "kaleido-pulse"),
                 (AudioRecipe::FilmGrain, "film-grain"),
                 (AudioRecipe::RadialBlur, "radial-blur"),
+                (AudioRecipe::VignettePulse, "vignette-pulse"),
+                (AudioRecipe::ScanlineSync, "scanline-sync"),
+                (AudioRecipe::ChromaSplit, "chroma-split"),
+                (AudioRecipe::ZoomTwist, "zoom-twist"),
             ] {
                 for (visual_style, style_id) in [
                     (AudioVisualStyle::Pulse, "pulse"),
@@ -1376,6 +1395,7 @@ while h := sys.stdin.buffer.read(16):
                                     bind_audio_channel0: true,
                                     ..Default::default()
                                 },
+                                beat_clock: Default::default(),
                             };
                             let args = launch_args(&p).unwrap();
                             let mut want = vec!["--all-displays"];
@@ -1434,6 +1454,7 @@ while h := sys.stdin.buffer.read(16):
                         recipe_strength_percent: 45,
                         ..Default::default()
                     },
+                    beat_clock: Default::default(),
                 },
             },
         };

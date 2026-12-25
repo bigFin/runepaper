@@ -183,13 +183,23 @@ enum StatusLine {
 }
 
 #[derive(Debug)]
-pub(crate) struct ControlRejected(String);
+pub(crate) struct ControlRejected {
+    pub(crate) message: String,
+    pub(crate) reason: String,
+}
 impl std::fmt::Display for ControlRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for ControlRejected {}
+
+pub(crate) fn is_unknown_command(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<ControlRejected>())
+        .is_some_and(|rejected| rejected.reason == "UnknownCommand")
+}
 
 pub struct NativeRenderer {
     child: OwnedChild,
@@ -416,9 +426,10 @@ impl NativeRenderer {
             match self.read_status()? {
                 Some(StatusLine::Ack(reply)) if reply == seq => return Ok(()),
                 Some(StatusLine::Rejected(reply, reason)) if reply == seq => {
-                    return Err(io::Error::other(ControlRejected(format!(
-                        "{label} rejected live control: {reason}"
-                    ))));
+                    return Err(io::Error::other(ControlRejected {
+                        message: format!("{label} rejected live control: {reason}"),
+                        reason,
+                    }));
                 }
                 Some(StatusLine::Playback(Status::Ready)) => (),
                 Some(_) => {

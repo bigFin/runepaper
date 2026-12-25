@@ -126,7 +126,8 @@ def browse_and_mashup(d, cli, extra, bare):
                              stdin=subprocess.DEVNULL, env={**d.env, **extra}, cwd=d.cwd,
                              check=True, timeout=2).stdout.splitlines()
     aurora, lotus = '10-aurora-warp.milk', '07-kaleido-lotus.milk'
-    require(len(listing) == len(set(listing)) == 24 and {aurora, lotus, '19-everforest-canopy.milk'} <= set(listing), str(listing))
+    require(len(listing) == len(set(listing)) and len(listing) >= 24
+            and {aurora, lotus, '19-everforest-canopy.milk'} <= set(listing), str(listing))
     receipt(d, 'external starter catalog', executable=str(d.args.drop), presets=listing)
 
     # Observe the real helper's launch without substituting any PNG or renderer.
@@ -227,14 +228,8 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'new-mashup', 'New Mashup')
         mashup = {'--mashup-seed': '1', **deck_b}
         preview('rerolled-mashup', since, mashup)
-        # OCR can merge the two neighboring buttons into one line. Find the
-        # exact two-word label in that row, not its occurrence in status text.
-        def export_button():
-            for line in F['read_ui'](d, 'export-mashup', enlarge=True):
-                for left, right in zip(line, line[1:]):
-                    if (left['text'].casefold(), right['text'].casefold()) == ('export', '.milk'):
-                        return (int(left['left']) + 10, int(left['top']) + 5)
-        F['click'](d, *until('visible Export .milk button', export_button))
+        # The renderer's larger catalog can make OCR join the two buttons.
+        package['click_scene_widget'](d, 'export-mashup', ['export', 'milk'])
         out = profile / 'mashups/mashup-1.milk'
         exported = until('exported mashup is a preset', lambda: out.read_bytes() if out.is_file() else None)
         require(b'[preset00]' in exported and len(exported) > 200, 'empty or invalid .milk export')
@@ -281,6 +276,22 @@ def browse_and_mashup(d, cli, extra, bare):
         same = confirm_drop(d, owner.pid, saved, 7, 'live-mashup', {'kind': 'mashup', 'seed': '2'}, lotus, mashup)
         require(same == second and not gone(second), 'rerolled mashup restarted the child')
         receipt(d, 'live FX and MASHUP kept the exact renderer PID', pid=second, revisions=[5, 6, 7])
+        package['scroll_details'](d, 2)
+        for revision, (label, mode) in enumerate([
+            ('Luma Mask', 'luma-mask'), ('Kaleido Merge', 'kaleido-merge'),
+            ('Wave Wipe', 'wave-wipe'), ('Ring Burst', 'ring-burst'),
+        ], 8):
+            since = len(entries())
+            push(d, 'round6-blend-' + mode, label)
+            preview(mode, since, {**deck_b, '--mashup-seed': '2'}, {'--blend-mode': mode})
+            push(d, 'round6-apply-' + mode, 'Apply wallpaper')
+            same = confirm_drop(d, owner.pid, saved, revision, mode,
+                                {'kind': 'mashup', 'seed': '2'}, lotus, mashup)
+            settings = tomllib.loads(saved.read_text())['last_confirmed']['engine']['settings']
+            require(same == second and settings['blend_mode'] == mode
+                    and settings['vignette'] == .42,
+                    'BLEND restarted playback, saved the wrong mode, or reset FX')
+        animated(d, 'round6-ring-burst')
         push(d, 'quit-starter-browser', 'Quit Papertoy Desktop')
         require(owner.wait(timeout=5) == 0 and gone(second), 'Quit left the mashup running')
         assert_current('Quit in the Mashup browser', None)

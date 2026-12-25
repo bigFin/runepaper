@@ -64,6 +64,13 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   bass, mid, treble, and kick levels.
   The meter is off by default, uses the renderer's existing capture, and
   stops polling when the bars are hidden.
+- **External beat clock:** Enable **Beat clock** for PaperToy, 3D Pipes, or
+  MilkDrop to receive `PAPERBEAT/1` from Artery or an Ableton bridge on
+  `127.0.0.1:41920`. You can change the port. Keep **Audio Source** set to
+  **Off** for clock-only playback: this never opens an audio device. Each
+  independent wallpaper with a receiver needs a different port. Previews,
+  screensavers, and exports do not open the receiver. Quiet stops it along
+  with wallpaper playback.
 - **Offline video export:** Below the meter in **Experimental**, open
   **Export Video (WAV → MP4)** to render the selected Local GLSL shader or the
   current 3D Pipes or MilkDrop draft, if its engine is installed. Choose a WAV
@@ -112,10 +119,13 @@ then the environment variable, then `PATH`. An explicitly empty environment
 variable disables `PATH` discovery. In Home Manager, you can set
 `programs.papertoy.pipesPackage` to your chosen `paperpipes` package instead.
 
-Select **3D Pipes** in the **Wallpaper** engine row. Choose from eight themes
-and adjust the joints (Classic, Mixed, or Teapot), camera, finish, speed, pipe
-count, seed, displays, and FPS cap. Compatible PaperPipes versions apply style
-changes without restarting the wallpaper. The preview never captures audio.
+Select **3D Pipes** in the **Wallpaper** engine row. Choose from twelve themes
+and Classic, Mixed, Teapot, or Crystal joints. You can adjust pipe radius,
+camera and camera speed, finish, wireframe, glow, growth speed, pipe count,
+seed, displays, and FPS cap. Use PaperPipes `bb0a65c` or newer for Crystal,
+radius, camera speed, and glow in wallpaper, preview, and video export.
+Compatible versions apply style changes without restarting the wallpaper.
+The preview never captures audio.
 Wallpaper audio is off by default;
 system playback and microphone are separate choices, and microphone capture
 requires confirmation for each start. With per-monitor wallpapers, only one
@@ -135,7 +145,7 @@ Choose **MilkDrop** in the **Wallpaper** engine row to use the bundled starters,
 open a local `.milk` preset or folder, or blend a second preset and adjust the
 effects, including Vignette and Chromatic in Post-FX. The silent preview uses
 a synthetic beat, never your audio. On a compatible running PaperDrop,
-**Apply wallpaper** can update effects, reroll a DNA Mashup, switch between
+**Apply wallpaper** can change the blend mode, update effects, reroll a DNA Mashup, switch between
 individual Deck A starters, or change the Deck B starter or turn it off without
 restarting the wallpaper. Audio is off by default, and starting microphone capture requires
 confirmation. RunePaper hides the MilkDrop source if paperdrop is unavailable and leaves any saved
@@ -151,7 +161,8 @@ install if the executable is missing. No paperx package is required by RunePaper
 
 Search the catalog by hack name, ID, or description, or use **Random** to choose
 another match. You can set the wallpaper's FPS and render scale per monitor,
-save it in a Scene, and swap hacks without restarting a compatible renderer.
+save it in a Scene, and swap hacks or adjust FPS and render scale without
+restarting a compatible wallpaper renderer.
 Preview and **Start XScreenSaver now** do not change the wallpaper or capture audio.
 
 ## Import a local GLSL shader

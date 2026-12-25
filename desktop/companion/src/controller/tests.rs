@@ -46,6 +46,7 @@ fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
         AudioRecipe::ShaderOnly,
         Default::default(),
         Default::default(),
+        Default::default(),
         brightness,
     )
 }
@@ -119,6 +120,7 @@ fn monitor_apply(
         AudioRecipe::ShaderOnly,
         Default::default(),
         Default::default(),
+        Default::default(),
         brightness,
     )))
 }
@@ -135,6 +137,127 @@ fn multi_fixture(root: &Path) -> Controller {
 
 fn monitor_pid(root: &Path, output: &str) -> PathBuf {
     Path::new("/proc").join(fs::read_to_string(root.join(format!("pid-{output}"))).unwrap())
+}
+
+#[test]
+fn round_six_clock_port_conflict_does_not_start_or_replace_a_monitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    let make = |output: &str, source: &str, port| {
+        let path = root.join(format!("{source}.glsl"));
+        fs::write(&path, source).unwrap();
+        Action::PerMonitor(Box::new(Action::Apply(
+            ShaderSource::Library(path),
+            DisplayTarget::Named(output.into()),
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::VignettePulse,
+            Default::default(),
+            store::BeatClockSettings {
+                enabled: true,
+                port,
+            },
+            Default::default(),
+            100,
+        )))
+    };
+    c.work(Job(1, make("DP-1", "one", 41920), 0)).unwrap();
+    let first = monitor_pid(root, "DP-1");
+    assert!(c.current_audio_owner().is_none());
+    assert!(
+        c.work(Job(2, make("DP-2", "two", 41920), 0))
+            .unwrap_err()
+            .contains("unique across monitors")
+    );
+    assert!(!root.join("pid-DP-2").exists() && first.exists());
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().revision, 1);
+    c.work(Job(3, make("DP-2", "two", 41921), 0)).unwrap();
+    let second = monitor_pid(root, "DP-2");
+    assert!(first.exists() && second.exists() && c.current_audio_owner().is_none());
+    let mut scene = c.saved.as_ref().unwrap().profile.clone();
+    let store::WallpaperProfile::Independent { assignments, .. } = &mut scene else {
+        unreachable!()
+    };
+    for (key, new_port) in [("DP-1", 41921), ("DP-2", 41920)] {
+        let store::Engine::PaperToy { audio, .. } = &mut assignments.get_mut(key).unwrap().engine
+        else {
+            unreachable!()
+        };
+        audio.beat_clock.port = new_port;
+    }
+    c.work(Job(4, Action::ApplyScene(scene.clone()), 0))
+        .unwrap();
+    assert!(!first.exists() && !second.exists());
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, scene);
+    assert!(c.current_audio_owner().is_none());
+    c.work(Job(5, Action::SetQuiet(true), 0)).unwrap();
+    assert!(!monitor_pid(root, "DP-1").exists() && !monitor_pid(root, "DP-2").exists());
+}
+
+#[test]
+fn round_six_drop_blend_uses_live_control_and_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.drop_renderer = Some(crate::drop::mock_binary(root));
+    let mut profile = crate::drop::fixture();
+    c.work(Job(1, Action::ApplyDrop(profile.clone()), 0))
+        .unwrap();
+    let pid = drop_pid(root);
+    let blend = |p: &mut ConfirmedProfile, mode| {
+        let store::Engine::Drop { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.blend_mode = mode;
+    };
+    blend(&mut profile, store::DropBlend::RingBurst);
+    c.work(Job(2, Action::ApplyDrop(profile.clone()), 0))
+        .unwrap();
+    assert_eq!(drop_pid(root), pid);
+    let before = c.saved.clone().unwrap();
+    let profile_dir = c.dir.clone();
+    blend(&mut profile, store::DropBlend::WaveWipe);
+    let error = c
+        .work_reporting(
+            Job(3, Action::ApplyDrop(profile.clone()), 0),
+            &mut |report| {
+                if report.text == "Saving wallpaper…" {
+                    store::save_wallpaper(&profile_dir, Some(&before), &before.profile).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(drop_pid(root), pid);
+    let log = fs::read_to_string(root.join("drop-control")).unwrap();
+    assert_eq!(
+        log.lines()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .collect::<Vec<_>>(),
+        [
+            "BLEND 1 ring-burst",
+            "BLEND 2 wave-wipe",
+            "BLEND 3 ring-burst"
+        ]
+    );
+
+    let mut legacy = crate::drop::fixture();
+    // Use a separate controller/fixture for the old renderer so the mock can
+    // also enforce the existing no-overlap startup rule.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = crate::drop::mock_binary(root);
+    let old = legacy.clone();
+    let mut renderer =
+        crate::drop::DropRenderer::start(&bin, &old, &AtomicBool::new(false), || Ok(()), false)
+            .unwrap()
+            .unwrap();
+    fs::write(root.join("drop-legacy-blend"), "").unwrap();
+    blend(&mut legacy, store::DropBlend::Screen);
+    renderer.update(&old, &legacy, || Ok(())).unwrap();
+    let log = fs::read_to_string(root.join("drop-control")).unwrap();
+    assert!(log.contains("BLEND 1 screen") && log.contains("FX 2 blend=screen"));
 }
 
 #[test]
@@ -2043,6 +2166,7 @@ fn bundle_apply(root: &Path, mode: AudioMode) -> Action {
         AudioRecipe::ShaderOnly,
         Default::default(),
         Default::default(),
+        Default::default(),
         100,
     )
 }
@@ -2312,6 +2436,7 @@ fn negotiated_trials_reuse_microphone_and_only_confirm_finalized_settings() {
                     bind_audio_channel0,
                     ..Default::default()
                 },
+                Default::default(),
                 Default::default(),
                 brightness,
             )
@@ -2593,6 +2718,7 @@ fn glsl_channel0_override_cannot_change_bundle_playback_or_confirmation() {
                 ..Default::default()
             },
             Default::default(),
+            Default::default(),
             100,
         )
     };
@@ -2632,6 +2758,7 @@ fn bundle_apply_switch_trial_offline_retry_and_corruption() {
             Default::default(),
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
+            Default::default(),
             Default::default(),
             Default::default(),
             100,
@@ -2767,6 +2894,7 @@ fn imported_bytes_are_checked_once_then_restore_and_retry_are_offline() {
             AudioRecipe::ShaderOnly,
             Default::default(),
             Default::default(),
+            Default::default(),
             100,
         )
     };
@@ -2821,6 +2949,7 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
             visual_reactive: true,
             ..Default::default()
         },
+        beat_clock: Default::default(),
     };
     prefs.save_global(global).unwrap();
     let mut item = Override {
@@ -2843,6 +2972,7 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
                 mode,
                 recipe,
                 controls,
+                Default::default(),
                 Default::default(),
                 100,
             ),
@@ -3682,6 +3812,7 @@ fn quiet_restart_loads_draft_and_clears_parked_retry_instead_of_replaying_it() {
             AudioRecipe::ShaderOnly,
             Default::default(),
             Default::default(),
+            Default::default(),
             100,
         )
     };
@@ -3943,6 +4074,7 @@ fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() 
             AudioRecipe::ShaderOnly,
             Default::default(),
             Default::default(),
+            Default::default(),
             store::FULL_BRIGHTNESS,
         )
     };
@@ -4066,6 +4198,7 @@ fn gate_precedes_apply_validation_and_restore_but_not_draft_reads() {
             Default::default(),
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
+            Default::default(),
             Default::default(),
             Default::default(),
             store::FULL_BRIGHTNESS,
@@ -4205,6 +4338,7 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 old.profile.legacy_glsl().unwrap().audio,
                 old.profile.legacy_glsl().unwrap().recipe,
                 old.profile.legacy_glsl().unwrap().audio_controls,
+                Default::default(),
                 old.profile.single().unwrap().overrides.clone(),
                 candidate.profile.legacy_glsl().unwrap().brightness,
             ),
@@ -4315,6 +4449,7 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                     old.profile.legacy_glsl().unwrap().audio,
                     old.profile.legacy_glsl().unwrap().recipe,
                     old.profile.legacy_glsl().unwrap().audio_controls,
+                    Default::default(),
                     old.profile.single().unwrap().overrides.clone(),
                     candidate.profile.legacy_glsl().unwrap().brightness,
                 ),
@@ -4428,6 +4563,7 @@ fn missing_finalize_reply_leaves_one_save_and_requires_explicit_retry() {
                 AudioRecipe::ShaderOnly,
                 Default::default(),
                 Default::default(),
+                Default::default(),
                 store::FULL_BRIGHTNESS,
             ),
             0,
@@ -4526,6 +4662,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         AudioRecipe::ShaderOnly,
         Default::default(),
         Default::default(),
+        Default::default(),
         100,
     );
     assert!(
@@ -4581,6 +4718,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         Default::default(),
         AudioMode::Off,
         AudioRecipe::ShaderOnly,
+        Default::default(),
         Default::default(),
         Default::default(),
         100,
@@ -4703,6 +4841,7 @@ fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
                 AudioRecipe::ShaderOnly,
                 Default::default(),
                 Default::default(),
+                Default::default(),
                 100,
             )
         };
@@ -4738,6 +4877,7 @@ fn witness_conflict_discards_a_parked_apply_before_reinspection() {
         Default::default(),
         AudioMode::SystemPlayback,
         AudioRecipe::ShaderOnly,
+        Default::default(),
         Default::default(),
         Default::default(),
         100,
@@ -4830,6 +4970,7 @@ fn unreadable_recovery_witness_fails_closed_before_restore_or_apply() {
         Default::default(),
         AudioMode::SystemPlayback,
         AudioRecipe::ShaderOnly,
+        Default::default(),
         Default::default(),
         Default::default(),
         100,
@@ -5301,6 +5442,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
         AudioRecipe::ShaderOnly,
         Default::default(),
         Default::default(),
+        Default::default(),
         27,
     );
     assert!(c.work(Job(4, apply, 0)).unwrap().contains("revision 8"));
@@ -5340,6 +5482,7 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
             Default::default(),
             AudioMode::Off,
             AudioRecipe::ShaderOnly,
+            Default::default(),
             Default::default(),
             Default::default(),
             brightness,
@@ -5460,6 +5603,7 @@ fn parked_apply_retry_checks_the_whole_prior_record_before_launch() {
         AudioRecipe::ShaderOnly,
         Default::default(),
         Default::default(),
+        Default::default(),
         store::FULL_BRIGHTNESS,
     );
     assert!(c.work(Job(2, apply, 0)).unwrap().contains("Waiting"));
@@ -5548,6 +5692,7 @@ fn same_revision_save_conflict_does_not_adopt_the_winner() {
                 Default::default(),
                 AudioMode::Off,
                 AudioRecipe::ShaderOnly,
+                Default::default(),
                 Default::default(),
                 Default::default(),
                 brightness,
@@ -5641,6 +5786,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
                 prefs,
                 audio,
                 AudioRecipe::ShaderOnly,
+                Default::default(),
                 Default::default(),
                 Default::default(),
                 store::FULL_BRIGHTNESS,
@@ -5777,6 +5923,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
             render,
             AudioMode::Off,
             AudioRecipe::SoftGlow,
+            Default::default(),
             Default::default(),
             Default::default(),
             store::FULL_BRIGHTNESS,
@@ -6290,6 +6437,81 @@ fn paperx_matched_rejection_keeps_the_previous_child_and_snapshot() {
         assert_eq!(fs::read_to_string(pidfile).unwrap(), pid);
         assert!(Path::new("/proc").join(pid).exists());
         assert!(c.work(Job(3, apply("bsod"), 0)).is_ok());
+    }
+}
+
+#[test]
+fn paperx_partial_tuning_restarts_or_restores_the_confirmed_wallpaper() {
+    for monitor in [false, true] {
+        for reject_start in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut c = multi_fixture(root);
+            c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+            let apply = |fps, scale| {
+                let mut p = crate::paperx::fixture("glmatrix");
+                let store::Engine::PaperX { settings } = &mut p.engine else {
+                    unreachable!()
+                };
+                settings.fps = fps;
+                settings.render_scale = scale;
+                if monitor {
+                    p.selected_output = DisplayTarget::Named("DP-1".into());
+                    Action::PerMonitor(Box::new(Action::ApplyPaperX(p)))
+                } else {
+                    Action::ApplyPaperX(p)
+                }
+            };
+            let pid =
+                || Path::new("/proc").join(fs::read_to_string(root.join("paperx-pid")).unwrap());
+            c.work(Job(1, apply(30, 0.75.into()), 0)).unwrap();
+            let original = pid();
+            assert!(original.exists());
+            let saved = c.dir.join("launcher.toml");
+            let before = fs::read(&saved).unwrap();
+            fs::write(root.join("reject-scale"), "").unwrap();
+            if reject_start {
+                fs::write(root.join("reject-resized-start"), "").unwrap();
+            }
+
+            let result = c.work(Job(2, apply(20, 0.5.into()), 0));
+            assert_eq!(
+                fs::read_to_string(root.join("paperx-control")).unwrap(),
+                "FPS 1 20\nSCALE 2 0.5\n"
+            );
+            let replacement = pid();
+            assert_ne!(replacement, original);
+            assert!(!original.exists() && replacement.exists() && c.active.is_running());
+            let argv = fs::read_to_string(replacement.join("cmdline")).unwrap();
+            let args: Vec<_> = argv.split('\0').collect();
+            let option = |name| args[args.iter().position(|arg| *arg == name).unwrap() + 1];
+            assert_eq!(option("--hack"), "glmatrix");
+            if monitor {
+                assert_eq!(option("--output"), "DP-1");
+            }
+            if reject_start {
+                assert!(result.is_err(), "{result:?}");
+                let rejected = fs::read_to_string(root.join("rejected-resized-pid")).unwrap();
+                assert!(!Path::new("/proc").join(rejected).exists());
+                assert_eq!((option("--fps"), option("--render-scale")), ("30", "0.75"));
+                assert_eq!(fs::read(saved).unwrap(), before);
+            } else {
+                result.unwrap();
+                assert_eq!((option("--fps"), option("--render-scale")), ("20", "0.5"));
+                let doc = store::load(&c.dir).unwrap().unwrap();
+                assert_eq!(doc.revision, 2);
+                let engine = match &doc.profile {
+                    store::WallpaperProfile::Shared(p) if !monitor => &p.engine,
+                    store::WallpaperProfile::Independent { assignments, .. } if monitor => {
+                        &assignments["DP-1"].engine
+                    }
+                    other => panic!("unexpected saved wallpaper policy: {other:?}"),
+                };
+                let settings = crate::paperx::settings(engine).unwrap();
+                assert_eq!(settings.fps, 20);
+                assert_eq!(f32::from(settings.render_scale), 0.5);
+            }
+        }
     }
 }
 

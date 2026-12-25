@@ -140,10 +140,12 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
 
 // A correlated ERR confirms no warm buffer was promoted. Do not flash the
 // old wallpaper trying to restart a hack paperx already refused.
+// UnknownCommand is excluded so older paperx binaries fall back to restart.
 pub fn kept_previous(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|cause| cause.is::<crate::native::ControlRejected>())
+        && !crate::native::is_unknown_command(error)
 }
 
 pub struct PaperXRenderer {
@@ -179,7 +181,12 @@ impl PaperXRenderer {
         self.native.has_control()
             && old.selected_output == new.selected_output
             && new.validate().is_ok()
-            && matches!((settings(&old.engine), settings(&new.engine)), (Ok(a), Ok(b)) if a.fps == b.fps && a.render_scale == b.render_scale)
+            && matches!(
+                (settings(&old.engine), settings(&new.engine)),
+                (Ok(a), Ok(b))
+                    if (a.fps == b.fps && a.render_scale == b.render_scale)
+                        || a.hack == b.hack
+            )
     }
     pub fn update(
         &mut self,
@@ -201,6 +208,44 @@ impl PaperXRenderer {
                 // The engine can spend up to seven seconds warming a hack.
                 Instant::now() + Duration::from_secs(8),
                 guard,
+            )?;
+            return Ok(());
+        }
+        let mut mutated = false;
+        let mut send =
+            |command: String, seq: u64, timeout: Duration, mutated: bool| -> io::Result<()> {
+                match self
+                    .native
+                    .control(&command, seq, Instant::now() + timeout, &mut guard)
+                {
+                    Ok(()) => Ok(()),
+                    Err(error) if crate::native::is_unknown_command(&error) => {
+                        Err(io::Error::new(io::ErrorKind::Unsupported, error))
+                    }
+                    Err(error) if mutated => Err(io::Error::other(error.to_string())),
+                    Err(error) => Err(error),
+                }
+            };
+        if a.fps != b.fps {
+            self.sequence = self.sequence.wrapping_add(1);
+            let seq = self.sequence;
+            send(
+                format!("FPS {seq} {}\n", b.fps),
+                seq,
+                Duration::from_secs(2),
+                false,
+            )?;
+            mutated = true;
+        }
+        if a.render_scale != b.render_scale {
+            self.sequence = self.sequence.wrapping_add(1);
+            let seq = self.sequence;
+            send(
+                format!("SCALE {seq} {}\n", f32::from(b.render_scale)),
+                seq,
+                // SCALE warms a resized Xvfb/hack pair, just like HACK.
+                Duration::from_secs(8),
+                mutated,
             )?;
         }
         Ok(())
@@ -246,19 +291,27 @@ if live and (root/'legacy').exists():
     os.close(fd)
     time.sleep(.04)
     sys.exit(1)
+if (root/'reject-resized-start').exists() and args[args.index('--render-scale') + 1] == '0.5':
+    (root/'rejected-resized-pid').write_text(str(os.getpid()))
+    sys.exit(3)
+(root/'paperx-args').write_text('\n'.join(args))
 (root/'paperx-pid').write_text(str(os.getpid()))
 os.write(fd, b'RE'); os.write(fd, b'ADY\n')
 if not live: signal.pause()
 for command in sys.stdin:
-    verb, seq, hack = command.split()
-    assert verb == 'HACK'
+    verb, seq, value = command.split()
+    assert verb in ('HACK', 'FPS', 'SCALE')
     with (root/'paperx-control').open('a') as log: log.write(command)
     if seq != '1' and (root/'stall-rollback').exists(): continue
-    if hack == 'bad':
+    if verb in ('FPS', 'SCALE') and (root/'legacy-tuning').exists():
+        os.write(fd, f'ERR {seq} UnknownCommand\n'.encode())
+    elif verb == 'SCALE' and (root/'reject-scale').exists():
+        os.write(fd, f'ERR {seq} WarmupTimeout\n'.encode())
+    elif verb == 'HACK' and value == 'bad':
         os.write(fd, f'ERR {seq} UnknownHack\n'.encode())
-    elif hack == 'wrong-sequence':
+    elif verb == 'HACK' and value == 'wrong-sequence':
         os.write(fd, b'OK 777\n')
-    elif hack == 'invalid-reply':
+    elif verb == 'HACK' and value == 'invalid-reply':
         os.write(fd, b'ERR 4 \n')
     else:
         os.write(fd, f'OK {seq}\n'.encode())
@@ -347,7 +400,15 @@ mod tests {
             unreachable!()
         };
         settings.fps = 10;
+        // Changing both hack and FPS still restarts instead of chaining HACK + FPS.
         assert!(!r.can_update(&p, &different_rate));
+        // Changing only FPS or render_scale on the same hack uses live control.
+        let mut same_hack_fps = fixture("glmatrix");
+        let Engine::PaperX { settings } = &mut same_hack_fps.engine else {
+            unreachable!()
+        };
+        settings.fps = 15;
+        assert!(r.can_update(&p, &same_hack_fps));
         r.update(&p, &fixture("bsod"), || Ok(())).unwrap();
         for (hack, reason) in [
             ("bad", "UnknownHack"),
@@ -357,10 +418,24 @@ mod tests {
             let error = r.update(&p, &fixture(hack), || Ok(())).unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
         }
+        r.update(&p, &same_hack_fps, || Ok(())).unwrap();
+        let mut same_hack_scale = same_hack_fps.clone();
+        let Engine::PaperX { settings } = &mut same_hack_scale.engine else {
+            unreachable!()
+        };
+        settings.render_scale = 0.5.into();
+        assert!(r.can_update(&same_hack_fps, &same_hack_scale));
+        r.update(&same_hack_fps, &same_hack_scale, || Ok(()))
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(root.path().join("paperx-control")).unwrap(),
-            "HACK 1 bsod\nHACK 2 bad\nHACK 3 wrong-sequence\nHACK 4 invalid-reply\n"
+            "HACK 1 bsod\nHACK 2 bad\nHACK 3 wrong-sequence\nHACK 4 invalid-reply\nFPS 5 15\nSCALE 6 0.5\n"
         );
+        // Legacy paperx replying ERR <seq> UnknownCommand triggers restart fallback (not kept_previous).
+        std::fs::write(root.path().join("legacy-tuning"), "").unwrap();
+        let legacy_err = r.update(&same_hack_scale, &p, || Ok(())).unwrap_err();
+        assert_eq!(legacy_err.kind(), io::ErrorKind::Unsupported);
+        assert!(!kept_previous(&legacy_err));
         let pid = r.native.pid();
         drop(r);
         assert!(!Path::new("/proc").join(pid.to_string()).exists());

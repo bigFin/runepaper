@@ -4,14 +4,16 @@ use crate::{
     preference_store::{PreferenceStore, Preferences},
     render_preferences::source_key,
 };
-use papertoy_profile_store::{AudioControls, AudioMode, AudioRecipe, AudioVisualStyle};
+use papertoy_profile_store::{
+    AudioControls, AudioMode, AudioRecipe, AudioVisualStyle, BeatClockSettings,
+};
 pub const MODES: [(&str, AudioMode); 4] = [
     ("Off", AudioMode::Off),
     ("System playback", AudioMode::SystemPlayback),
     ("Microphone", AudioMode::Microphone),
     ("System + Microphone", AudioMode::SystemAndMicrophone),
 ];
-pub const RECIPES: [(&str, AudioRecipe); 11] = [
+pub const RECIPES: [(&str, AudioRecipe); 15] = [
     ("Shader only", AudioRecipe::ShaderOnly),
     ("Soft Glow", AudioRecipe::SoftGlow),
     ("Pulse Zoom", AudioRecipe::PulseZoom),
@@ -23,6 +25,10 @@ pub const RECIPES: [(&str, AudioRecipe); 11] = [
     ("Kaleido Pulse", AudioRecipe::KaleidoPulse),
     ("Film Grain", AudioRecipe::FilmGrain),
     ("Radial Blur", AudioRecipe::RadialBlur),
+    ("Vignette Pulse", AudioRecipe::VignettePulse),
+    ("Scanline Sync", AudioRecipe::ScanlineSync),
+    ("Chroma Split", AudioRecipe::ChromaSplit),
+    ("Zoom Twist", AudioRecipe::ZoomTwist),
 ];
 pub fn label(mode: AudioMode) -> &'static str {
     MODES.into_iter().find(|(_, m)| *m == mode).unwrap().0
@@ -36,6 +42,8 @@ pub struct Global {
     pub audio: AudioMode,
     pub recipe: AudioRecipe,
     pub controls: AudioControls,
+    #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
+    pub beat_clock: BeatClockSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -77,11 +85,14 @@ impl Override {
 pub fn resolve(global: Global, item: Override) -> (AudioMode, AudioRecipe, AudioControls) {
     let audio = item.audio.unwrap_or(global.audio);
     let defaults = AudioControls::default();
-    if audio == AudioMode::Off {
+    if audio == AudioMode::Off && !global.beat_clock.enabled {
         return (audio, AudioRecipe::ShaderOnly, defaults);
     }
     let recipe = item.recipe.unwrap_or(global.recipe);
     let mut controls = item.merge(global.controls);
+    if audio == AudioMode::Off {
+        controls.bind_audio_channel0 = false;
+    }
     if recipe != global.recipe
         && item.recipe_strength_percent.is_none()
         && let Some(strength) = recipe.new_recipe_strength()
@@ -131,6 +142,7 @@ impl Preferences for Document {
                 .controls
                 .validate_strengths()
                 .map_err(io::Error::other)?;
+            global.beat_clock.validate().map_err(io::Error::other)?;
         }
         for (key, item) in &self.shaders {
             if source_key(Path::new(key)).is_none() || *item == Override::default() {
@@ -166,6 +178,7 @@ impl Store {
 
     pub fn save_global(&mut self, global: Global) -> Result<(), String> {
         global.controls.validate_strengths()?;
+        global.beat_clock.validate()?;
         self.save(|doc| doc.global = Some(global))
     }
 
@@ -177,6 +190,7 @@ impl Store {
         item: Override,
     ) -> Result<(), String> {
         global.controls.validate_strengths()?;
+        global.beat_clock.validate()?;
         self.update_item(path, item, Some(global))
     }
 
@@ -233,6 +247,7 @@ mod tests {
                 recipe_strength_percent: 43,
                 ..Default::default()
             },
+            beat_clock: Default::default(),
         };
         store.save_global(global).unwrap();
         let mut stale = Store::load(&dir);
@@ -340,6 +355,7 @@ mod tests {
                 recipe_strength_percent: 23,
                 ..Default::default()
             },
+            beat_clock: Default::default(),
         };
         let item = Override {
             visual_reactive: Some(true),
