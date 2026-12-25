@@ -491,6 +491,7 @@ impl ActiveSet {
 
 pub struct Controller {
     bin: PathBuf,
+    pub wallpaper_feed: Option<wire::WallpaperFeed>,
     runtime: PathBuf,
     dir: PathBuf,
     stop: Arc<AtomicBool>,
@@ -627,6 +628,7 @@ impl Controller {
         let quiet = QuietWatch::new(&dir);
         let mut controller = Self {
             bin,
+            wallpaper_feed: None,
             runtime,
             dir,
             stop,
@@ -2565,6 +2567,7 @@ impl Controller {
                     match prepared_start {
                         Some(prepared) => Renderer::start_prepared(
                             &self.bin,
+                            self.wallpaper_feed.as_ref(),
                             &c.profile,
                             prepared,
                             self.stop.clone(),
@@ -2572,6 +2575,7 @@ impl Controller {
                         ),
                         None => Renderer::start(
                             &self.bin,
+                            self.wallpaper_feed.as_ref(),
                             &self.runtime,
                             &c.profile,
                             &bytes,

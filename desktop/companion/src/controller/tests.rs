@@ -209,6 +209,81 @@ fn unrelated_monitor_report_does_not_mask_same_clock_relock() {
 }
 
 #[test]
+fn wallpaper_feed_flag_for_shared_and_independent_normal_and_prepared_starts() {
+    for independent in [false, true] {
+        for support in [None, Some(false), Some(true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let mut c = if independent {
+                multi_fixture(root)
+            } else {
+                quiet_fixture(root)
+            };
+            let feed_dir = root.join("feed with spaces");
+            c.wallpaper_feed = support.map(|_| wire::WallpaperFeed::new(feed_dir.clone()));
+            let (shebang, mock) = include_str!("mock_renderer.py").split_once('\n').unwrap();
+            fs::write(
+                &c.bin,
+                format!(
+                    "{shebang}
+import sys
+from pathlib import Path
+if sys.argv[1:] == ['--help']:
+    with Path(__file__).with_name('probes').open('a') as f:
+        print('help', file=f)
+    print({help:?})
+    sys.exit(0)
+{mock}",
+                    help = if support == Some(true) {
+                        "--feed-dir <dir>"
+                    } else {
+                        "--no-audio"
+                    },
+                ),
+            )
+            .unwrap();
+            let apply = || {
+                if independent {
+                    monitor_apply(root, "DP-1", "test", AudioMode::Off, 100, None)
+                } else {
+                    audio_apply(root, AudioMode::Off, 100)
+                }
+            };
+            let check_child = |c: &Controller| {
+                assert!(c.active.is_running());
+                let argv = fs::read_to_string(root.join("argv")).unwrap();
+                let args: Vec<_> = argv.lines().collect();
+                let mut expected = if independent {
+                    vec!["--no-audio", "--output", "DP-1"]
+                } else {
+                    vec!["--all-displays", "--no-audio"]
+                };
+                if support == Some(true) {
+                    expected.extend(["--feed-dir", feed_dir.to_str().unwrap()]);
+                }
+                assert_eq!(args, expected);
+            };
+            c.work(Job(1, apply(), 0)).unwrap();
+            check_child(&c);
+            c.work(Job(2, Action::SetQuiet(true), 0)).unwrap();
+            assert!(!c.active.is_running());
+            c.work(Job(3, apply_from_quiet(apply()), c.quiet.epoch))
+                .unwrap();
+            check_child(&c);
+            c.work(Job(4, Action::Pause, c.quiet.epoch)).unwrap();
+            c.work(Job(5, Action::Resume, c.quiet.epoch)).unwrap();
+            check_child(&c);
+            let probes = root.join("probes");
+            if support.is_some() {
+                assert_eq!(fs::read_to_string(probes).unwrap(), "help\n");
+            } else {
+                assert!(!probes.exists());
+            }
+        }
+    }
+}
+
+#[test]
 fn round_six_clock_port_conflict_does_not_start_or_replace_a_monitor() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1928,6 +2003,7 @@ fn manual_screensaver_replaces_reaps_and_stops_without_touching_wallpaper() {
     let dir = c.dir.clone();
     c.work(Job(1, audio_apply(root, AudioMode::Off, 100), 0))
         .unwrap();
+    c.wallpaper_feed = Some(wire::WallpaperFeed::new(root.join("sitka-feed")));
     let wallpaper = Path::new("/proc").join(fs::read_to_string(root.join("pid")).unwrap());
     let saved = store::load(&dir).unwrap().unwrap();
     c.set_screensaver_enabled(false).unwrap(); // The switch is for idle launches only.
@@ -1991,6 +2067,7 @@ fn manual_screensaver_replaces_reaps_and_stops_without_touching_wallpaper() {
         include_bytes!("../../examples/Tidelines.glsl")
     );
     let argv = fs::read_to_string(root.join("manual-argv")).unwrap();
+    assert!(!argv.lines().any(|arg| arg == "--feed-dir"));
     assert!(argv.ends_with("--screensaver\n--dismiss-on-input\n--no-audio\n--render-scale\n0.75\n--frame-rate\n24\n--output\nid=DP-1,layer=overlay\n--output\nid=DP-2,layer=overlay"), "{argv}");
 
     let bundle = crate::bundle::fixture();

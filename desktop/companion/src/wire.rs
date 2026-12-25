@@ -2,11 +2,12 @@
 use papertoy_profile_store::{
     self as store, AudioMode, ConfirmedProfile, DisplayTarget, PaperToyContent, RenderPreferences,
 };
+use std::cell::OnceCell;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{
     Arc, Mutex,
@@ -528,6 +529,53 @@ pub(super) struct PreparedStart {
     file: tempfile::NamedTempFile,
 }
 
+/// Owned by the controller for its one selected PaperToy binary. Probe lazily
+/// so merely opening Settings or using another engine never runs PaperToy.
+pub(super) struct WallpaperFeed {
+    dir: PathBuf,
+    supported: OnceCell<bool>,
+}
+
+impl WallpaperFeed {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            supported: OnceCell::new(),
+        }
+    }
+
+    fn enabled_dir(&self, bin: &Path, stop: &AtomicBool) -> Option<&Path> {
+        self.supported
+            .get_or_init(|| {
+                let supported = supports_feed(bin, stop, Duration::from_secs(2));
+                if !supported && !stop.load(Ordering::Acquire) {
+                    eprintln!(
+                        "Papertoy: Renderer {} did not advertise --feed-dir in its help; starting wallpaper without a feed.",
+                        bin.display()
+                    );
+                }
+                supported
+            })
+            .then_some(self.dir.as_path())
+    }
+}
+
+fn supports_feed(bin: &Path, stop: &AtomicBool, timeout: Duration) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--help");
+    crate::native::protect_child(&mut cmd);
+    // This runner bounds both the output and the wait, and kills the probe's
+    // process group if it hangs (including helpers holding a pipe open).
+    let reply =
+        crate::validator::bounded(cmd, &[], Instant::now() + timeout, 128 * 1024, Some(stop));
+    reply.is_ok_and(|reply| {
+        let flag = b"--feed-dir";
+        [&reply.stdout, &reply.diagnostics]
+            .into_iter()
+            .any(|bytes| bytes.windows(flag.len()).any(|part| part == flag))
+    })
+}
+
 impl Renderer {
     pub(super) fn prepare_start(
         runtime: &Path,
@@ -550,6 +598,7 @@ impl Renderer {
 
     pub fn start(
         bin: &Path,
+        feed: Option<&WallpaperFeed>,
         runtime: &Path,
         source: &ConfirmedProfile,
         bytes: &[u8],
@@ -557,11 +606,12 @@ impl Renderer {
         quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Self, u8)> {
         let prepared = Self::prepare_start(runtime, source, bytes)?;
-        Self::start_prepared(bin, source, prepared, stop, quiet_current)
+        Self::start_prepared(bin, feed, source, prepared, stop, quiet_current)
     }
 
     pub(super) fn start_prepared(
         bin: &Path,
+        feed: Option<&WallpaperFeed>,
         source: &ConfirmedProfile,
         PreparedStart { args, file }: PreparedStart,
         stop: Arc<AtomicBool>,
@@ -570,6 +620,15 @@ impl Renderer {
         let shader = shader(source).map_err(io::Error::other)?;
         let mut cmd = Command::new(bin);
         cmd.args(args);
+        if let Some(feed) = feed {
+            quiet_current()?;
+            if let Some(dir) = feed.enabled_dir(bin, &stop) {
+                cmd.arg("--feed-dir").arg(dir);
+            }
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::other("quitting"));
+            }
+        }
         if shader.brightness != papertoy_profile_store::FULL_BRIGHTNESS {
             cmd.arg("--brightness").arg(shader.brightness.to_string());
         }
@@ -1230,6 +1289,61 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn help_peer(root: &Path, body: &str) -> PathBuf {
+        let bin = root.join("selected renderer");
+        let python = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        std::fs::write(
+            &bin,
+            format!("{python}\nimport sys\nassert sys.argv[1:] == ['--help']\n{body}"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn feed_probe_checks_both_help_streams_of_the_selected_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let timeout = Duration::from_secs(2);
+        for (body, expected) in [
+            ("print('--feed-dir <dir>')", true),
+            (
+                "print('--feed-dir <dir>', file=sys.stderr); sys.exit(1)",
+                true,
+            ),
+            ("print('--no-audio')", false),
+        ] {
+            let bin = help_peer(root.path(), body);
+            assert_eq!(supports_feed(&bin, &stop, timeout), expected);
+        }
+        assert!(!supports_feed(&root.path().join("missing"), &stop, timeout));
+    }
+
+    #[test]
+    fn feed_probe_times_out_and_reaps_the_child() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = root.path().join("pid");
+        let bin = help_peer(
+            root.path(),
+            &format!(
+                "import os, time\nwith open({pid:?}, 'w') as f: print(os.getpid(), file=f)\nprint('--feed-dir', flush=True)\ntime.sleep(30)"
+            ),
+        );
+        let began = Instant::now();
+        assert!(!supports_feed(
+            &bin,
+            &AtomicBool::new(false),
+            Duration::from_millis(500)
+        ));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let pid = std::fs::read_to_string(pid).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+
     fn meter_peer(version: u8, ready: u8, reply: &str) -> (tempfile::TempDir, Renderer, u8) {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("peer");
@@ -1300,6 +1414,7 @@ while h := sys.stdin.buffer.read(16):
         };
         let (renderer, op) = Renderer::start(
             &bin,
+            None,
             root.path(),
             &profile,
             b"test",

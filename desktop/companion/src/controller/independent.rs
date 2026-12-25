@@ -435,6 +435,7 @@ impl Controller {
                 let (r, status) = match startup {
                     Some(staged) => Renderer::start_prepared(
                         &self.bin,
+                        self.wallpaper_feed.as_ref(),
                         &profile,
                         staged,
                         self.stop.clone(),
@@ -442,6 +443,7 @@ impl Controller {
                     ),
                     None => Renderer::start(
                         &self.bin,
+                        self.wallpaper_feed.as_ref(),
                         &self.runtime,
                         &profile,
                         payload.as_ref().unwrap(),

@@ -55,7 +55,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--updater PATH] [--validator PATH] [--ffmpeg PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--feed-dir PATH] [--pipes-renderer PATH] [--drop-renderer PATH] [--updater PATH] [--validator PATH] [--ffmpeg PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings without starting wallpaper or audio capture. --tray-only and the legacy --background flag start in the tray without opening Settings or starting playback. Both flags leave an existing controller alone.\n--feed-dir PATH opts live PaperToy wallpapers into publishing frames if the selected renderer supports it. For Sitka Shell, use \"$XDG_RUNTIME_DIR/sitka-feed\".\nFor offline wallpaper recovery, see papertoy-recover-wallpaper --help.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -78,6 +78,7 @@ enum Launch {
 #[derive(Debug)]
 struct Options {
     renderer: PathBuf,
+    feed_dir: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
     pipes_renderer: Option<PathBuf>,
     drop_renderer: Option<PathBuf>,
@@ -93,6 +94,7 @@ fn parse_options(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<Option<Options>, Box<dyn std::error::Error>> {
     let mut renderer = PathBuf::from("papertoy");
+    let mut feed_dir = None;
     let mut ffmpeg = None;
     let mut validator = None;
     let mut pipes_renderer = None;
@@ -125,6 +127,7 @@ fn parse_options(
             .ok_or_else(|| format!("Missing value for {key:?}"))?;
         match key.to_str() {
             Some("--renderer") => renderer = value.into(),
+            Some("--feed-dir") => feed_dir = Some(value.into()),
             Some("--ffmpeg") => ffmpeg = Some(value.into()),
             Some("--pipes-renderer" | "--pipes-engine") => pipes_renderer = Some(value.into()),
             Some("--drop-renderer") => drop_renderer = Some(value.into()),
@@ -149,6 +152,7 @@ fn parse_options(
     }
     Ok(Some(Options {
         renderer,
+        feed_dir,
         ffmpeg,
         pipes_renderer,
         drop_renderer,
@@ -317,6 +321,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let Some(Options {
         renderer,
+        feed_dir,
         ffmpeg,
         pipes_renderer,
         drop_renderer,
@@ -382,6 +387,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pipes_renderer.is_some() || drop_renderer.is_some() || paperx_renderer.is_some();
     let video_renderer = renderer.clone();
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    owned.wallpaper_feed = feed_dir.map(wire::WallpaperFeed::new);
     let wallpaper_topology = owned.topology.clone();
     owned.pipes_renderer = pipes_renderer.clone();
     owned.drop_renderer = drop_renderer.clone();
@@ -902,6 +908,26 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn feed_dir_is_opt_in_and_preserves_os_paths() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        assert!(
+            parse_options(std::iter::empty())
+                .unwrap()
+                .unwrap()
+                .feed_dir
+                .is_none()
+        );
+        let path = OsString::from_vec(b"/runtime/feed dir-\xff".to_vec());
+        let options = parse_options(["--feed-dir".into(), path.clone()].into_iter())
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.feed_dir, Some(path.into()));
+        assert!(parse_options(["--feed-dir".into()].into_iter()).is_err());
+        assert!(parse_options(["--feed-dir".into(), "".into()].into_iter()).is_err());
+    }
 
     #[test]
     fn quit_drains_latest_scene_save_and_bounds_a_blocked_scene_read() {

@@ -962,7 +962,7 @@ mod tests {
             .args(["-c", "import sys; print(sys.executable)"])
             .output()
             .unwrap();
-        fs::write(&helper, format!("#!{}\nimport os,sys\nos.write(1,b'o'*262144)\nos.write(2,b'papertoy-validate/1: test fixture\\nerror: fragment compile: '+b'e'*262144+b'\\n')\nsys.exit(2 if sys.stdin.buffer.read()==b'a'*1048576 else 3)\n", String::from_utf8(python.stdout).unwrap().trim())).unwrap();
+        fs::write(&helper, format!("#!{}\nimport os,sys\nassert sys.argv[1:] == ['--validate-glsl']\nos.write(1,b'o'*262144)\nos.write(2,b'papertoy-validate/1: test fixture\\nerror: fragment compile: '+b'e'*262144+b'\\n')\nsys.exit(2 if sys.stdin.buffer.read()==b'a'*1048576 else 3)\n", String::from_utf8(python.stdout).unwrap().trim())).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let result = validate(&helper, &"a".repeat(MAX_SOURCE));
         assert!(result.starts_with("Invalid GLSL."));
