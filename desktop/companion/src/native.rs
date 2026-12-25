@@ -271,7 +271,7 @@ impl NativeRenderer {
         )
     }
 
-    fn start_mode(
+    pub(crate) fn start_mode(
         label: &'static str,
         bin: &Path,
         args: Vec<String>,

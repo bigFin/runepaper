@@ -142,6 +142,7 @@ fn paperx_defaults_and_toml_round_trip() {
         hack: "bsod".into(),
         fps: 42,
         render_scale: 0.625.into(),
+        ..Default::default()
     };
     let engine = Engine::PaperX { settings };
     let encoded = toml::to_string(&engine).unwrap();
@@ -173,6 +174,132 @@ fn paperx_clamps_numeric_settings_and_rejects_invalid_hack_ids() {
         "hack\0",
     ] {
         assert!(!valid_paperx_hack(id));
+    }
+}
+
+#[test]
+fn paperx_rotation_round_trips_in_v3_and_validates_cli_bounds() {
+    for rotation in [
+        PaperXRotation::IntervalSeconds(5),
+        PaperXRotation::BeatBars {
+            bars: 64,
+            port: 65535,
+        },
+    ] {
+        let dir = tempdir().unwrap();
+        let mut profile = profile("fixture");
+        profile.engine = Engine::PaperX {
+            settings: PaperXSettings {
+                rotation,
+                category: PaperXCategory::OnlyGl,
+                excluded_hacks: vec!["glmatrix".into(), "xmatrix".into()],
+                ..Default::default()
+            },
+        };
+        let wallpaper = WallpaperProfile::from(profile);
+        save_wallpaper(dir.path(), None, &wallpaper).unwrap();
+        assert_eq!(load(dir.path()).unwrap().unwrap().profile, wallpaper);
+    }
+    for rotation in [
+        PaperXRotation::IntervalSeconds(4),
+        PaperXRotation::IntervalSeconds(86_401),
+        PaperXRotation::BeatBars {
+            bars: 0,
+            port: 41920,
+        },
+        PaperXRotation::BeatBars {
+            bars: 65,
+            port: 41920,
+        },
+        PaperXRotation::BeatBars {
+            bars: 4,
+            port: 1023,
+        },
+    ] {
+        assert!(
+            PaperXSettings {
+                rotation,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for ids in [
+        vec!["bsod", "x,flag"],
+        vec!["bsod", "bsod"],
+        vec!["-flag"],
+        vec![""],
+    ] {
+        assert!(
+            PaperXSettings {
+                excluded_hacks: ids.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn paperx_bar_port_collides_with_each_engine_but_releases_when_disabled() {
+    let WallpaperProfile::Independent { assignments, .. } = independent_fixture() else {
+        unreachable!()
+    };
+    let new_paperx = || Engine::PaperX {
+        settings: PaperXSettings {
+            rotation: PaperXRotation::BeatBars {
+                bars: 4,
+                port: 41920,
+            },
+            ..Default::default()
+        },
+    };
+    for mut engine in assignments
+        .values()
+        .map(|a| a.engine.clone())
+        .chain([new_paperx()])
+    {
+        let clock = match &mut engine {
+            Engine::PaperToy { audio, .. } => Some(&mut audio.beat_clock),
+            Engine::Pipes { beat_clock, .. } => Some(beat_clock),
+            Engine::Drop { settings } => Some(&mut settings.beat_clock),
+            Engine::PaperX { .. } => None,
+        };
+        if let Some(clock) = clock {
+            clock.enabled = true;
+        }
+        let mut paperx = new_paperx();
+        assert!(!paperx.uses_audio());
+        let wall = |paperx| WallpaperProfile::Independent {
+            assignments: BTreeMap::from([
+                (
+                    "DP-1".into(),
+                    Assignment {
+                        engine: engine.clone(),
+                        render: Default::default(),
+                    },
+                ),
+                (
+                    "DP-2".into(),
+                    Assignment {
+                        engine: paperx,
+                        render: Default::default(),
+                    },
+                ),
+            ]),
+            overrides: Default::default(),
+        };
+        assert!(
+            wall(paperx.clone())
+                .validate()
+                .unwrap_err()
+                .contains("unique across monitors")
+        );
+        paperx.disable_beat_clock();
+        assert_eq!(paperx.beat_clock_port(), None);
+        wall(paperx).validate().unwrap();
     }
 }
 

@@ -227,10 +227,37 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 hack,
                 fps,
                 render_scale,
+                rotation,
+                category,
+                excluded_hacks,
             } = settings;
             text(&mut h, hack);
             h.update(&fps.to_le_bytes());
             h.update(&f32::from(*render_scale).to_le_bytes());
+            // Keep historical PaperX intent identities byte-for-byte for old settings.
+            use papertoy_profile_store::PaperXRotation;
+            if !rotation.is_fixed() || !category.is_all() || !excluded_hacks.is_empty() {
+                h.update(b"paperx rotation v1\0");
+                match rotation {
+                    PaperXRotation::Fixed => {
+                        h.update(&[0]);
+                    }
+                    PaperXRotation::IntervalSeconds(seconds) => {
+                        h.update(&[1]);
+                        h.update(&seconds.to_le_bytes());
+                    }
+                    PaperXRotation::BeatBars { bars, port } => {
+                        h.update(&[2]);
+                        h.update(&bars.to_le_bytes());
+                        h.update(&port.to_le_bytes());
+                    }
+                }
+                text(&mut h, category.flag());
+                h.update(&(excluded_hacks.len() as u64).to_le_bytes());
+                for id in excluded_hacks {
+                    text(&mut h, id);
+                }
+            }
         }
         Engine::Drop { settings } => {
             use papertoy_profile_store::{AudioMode, DropPreset, DropSettings};
@@ -884,6 +911,69 @@ mod tests {
                 crate::wire::launch_args(&p).unwrap_err().to_string(),
                 crate::wire::UNSUPPORTED
             );
+        }
+    }
+
+    #[test]
+    fn paperx_rotation_changes_recovery_identity() {
+        use store::{PaperXCategory, PaperXRotation};
+        let fixed = crate::paperx::fixture("bsod");
+        let mut profile = fixed.clone();
+        let tune = |p: &mut ConfirmedProfile, rotation, category, exclusions| {
+            let Engine::PaperX { settings } = &mut p.engine else {
+                unreachable!()
+            };
+            settings.rotation = rotation;
+            settings.category = category;
+            settings.excluded_hacks = exclusions;
+        };
+        let mut hashes = std::collections::HashSet::from([identity(7, &fixed)]);
+        for (rotation, category, exclusions) in [
+            (
+                PaperXRotation::IntervalSeconds(5),
+                PaperXCategory::All,
+                vec![],
+            ),
+            (
+                PaperXRotation::IntervalSeconds(6),
+                PaperXCategory::All,
+                vec![],
+            ),
+            (
+                PaperXRotation::BeatBars {
+                    bars: 5,
+                    port: 41920,
+                },
+                PaperXCategory::All,
+                vec![],
+            ),
+            (
+                PaperXRotation::BeatBars {
+                    bars: 5,
+                    port: 41921,
+                },
+                PaperXCategory::All,
+                vec![],
+            ),
+            (
+                PaperXRotation::BeatBars {
+                    bars: 5,
+                    port: 41921,
+                },
+                PaperXCategory::OnlyGl,
+                vec![],
+            ),
+            (
+                PaperXRotation::BeatBars {
+                    bars: 5,
+                    port: 41921,
+                },
+                PaperXCategory::OnlyGl,
+                vec!["glmatrix".into()],
+            ),
+        ] {
+            tune(&mut profile, rotation, category, exclusions);
+            assert!(hashes.insert(identity(7, &profile)));
         }
     }
 

@@ -22,6 +22,26 @@ pub(super) struct Scene {
     pub wallpaper: WallpaperProfile,
 }
 
+impl Scene {
+    /// Read the stored assignment without applying it or opening its library source.
+    pub(super) fn export_engine(
+        &self,
+        output: Option<&str>,
+    ) -> Option<&papertoy_profile_store::Engine> {
+        match &self.wallpaper {
+            WallpaperProfile::Independent { assignments, .. } => {
+                let assignment = match output {
+                    Some(output) => assignments.get(output)?,
+                    None if assignments.len() == 1 => assignments.values().next()?,
+                    None => return None,
+                };
+                Some(&assignment.engine)
+            }
+            _ => Some(&self.wallpaper.single()?.engine),
+        }
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -304,7 +324,17 @@ pub(super) mod tests {
         let dir = directory();
         let path = dir.path();
         let glsl: WallpaperProfile = shader().into();
-        let paperx: WallpaperProfile = crate::paperx::fixture("bsod").into();
+        let mut rotating = crate::paperx::fixture("bsod");
+        let papertoy_profile_store::Engine::PaperX { settings } = &mut rotating.engine else {
+            unreachable!()
+        };
+        settings.rotation = papertoy_profile_store::PaperXRotation::BeatBars {
+            bars: 4,
+            port: 41921,
+        };
+        settings.category = papertoy_profile_store::PaperXCategory::Only2d;
+        settings.excluded_hacks = vec!["xmatrix".into()];
+        let paperx: WallpaperProfile = rotating.into();
         let old_scene = |wallpaper| Scene {
             name: "Before round 4".into(),
             wallpaper,

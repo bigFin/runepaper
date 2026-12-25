@@ -2321,6 +2321,28 @@ impl Controller {
             (false, false) => ApplyPlan::Unchanged,
         }
     }
+    fn validate_paperx_pool(
+        &self,
+        engine: &store::Engine,
+        catalog: &mut Option<Vec<crate::paperx::Hack>>,
+    ) -> Result<(), String> {
+        let store::Engine::PaperX { settings } = engine else {
+            return Ok(());
+        };
+        // Fixed mode does not use the catalog or pass any rotation filters.
+        if settings.rotation.is_fixed() {
+            return Ok(());
+        }
+        if catalog.is_none() {
+            let bin = self
+                .paperx_renderer
+                .as_deref()
+                .ok_or(crate::paperx::MISSING)?;
+            *catalog = Some(crate::paperx::catalog(bin, &self.stop)?);
+        }
+        crate::paperx::validate_rotation_pool(settings, catalog.as_deref().unwrap())
+    }
+
     fn submit_once(
         &mut self,
         gate: &Arc<PlaybackGate>,
@@ -2400,6 +2422,7 @@ impl Controller {
             None
         } else if paperx {
             crate::paperx::args(&c.profile).map_err(|e| e.to_string())?;
+            self.validate_paperx_pool(&c.profile.engine, &mut None)?;
             Some((
                 self.paperx_renderer.clone().ok_or(crate::paperx::MISSING)?,
                 crate::paperx::TITLE,

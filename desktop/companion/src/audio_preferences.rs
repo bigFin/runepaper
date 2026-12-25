@@ -30,6 +30,17 @@ pub const RECIPES: [(&str, AudioRecipe); 15] = [
     ("Chroma Split", AudioRecipe::ChromaSplit),
     ("Zoom Twist", AudioRecipe::ZoomTwist),
 ];
+pub const VISUAL_STYLES: [(&str, AudioVisualStyle); 9] = [
+    ("Blend", AudioVisualStyle::Blend),
+    ("Pulse", AudioVisualStyle::Pulse),
+    ("Drift", AudioVisualStyle::Drift),
+    ("Strobe", AudioVisualStyle::Strobe),
+    ("Heat", AudioVisualStyle::Heat),
+    ("Aurora", AudioVisualStyle::Aurora),
+    ("Liquid", AudioVisualStyle::Liquid),
+    ("Prism", AudioVisualStyle::Prism),
+    ("Vortex", AudioVisualStyle::Vortex),
+];
 pub fn label(mode: AudioMode) -> &'static str {
     MODES.into_iter().find(|(_, m)| *m == mode).unwrap().0
 }

@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Explicit offline export. This worker neither owns nor commands wallpaper playback.
-use crate::{bundle, controller, native, paperx, settings::Settings, watermark::Watermark, wire};
-use papertoy_profile_store::{AudioControls, AudioRecipe};
+use crate::{
+    audio_preferences::{RECIPES, VISUAL_STYLES},
+    bundle, community, controller, native, paperx,
+    settings::Settings,
+    watermark::Watermark,
+    wire,
+};
+use papertoy_profile_store::{
+    AudioControls, AudioMode, AudioRecipe, AudioVisualStyle, BundleRef, Engine, PaperToyContent,
+    WallpaperProfile,
+};
 use rune::{El, FileDialogOptions, LiveRegion, TextEdit, Tx, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Kit, SegmentedControl, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, Kit, SegmentedControl, Select, SelectAppearance, TextInput,
+};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, process::CommandExt},
+        unix::{
+            fs::{FileExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -34,6 +48,23 @@ const RATES: [u8; 2] = [30, 60];
 enum Sound {
     Silent(u16),
     Wav(PathBuf, AudioRecipe, AudioControls),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Draft,
+    Scene,
+    Community,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Scene,
+    Monitor,
+    Community,
+    Recipe,
+    Visual,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -79,6 +110,10 @@ impl Choice {
 
 enum Source {
     Glsl(PathBuf),
+    Snapshot {
+        name: PathBuf,
+        payload: Payload,
+    },
     Native {
         choice: Choice,
         bin: PathBuf,
@@ -86,18 +121,54 @@ enum Source {
     },
 }
 
+enum Payload {
+    Shader(std::borrow::Cow<'static, str>),
+    Bundle(PathBuf, BundleRef),
+}
+
 impl Source {
     fn staged_shader(&self) -> io::Result<Option<tempfile::NamedTempFile>> {
-        let Self::Glsl(path) = self else {
-            return Ok(None);
+        let bytes = match self {
+            Self::Glsl(path) => {
+                wire::read_library_source(path).map_err(|e| stage("Cannot read Local shader", e))?
+            }
+            Self::Snapshot {
+                payload: Payload::Shader(text),
+                ..
+            } => text.as_bytes().to_vec(),
+            Self::Snapshot {
+                payload: Payload::Bundle(dir, snapshot),
+                ..
+            } => wire::read_snapshot(dir, snapshot).map_err(io::Error::other)?,
+            Self::Native { .. } => return Ok(None),
         };
-        let bytes =
-            wire::read_library_source(path).map_err(|e| stage("Cannot read Local shader", e))?;
         let mut shader = tempfile::Builder::new()
             .prefix("runepaper-video-shader-")
             .tempfile()?;
         shader.write_all(&bytes)?;
         Ok(Some(shader))
+    }
+
+    fn choice(&self) -> Choice {
+        match self {
+            Self::Native { choice, .. } => *choice,
+            _ => Choice::Glsl,
+        }
+    }
+
+    fn name(&self) -> &Path {
+        match self {
+            Self::Glsl(path) | Self::Snapshot { name: path, .. } => path,
+            Self::Native { choice, .. } => choice.stem(),
+        }
+    }
+
+    fn is_bundle(&self) -> bool {
+        match self {
+            Self::Glsl(path) => bundle::path(path),
+            Self::Snapshot { payload, .. } => matches!(payload, Payload::Bundle(..)),
+            Self::Native { .. } => false,
+        }
     }
 }
 
@@ -106,6 +177,7 @@ pub(super) struct Request {
     size: &'static str,
     fps: u8,
     sound: Sound,
+    clip: Option<u16>,
     brightness: u8,
     watermark: bool,
     background: Option<PathBuf>,
@@ -116,7 +188,15 @@ pub(super) struct Request {
 
 pub struct Studio {
     choice: Choice,
+    target: Target,
+    scene: Option<String>,
+    monitor: Option<String>,
+    community: Option<String>,
+    menu: Option<Menu>,
+    recipe: Option<AudioRecipe>,
+    visual: Option<AudioVisualStyle>,
     wav: TextEdit,
+    clip: TextEdit,
     background: TextEdit,
     duration: TextEdit,
     output: TextEdit,
@@ -134,7 +214,15 @@ impl Default for Studio {
     fn default() -> Self {
         Self {
             choice: Choice::Glsl,
+            target: Target::Draft,
+            scene: None,
+            monitor: None,
+            community: None,
+            menu: None,
+            recipe: None,
+            visual: None,
             wav: TextEdit::default(),
+            clip: TextEdit::default(),
             background: TextEdit::default(),
             duration: TextEdit::new("10"),
             output: TextEdit::default(),
@@ -207,26 +295,78 @@ fn check_path_text(text: &str, kind: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn request(s: &Settings) -> Result<Request, String> {
+fn scene_source(
+    s: &Settings,
+) -> Result<(Source, Option<(AudioRecipe, AudioControls, u8)>), String> {
     let studio = &s.video_export;
-    let wav = if studio.choice == Choice::PaperX {
-        ""
-    } else {
-        check_path_text(&studio.wav.text, "WAV").map_err(|e| e.to_string())?;
-        studio.wav.text.trim()
+    let scene = studio
+        .scene
+        .as_deref()
+        .and_then(|key| s.scenes.get(key))
+        .ok_or("Choose a saved scene first.")?;
+    let engine = scene
+        .export_engine(studio.monitor.as_deref())
+        .ok_or("Choose a monitor assignment first.")?;
+    let (choice, bin, style) = match engine {
+        Engine::PaperToy {
+            content,
+            brightness,
+            audio,
+        } => {
+            let (name, payload) = match content {
+                PaperToyContent::Glsl {
+                    shader_path,
+                    shader_source,
+                } => (shader_path, Payload::Shader(shader_source.clone().into())),
+                PaperToyContent::Bundle { origin, snapshot } => (
+                    origin,
+                    Payload::Bundle(s.profile_dir.clone(), snapshot.clone()),
+                ),
+            };
+            let (recipe, controls) = if audio.mode != AudioMode::Off || audio.beat_clock.enabled {
+                (audio.recipe, audio.controls)
+            } else {
+                Default::default()
+            };
+            return Ok((
+                Source::Snapshot {
+                    name: name.into(),
+                    payload,
+                },
+                Some((recipe, controls, *brightness)),
+            ));
+        }
+        Engine::Pipes { .. } => (
+            Choice::Pipes,
+            s.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
+            crate::pipes::style(engine),
+        ),
+        Engine::Drop { .. } => (
+            Choice::Drop,
+            s.drop_renderer.clone().ok_or(crate::drop::MISSING)?,
+            crate::drop::style(engine),
+        ),
+        Engine::PaperX { .. } => (
+            Choice::PaperX,
+            s.paperx_renderer.clone().ok_or(paperx::MISSING)?,
+            paperx::scene_export_style(engine),
+        ),
     };
-    check_path_text(&studio.output.text, "MP4 output").map_err(|e| e.to_string())?;
-    let background = if studio.choice == Choice::Glsl {
-        check_path_text(&studio.background.text, "Background image").map_err(|e| e.to_string())?;
-        let path = studio.background.text.trim();
-        (!path.is_empty()).then(|| PathBuf::from(path))
-    } else {
-        None
-    };
-    if studio.choice == Choice::Glsl && s.editor.open && s.editor.dirty() {
+    Ok((
+        Source::Native {
+            choice,
+            bin,
+            style: style.map_err(|e| e.to_string())?,
+        },
+        None,
+    ))
+}
+
+fn draft_source(s: &Settings) -> Result<Source, String> {
+    if s.video_export.choice == Choice::Glsl && s.editor.open && s.editor.dirty() {
         return Err("Save or discard your Local edits before exporting.".into());
     }
-    let source = match studio.choice {
+    Ok(match s.video_export.choice {
         Choice::Glsl => Source::Glsl(
             s.available()
                 .cloned()
@@ -249,40 +389,111 @@ fn request(s: &Settings) -> Result<Request, String> {
                 .map_err(|e| e.to_string())?
                 .into(),
         },
+    })
+}
+
+fn community_source(studio: &Studio) -> Result<Source, String> {
+    let id = studio
+        .community
+        .as_deref()
+        .ok_or("Choose a Community shader first.")?;
+    let source = community::favorite_source(id).ok_or("Choose a Community shader first.")?;
+    Ok(Source::Snapshot {
+        name: format!("{id}.glsl").into(),
+        payload: Payload::Shader(source.into()),
+    })
+}
+
+fn duration(text: &str) -> Option<u16> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|value| (1..=600).contains(value))
+}
+
+fn request(s: &Settings) -> Result<Request, String> {
+    let studio = &s.video_export;
+    let choice = target_choice(s);
+    let wav = if choice == Some(Choice::PaperX) {
+        ""
+    } else {
+        check_path_text(&studio.wav.text, "WAV").map_err(|e| e.to_string())?;
+        studio.wav.text.trim()
+    };
+    check_path_text(&studio.output.text, "MP4 output").map_err(|e| e.to_string())?;
+    let background = if choice == Some(Choice::Glsl) {
+        check_path_text(&studio.background.text, "Background image").map_err(|e| e.to_string())?;
+        let path = studio.background.text.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    } else {
+        None
+    };
+    let (source, saved_audio) = match studio.target {
+        Target::Draft => (draft_source(s)?, None),
+        Target::Scene => scene_source(s)?,
+        Target::Community => (community_source(studio)?, None),
+    };
+    let choice = source.choice();
+    let clip = if !wav.is_empty() && !studio.clip.text.trim().is_empty() {
+        Some(
+            duration(&studio.clip.text)
+                .ok_or("Enter a whole clip length from 1 to 600 seconds, or leave it blank.")?,
+        )
+    } else {
+        None
     };
     let size = PRESETS[studio.preset].1;
     let (sound, brightness) = if wav.is_empty() {
-        let duration = studio
-            .duration
-            .text
-            .trim()
-            .parse()
-            .ok()
-            .filter(|value| (1..=600).contains(value))
+        let duration = duration(&studio.duration.text)
             .ok_or("Enter a whole duration from 1 to 600 seconds.")?;
-        let brightness = if studio.choice == Choice::Glsl {
+        let brightness = if let Some((_, _, brightness)) = saved_audio {
+            brightness
+        } else if choice == Choice::Glsl {
             s.brightness.percent()?
         } else {
             100
         };
         (Sound::Silent(duration), brightness)
     } else {
-        let (recipe, controls, brightness) = if let Source::Glsl(shader) = &source {
-            let (_, recipe, controls, brightness) = s.preview_draft(Some(shader))?;
-            (recipe, controls, brightness)
+        let (mut recipe, mut controls, brightness) = if let Some(saved_audio) = saved_audio {
+            saved_audio
+        } else if choice == Choice::Glsl {
+            if studio.recipe.is_some() && studio.visual.is_some() {
+                (
+                    Default::default(),
+                    Default::default(),
+                    s.brightness.percent()?,
+                )
+            } else {
+                let local = match &source {
+                    Source::Glsl(shader) => Some(shader.as_path()),
+                    _ => None,
+                };
+                let (_, recipe, controls, brightness) = s.preview_draft(local)?;
+                (recipe, controls, brightness)
+            }
         } else {
             (Default::default(), Default::default(), 100)
         };
+        if choice == Choice::Glsl {
+            if let Some(override_recipe) = studio.recipe {
+                recipe = override_recipe;
+                controls.recipe_strength_percent = recipe
+                    .new_recipe_strength()
+                    .unwrap_or_else(|| AudioControls::default().recipe_strength_percent);
+            }
+            if let Some(style) = studio.visual {
+                controls.visual_reactive = true;
+                controls.visual_style = style;
+                controls.visual_strength_percent = AudioControls::default().visual_strength_percent;
+            }
+        }
         (Sound::Wav(wav.into(), recipe, controls), brightness)
     };
     let output = studio.output.text.trim();
     let default_dest = output.is_empty();
     let dest = if default_dest {
-        let name = match &source {
-            Source::Glsl(shader) => shader,
-            Source::Native { choice, .. } => choice.stem(),
-        };
-        default_path(&s.profile_dir, name, size)
+        default_path(&s.profile_dir, source.name(), size)
     } else {
         output.into()
     };
@@ -291,6 +502,7 @@ fn request(s: &Settings) -> Result<Request, String> {
         size,
         fps: RATES[studio.rate],
         sound,
+        clip,
         brightness,
         watermark: studio.watermark,
         background,
@@ -322,7 +534,7 @@ fn start(s: &mut Settings) {
 }
 
 fn browse_background(s: &mut Settings, tx: &mut Tx) {
-    if s.video_export.pending.is_some() || s.video_export.choice != Choice::Glsl {
+    if s.video_export.pending.is_some() || target_choice(s) != Some(Choice::Glsl) {
         return;
     }
     tx.open_file(
@@ -335,8 +547,11 @@ fn browse_background(s: &mut Settings, tx: &mut Tx) {
             &["png", "jpg", "jpeg", "webp", "PNG", "JPG", "JPEG", "WEBP"],
         ),
         |s: &mut Settings, result, _| {
+            if target_choice(s) != Some(Choice::Glsl) {
+                return;
+            }
             let studio = &mut s.video_export;
-            if studio.pending.is_some() || studio.choice != Choice::Glsl {
+            if studio.pending.is_some() {
                 return;
             }
             match result {
@@ -351,11 +566,13 @@ fn browse_background(s: &mut Settings, tx: &mut Tx) {
     );
 }
 
-fn renderer_args(r: &Request, shader: Option<&Path>, wav: Option<&Path>) -> Vec<OsString> {
-    let Source::Glsl(source) = &r.source else {
-        let Source::Native { style, .. } = &r.source else {
-            unreachable!()
-        };
+fn renderer_args(
+    r: &Request,
+    shader: Option<&Path>,
+    wav: Option<&Path>,
+    clip: Option<u16>,
+) -> Vec<OsString> {
+    if let Source::Native { style, .. } = &r.source {
         let mut args: Vec<OsString> = [
             "--render-frames",
             r.size,
@@ -369,12 +586,15 @@ fn renderer_args(r: &Request, shader: Option<&Path>, wav: Option<&Path>) -> Vec<
         match &r.sound {
             Sound::Silent(sec) => args.extend(["--duration".into(), sec.to_string().into()]),
             Sound::Wav(..) => {
-                args.extend(["--audio-wav".into(), wav.expect("WAV descriptor").into()])
+                args.extend(["--audio-wav".into(), wav.expect("WAV descriptor").into()]);
+                if let Some(clip) = clip {
+                    args.extend(["--duration".into(), clip.to_string().into()]);
+                }
             }
         }
         args.extend(style.iter().map(OsString::from));
         return args;
-    };
+    }
     let mut args = vec![
         "--render-frames".into(),
         r.size.into(),
@@ -382,7 +602,7 @@ fn renderer_args(r: &Request, shader: Option<&Path>, wav: Option<&Path>) -> Vec<
         r.fps.to_string(),
         "--raw-rgba".into(),
     ];
-    let bundle = bundle::path(source);
+    let bundle = r.source.is_bundle();
     match &r.sound {
         Sound::Silent(seconds) => args.extend([
             "--duration".into(),
@@ -392,6 +612,9 @@ fn renderer_args(r: &Request, shader: Option<&Path>, wav: Option<&Path>) -> Vec<
         Sound::Wav(_, recipe, controls) => {
             args.push("--audio-reactive".into());
             wire::append_audio_effect_args(&mut args, *recipe, *controls, bundle);
+            if let Some(clip) = clip {
+                args.extend(["--duration".into(), clip.to_string()]);
+            }
         }
     }
     let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
@@ -406,7 +629,7 @@ fn renderer_args(r: &Request, shader: Option<&Path>, wav: Option<&Path>) -> Vec<
     args
 }
 
-fn encoder_args(r: &Request, wav: Option<&Path>, temp: &Path) -> Vec<OsString> {
+fn encoder_args(r: &Request, wav: Option<&Path>, temp: &Path, clip: Option<u16>) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-nostdin",
         "-hide_banner",
@@ -430,7 +653,12 @@ fn encoder_args(r: &Request, wav: Option<&Path>, temp: &Path) -> Vec<OsString> {
     if let Some(wav) = wav {
         // Force the WAV demuxer; a renamed playlist is not a WAV input.
         args.extend(["-f".into(), "wav".into(), "-i".into(), wav.into()]);
-        args.extend(["-c:a", "aac", "-b:a", "320k", "-shortest"].map(OsString::from));
+        args.extend(["-c:a", "aac", "-b:a", "320k"].map(OsString::from));
+        if let Some(clip) = clip {
+            args.extend(["-t".into(), clip.to_string().into()]);
+        } else {
+            args.push("-shortest".into());
+        }
     }
     args.extend(
         [
@@ -463,6 +691,51 @@ fn open_wav(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("Choose a regular .wav file."));
     }
     Ok(file)
+}
+
+// The renderers treat an explicit duration as a new length, padding short
+// WAVs with silence. Only pass a cap if it actually shortens the WAV. Read
+// just the RIFF chunk headers from the same descriptor both children get;
+// the renderer still validates and decodes the samples.
+fn wav_clip(file: &File, seconds: u16, r: &Request, stop: &AtomicBool) -> io::Result<Option<u16>> {
+    let invalid = || io::Error::other("Cannot read WAV length for the clip limit.");
+    let le32 = |bytes: &[u8]| u64::from(u32::from_le_bytes(bytes.try_into().unwrap()));
+    let mut header = [0; 12];
+    file.read_exact_at(&mut header, 0)?;
+    let end = le32(&header[4..8]) + 8;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || end > file.metadata()?.len() {
+        return Err(invalid());
+    }
+    let mut offset = 12;
+    let mut bytes_per_second = None;
+    let mut data_len = None;
+    while offset + 8 <= end {
+        check_stop(r, stop)?;
+        let mut chunk = [0; 8];
+        file.read_exact_at(&mut chunk, offset)?;
+        let len = le32(&chunk[4..]);
+        let body = offset + 8;
+        offset = body + len + len % 2;
+        if offset > end {
+            return Err(invalid());
+        }
+        match &chunk[..4] {
+            b"fmt " if len >= 16 => {
+                let mut fmt = [0; 12];
+                file.read_exact_at(&mut fmt, body)?;
+                bytes_per_second = Some(le32(&fmt[8..]));
+            }
+            b"data" => data_len = Some(len),
+            _ => (),
+        }
+        if let (Some(rate), Some(data)) = (bytes_per_second, data_len) {
+            if rate == 0 || data == 0 {
+                return Err(invalid());
+            }
+            return Ok((u64::from(seconds) * rate < data).then_some(seconds));
+        }
+    }
+    Err(invalid())
 }
 
 fn open_background(path: &Path) -> io::Result<(File, &'static str)> {
@@ -872,13 +1145,17 @@ pub(super) fn run(
         Sound::Wav(path, ..) => Some(open_wav(path)?),
         Sound::Silent(_) => None,
     };
+    let clip = match (&wav, r.clip) {
+        (Some(file), Some(seconds)) => wav_clip(file, seconds, r, stop)?,
+        _ => None,
+    };
     let wav_path = wav
         .as_ref()
         .map(|file| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())));
     let shader = r.source.staged_shader()?;
     let (renderer, label) = match &r.source {
-        Source::Glsl(_) => (renderer, "PaperToy"),
         Source::Native { choice, bin, .. } => (bin.as_path(), choice.label()),
+        _ => (renderer, "PaperToy"),
     };
     if r.default_dest {
         controller::private_dir(
@@ -921,6 +1198,7 @@ pub(super) fn run(
             r,
             shader.as_ref().map(|f| f.path()),
             wav_path.as_deref(),
+            clip,
         ))
         .stdout(Stdio::piped())
         .spawn()
@@ -930,7 +1208,7 @@ pub(super) fn run(
     check_stop(r, stop)?;
     let mut encoder = command(ffmpeg, wav.as_ref());
     encoder
-        .args(encoder_args(r, wav_path.as_deref(), temp.path()))
+        .args(encoder_args(r, wav_path.as_deref(), temp.path(), clip))
         .stdout(Stdio::null());
     let start_encoder = move |input| {
         // Drop the command immediately after spawn, including any pipe end
@@ -971,7 +1249,55 @@ pub(super) fn run(
     Ok(r.dest.clone())
 }
 
-pub(super) fn card(s: &Settings, k: &Kit) -> El {
+fn selected_scene(s: &Settings) -> Option<&crate::scenes::Scene> {
+    s.scenes.get(s.video_export.scene.as_deref()?)
+}
+
+fn scene_engine(s: &Settings) -> Option<&Engine> {
+    selected_scene(s)?.export_engine(s.video_export.monitor.as_deref())
+}
+
+fn target_choice(s: &Settings) -> Option<Choice> {
+    Some(match s.video_export.target {
+        Target::Draft => s.video_export.choice,
+        Target::Community => Choice::Glsl,
+        Target::Scene => match scene_engine(s)? {
+            Engine::PaperToy { .. } => Choice::Glsl,
+            Engine::Pipes { .. } => Choice::Pipes,
+            Engine::Drop { .. } => Choice::Drop,
+            Engine::PaperX { .. } => Choice::PaperX,
+        },
+    })
+}
+
+fn picker(
+    s: &Settings,
+    menu: Menu,
+    key: &str,
+    label: &str,
+    current: Option<&str>,
+    options: &[&str],
+    choose: impl Fn(&mut Studio, &str) + Clone + 'static,
+) -> Select {
+    Select::new(key, options)
+        .label(label)
+        .placeholder(label)
+        .current(current)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .disabled(s.video_export.pending.is_some() || options.is_empty())
+        .open(s.video_export.menu == Some(menu))
+        .on_toggle(move |s: &mut Settings| {
+            s.video_export.menu = (s.video_export.menu != Some(menu)).then_some(menu);
+        })
+        .on_close(|s: &mut Settings| s.video_export.menu = None)
+        .on_choose(move |s: &mut Settings, v, _| {
+            choose(&mut s.video_export, v);
+            s.video_export.menu = None;
+        })
+}
+
+pub(super) fn card(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
     let studio = &s.video_export;
     let busy = studio.pending.is_some();
     let shader = s.available();
@@ -979,7 +1305,20 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
     let labels: Vec<_> = choices.iter().map(|c| c.label()).collect();
     let size = PRESETS[studio.preset].1;
     let label = |value: &str| text(value).wrap().font(k.ty.ui).color(k.c.text_muted);
-    let target = if studio.choice == Choice::Glsl {
+    let choice = target_choice(s);
+    let selected_community =
+        community::export_choices().find(|(id, _)| Some(*id) == studio.community.as_deref());
+    let target = if studio.target == Target::Scene {
+        selected_scene(s).map_or_else(
+            || "Choose a saved scene to export without applying it.".into(),
+            |scene| format!("Saved scene: {}", scene.name),
+        )
+    } else if studio.target == Target::Community {
+        selected_community.map_or_else(
+            || "Choose a Community shader.".into(),
+            |(_, title)| format!("Selected Community shader: {title}"),
+        )
+    } else if studio.choice == Choice::Glsl {
         shader.and_then(|p| p.file_name()).map_or_else(
             || "No Local shader selected. Choose one in Wallpaper → Local.".into(),
             |name| format!("Selected Local shader: {}", name.to_string_lossy()),
@@ -989,10 +1328,22 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
     } else {
         format!("Selected source: {} wallpaper draft", studio.choice.label())
     };
-    let output_source = if studio.choice == Choice::Glsl {
-        shader.map(|p| p.as_path())
-    } else {
-        Some(studio.choice.stem())
+    let community_name = selected_community.map(|(id, _)| format!("{id}.glsl"));
+    let output_source = match (studio.target, choice) {
+        (Target::Draft, Some(Choice::Glsl)) => shader.map(|p| p.as_path()),
+        (Target::Scene, Some(Choice::Glsl)) => match scene_engine(s) {
+            Some(Engine::PaperToy {
+                content: PaperToyContent::Glsl { shader_path, .. },
+                ..
+            }) => Some(Path::new(shader_path)),
+            Some(Engine::PaperToy {
+                content: PaperToyContent::Bundle { origin, .. },
+                ..
+            }) => Some(Path::new(origin)),
+            _ => None,
+        },
+        (Target::Community, _) => community_name.as_deref().map(Path::new),
+        (_, other) => other.map(Choice::stem),
     };
     let output_hint = output_source.map(|path| {
         default_path(&s.profile_dir, path, size)
@@ -1025,16 +1376,121 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
             .press_on_return(),
         );
     let card = if studio.expanded {
-        card.child(SegmentedControl::new(&labels, choices.iter().position(|&c| c == studio.choice))
-            .label("Video source").fit().on_pick(move |s: &mut Settings, i, _| s.video_export.choice = choices[i])
-            .build(k).key("video-source"))
-        .child(label(if studio.choice == Choice::PaperX {
+        const TARGETS: [Target; 3] = [Target::Draft, Target::Scene, Target::Community];
+        let mut card = card.child(label("Export target")).child(
+            SegmentedControl::new(
+                &["Current draft", "Saved Scene", "Community shader"],
+                TARGETS.iter().position(|&target| target == studio.target),
+            )
+            .label("Export target")
+            .fit()
+            .on_pick(|s: &mut Settings, i, _| {
+                if s.video_export.pending.is_none() {
+                    s.video_export.target = TARGETS[i];
+                    s.video_export.menu = None;
+                }
+            })
+            .build(k)
+            .key("video-target"),
+        );
+        card = match studio.target {
+            Target::Draft => card.child(
+                SegmentedControl::new(&labels, choices.iter().position(|&c| c == studio.choice))
+                    .label("Video source")
+                    .fit()
+                    .on_pick(move |s: &mut Settings, i, _| s.video_export.choice = choices[i])
+                    .build(k)
+                    .key("video-source"),
+            ),
+            Target::Scene => {
+                let names: Vec<_> = s
+                    .scenes
+                    .entries()
+                    .map(|(_, scene)| scene.name.as_str())
+                    .collect();
+                let ids: Vec<_> = s
+                    .scenes
+                    .entries()
+                    .map(|(id, scene)| (id.clone(), scene.name.clone()))
+                    .collect();
+                let scene = selected_scene(s);
+                let card = card.child(
+                    picker(
+                        s,
+                        Menu::Scene,
+                        "video-scene",
+                        "Choose a saved scene",
+                        scene.map(|x| x.name.as_str()),
+                        &names,
+                        move |studio, name| {
+                            studio.scene = ids
+                                .iter()
+                                .find(|(_, n)| n == name)
+                                .map(|(id, _)| id.clone());
+                            studio.monitor = None;
+                        },
+                    )
+                    .build(k, layer),
+                );
+                card.children(scene.and_then(|scene| match &scene.wallpaper {
+                    WallpaperProfile::Independent { assignments, .. } if assignments.len() > 1 => {
+                        let monitors: Vec<_> = assignments.keys().map(String::as_str).collect();
+                        Some(
+                            picker(
+                                s,
+                                Menu::Monitor,
+                                "video-monitor",
+                                "Choose a monitor assignment",
+                                studio
+                                    .monitor
+                                    .as_deref()
+                                    .filter(|name| assignments.contains_key(*name)),
+                                &monitors,
+                                |studio, name| studio.monitor = Some(name.into()),
+                            )
+                            .build(k, layer),
+                        )
+                    }
+                    _ => None,
+                }))
+            }
+            Target::Community => {
+                let titles: Vec<_> = community::export_choices()
+                    .map(|(_, title)| title)
+                    .collect();
+                card.child(
+                    picker(
+                        s,
+                        Menu::Community,
+                        "video-community",
+                        "Choose a Community shader",
+                        selected_community.map(|(_, title)| title),
+                        &titles,
+                        |studio, title| {
+                            studio.community = community::export_choices()
+                                .find(|(_, name)| *name == title)
+                                .map(|(id, _)| id.into());
+                        },
+                    )
+                    .build(k, layer),
+                )
+            }
+        };
+        let with_wav = choice.is_some() && choice != Some(Choice::PaperX);
+        let wav = with_wav && !studio.wav.text.trim().is_empty();
+        let glsl = choice == Some(Choice::Glsl);
+        card.child(label(if choice == Some(Choice::PaperX) {
             "XScreenSaver renders offline and always exports silent video."
         } else {
             "Renders offline. Uses only the WAV you choose, never live desktop audio or a microphone."
         }))
-        .children((studio.choice != Choice::PaperX).then(|| TextInput::new(&studio.wav).label("WAV file path (optional)")
+        .children(with_wav.then(|| TextInput::new(&studio.wav).label("WAV file path (optional)")
             .placeholder("Leave blank for a silent video").on_edit(|s: &mut Settings| &mut s.video_export.wav).build(k).key("video-wav")))
+        .children(wav.then(|| rune::col().gap(8.)
+            .child(label("Optional clip length (seconds)"))
+            .child(TextInput::new(&studio.clip).label("Optional clip length (seconds)").placeholder("Blank uses full WAV")
+                .on_edit(|s: &mut Settings| &mut s.video_export.clip).build(k).key("video-clip"))))
+        .children((wav && glsl).then(|| wav_effects(s, k, layer)))
         .child(label("Resolution"))
         .child(SegmentedControl::new(&PRESETS.map(|(label, _)| label), Some(studio.preset))
             .label("Video resolution").fit()
@@ -1045,13 +1501,13 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
         .child(Checkbox::new(studio.watermark).label("Animated RunePaper watermark").disabled(busy)
             .on_toggle(|s: &mut Settings| s.video_export.watermark = !s.video_export.watermark)
             .build(k).key("video-watermark"))
-        .children((studio.choice == Choice::Glsl).then(|| row().gap(8.).flex_wrap()
+        .children(glsl.then(|| row().gap(8.).flex_wrap()
             .child(TextInput::new(&studio.background).label("Background image (optional)")
                 .placeholder("Background image (optional)").disabled(busy)
                 .on_edit(|s: &mut Settings| &mut s.video_export.background).build(k).key("video-background"))
             .child(Button::new("Browse for image…").variant(ButtonVariant::Neutral).disabled(busy)
                 .on_press_tx(browse_background).build(k).key("video-background-browse").press_on_return())))
-        .children((studio.choice == Choice::PaperX || studio.wav.text.trim().is_empty()).then(|| TextInput::new(&studio.duration)
+        .children((choice.is_some() && !wav).then(|| TextInput::new(&studio.duration)
             .label("Silent duration in seconds (1–600)").width(Some(120.))
             .on_edit(|s: &mut Settings| &mut s.video_export.duration).build(k).key("video-duration")))
         .child(TextInput::new(&studio.output).label("Output MP4 path")
@@ -1059,7 +1515,7 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
             .on_edit(|s: &mut Settings| &mut s.video_export.output).build(k).key("video-output"))
         .child(label("Leave the output blank to save under your profile’s exports folder. An existing MP4 is replaced only after a successful export."))
         .child(row().gap(8.).flex_wrap().child(Button::new("Export MP4")
-            .variant(ButtonVariant::Contrast).disabled(busy || (studio.choice == Choice::Glsl && shader.is_none()) || studio.sender.is_none())
+            .variant(ButtonVariant::Contrast).disabled(busy || output_source.is_none() || studio.sender.is_none())
             .on_press(start).build(k).key("video-export").press_on_return())
             .children(busy.then(|| Button::new("Cancel").variant(ButtonVariant::Neutral)
                 .on_press(|s: &mut Settings| s.video_export.cancel()).build(k).key("video-cancel").press_on_return())))
@@ -1071,6 +1527,36 @@ pub(super) fn card(s: &Settings, k: &Kit) -> El {
             .key("video-status")
             .live_region(LiveRegion::Polite)
     }))
+}
+
+fn wav_effects(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
+    const INHERIT: &str = "Inherit audio settings";
+    let studio = &s.video_export;
+    let label = |value: &str| text(value).wrap().font(k.ty.ui).color(k.c.text_muted);
+    let recipes: Vec<_> = std::iter::once(INHERIT)
+        .chain(RECIPES.map(|(label, _)| label))
+        .collect();
+    let styles: Vec<_> = std::iter::once(INHERIT)
+        .chain(VISUAL_STYLES.map(|(label, _)| label))
+        .collect();
+    let recipe = RECIPES
+        .iter()
+        .find(|(_, v)| Some(*v) == studio.recipe)
+        .map_or(INHERIT, |(label, _)| *label);
+    let visual = VISUAL_STYLES
+        .iter()
+        .find(|(_, v)| Some(*v) == studio.visual)
+        .map_or(INHERIT, |(label, _)| *label);
+    rune::col().gap(8.)
+        .child(label("WAV beat recipe (export only)"))
+        .child(picker(s, Menu::Recipe, "video-recipe", "WAV beat recipe", Some(recipe), &recipes, |studio, name| {
+            studio.recipe = RECIPES.into_iter().find(|(label, _)| *label == name).map(|(_, value)| value);
+        }).build(k, layer))
+        .child(label("WAV visual style (export only)"))
+        .child(picker(s, Menu::Visual, "video-visual", "WAV visual style", Some(visual), &styles, |studio, name| {
+            studio.visual = VISUAL_STYLES.into_iter().find(|(label, _)| *label == name).map(|(_, value)| value);
+        }).build(k, layer))
+        .child(label("Pick an effect here even when wallpaper Audio Source is Off. Studio does not change your wallpaper settings."))
 }
 
 #[cfg(test)]
@@ -1095,6 +1581,7 @@ mod tests {
             size: PRESETS[0].1,
             fps: 30,
             sound: Sound::Silent(10),
+            clip: None,
             brightness: 87,
             watermark: false,
             background: None,
@@ -1102,6 +1589,95 @@ mod tests {
             default_dest: false,
             cancelled: Arc::default(),
         }
+    }
+
+    #[test]
+    fn explicit_wav_limit_does_not_pad_a_shorter_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = fixture(dir.path());
+        let mut file = tempfile::tempfile().unwrap();
+        // Two seconds of PCM16 with odd-sized padded metadata before fmt.
+        let mut riff = b"WAVEJUNK\x03\0\0\0odd\0fmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        riff.extend(8000_u32.to_le_bytes());
+        riff.extend(16000_u32.to_le_bytes());
+        riff.extend([2, 0, 16, 0]);
+        riff.extend(b"data");
+        riff.extend(32000_u32.to_le_bytes());
+        riff.resize(riff.len() + 32000, 0);
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(riff.len() as u32).to_le_bytes()).unwrap();
+        file.write_all(&riff).unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(wav_clip(&file, 1, &r, &stop).unwrap(), Some(1));
+        assert_eq!(wav_clip(&file, 2, &r, &stop).unwrap(), None);
+        assert_eq!(wav_clip(&file, 10, &r, &stop).unwrap(), None);
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            wav_clip(&file, 1, &r, &stop).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn studio_uses_saved_source_and_explicit_effects_without_current_audio_or_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings {
+            profile_dir: dir.path().into(),
+            ..Settings::default()
+        };
+        let mut profile = crate::scenes::tests::shader();
+        let missing = dir.path().join("missing.glsl");
+        let Engine::PaperToy {
+            content:
+                PaperToyContent::Glsl {
+                    shader_path,
+                    shader_source,
+                },
+            brightness,
+            ..
+        } = &mut profile.engine
+        else {
+            unreachable!()
+        };
+        *shader_path = missing.display().to_string();
+        *brightness = 67;
+        let shader_source = shader_source.clone();
+        s.scenes
+            .insert("Offline", profile.into(), |_| Ok(()))
+            .unwrap();
+        let studio = &mut s.video_export;
+        studio.target = Target::Scene;
+        studio.scene = Some("offline".into());
+        studio.wav = TextEdit::new("/fixture.wav");
+        studio.clip = TextEdit::new("15");
+        studio.recipe = Some(AudioRecipe::KaleidoPulse);
+        studio.visual = Some(AudioVisualStyle::Aurora);
+        let r = request(&s).unwrap();
+        assert!(!missing.exists());
+        assert_eq!(r.brightness, 67);
+        assert_eq!(r.clip, Some(15));
+        assert_eq!(s.audio, AudioMode::Off);
+        let staged = r.source.staged_shader().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(staged.path()).unwrap(), shader_source);
+        let wav = Path::new("/proc/self/fd/7");
+        let args = renderer_args(&r, Some(staged.path()), Some(wav), r.clip);
+        for (flag, value) in [
+            ("--audio-recipe", "kaleido-pulse"),
+            ("--audio-visual-style", "aurora"),
+            ("--duration", "15"),
+        ] {
+            assert!(args.windows(2).any(|pair| pair == [flag, value]));
+        }
+        assert!(!args.iter().any(|arg| {
+            ["--beat-clock", "--output", "--status-fd"]
+                .iter()
+                .any(|flag| arg == flag)
+        }));
+        assert!(
+            encoder_args(&r, Some(wav), &r.dest, r.clip)
+                .windows(2)
+                .any(|pair| pair == ["-t", "15"])
+        );
     }
 
     #[test]
@@ -1138,7 +1714,7 @@ mod tests {
             dir.path().join("exports/xscreensaver-1080x1920.mp4")
         );
         assert_eq!(
-            renderer_args(&r, None, None),
+            renderer_args(&r, None, None, None),
             [
                 "--render-frames",
                 "1080x1920",
@@ -1151,7 +1727,7 @@ mod tests {
                 "abstractile",
             ]
         );
-        let args = encoder_args(&r, None, &r.dest);
+        let args = encoder_args(&r, None, &r.dest, None);
         assert!(!args.iter().any(|arg| arg == "aac" || arg == "-shortest"));
         s.video_export.duration = TextEdit::new("601");
         assert!(request(&s).err().unwrap().contains("duration"));
@@ -1165,7 +1741,7 @@ mod tests {
         let shader = Path::new("/shader with spaces.glsl");
         let tmp = Path::new("/path/.temp.mp4");
         assert_eq!(
-            renderer_args(&r, Some(shader), None),
+            renderer_args(&r, Some(shader), None, None),
             [
                 "--render-frames",
                 "1920x1080",
@@ -1181,7 +1757,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            encoder_args(&r, None, tmp),
+            encoder_args(&r, None, tmp, None),
             [
                 "-nostdin",
                 "-hide_banner",
@@ -1225,7 +1801,7 @@ mod tests {
         r.size = PRESETS[1].1;
         r.fps = 60;
         assert_eq!(
-            renderer_args(&r, Some(shader), Some(wav)),
+            renderer_args(&r, Some(shader), Some(wav), None),
             [
                 "--render-frames",
                 "1080x1920",
@@ -1252,7 +1828,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            encoder_args(&r, Some(wav), tmp),
+            encoder_args(&r, Some(wav), tmp, None),
             [
                 "-nostdin",
                 "-hide_banner",
@@ -1313,7 +1889,7 @@ mod tests {
         s.video_export.expanded = true;
         let mut rt = rune::Runtime::new(
             s,
-            |s, _| card(s, crate::appearance::kit(true, false)),
+            |s, _| card(s, crate::appearance::kit(true, false), &mut Vec::new()),
             (900., 800.),
             rune::Env::new(true, 1.),
         );
@@ -1372,7 +1948,7 @@ mod tests {
                 req.dest
                     .ends_with(format!("exports/{}-1920x1080.mp4", choice.stem().display()))
             );
-            let args = renderer_args(&req, None, Some(wav));
+            let args = renderer_args(&req, None, Some(wav), None);
             assert_eq!(
                 args[..7],
                 [
@@ -1405,7 +1981,7 @@ mod tests {
             s.video_export.wav = TextEdit::default();
             let req = request(&s).unwrap();
             assert_eq!(
-                renderer_args(&req, None, None)[..7],
+                renderer_args(&req, None, None, None)[..7],
                 [
                     "--render-frames",
                     "1920x1080",

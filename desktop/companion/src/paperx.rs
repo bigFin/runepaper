@@ -2,7 +2,8 @@
 //! Optional XScreenSaver adapter. Neither wallpaper nor preview takes audio input.
 use crate::native::NativeRenderer;
 use papertoy_profile_store::{
-    ConfirmedProfile, DisplayTarget, Engine, PaperXSettings, valid_paperx_hack,
+    ConfirmedProfile, DisplayTarget, Engine, PaperXCategory, PaperXRotation, PaperXSettings,
+    valid_paperx_hack,
 };
 use std::{
     collections::BTreeMap,
@@ -29,57 +30,68 @@ pub fn discover() -> Option<PathBuf> {
     )
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Hack {
     pub id: String,
     pub label: String,
     pub description: String,
+    pub category: Option<PaperXCategory>,
 }
 
-fn parse_catalog(bytes: &[u8]) -> Vec<Hack> {
+fn clean_catalog(entries: impl IntoIterator<Item = Hack>) -> Vec<Hack> {
     let mut hacks = BTreeMap::new();
-    for line in bytes.split(|b| *b == b'\n') {
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let mut fields = line.splitn(3, '\t').map(str::trim);
-        let (Some(id), Some(label), Some(description)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if !valid_paperx_hack(id)
-            || label.is_empty()
-            || label.len() > 4096
-            || description.len() > 4096
-            || label
+    for mut hack in entries {
+        hack.id = hack.id.trim().into();
+        hack.label = hack.label.trim().into();
+        hack.description = hack.description.trim().into();
+        if valid_paperx_hack(&hack.id)
+            && !hack.label.is_empty()
+            && hack.label.len() <= 4096
+            && hack.description.len() <= 4096
+            && !hack
+                .label
                 .chars()
-                .chain(description.chars())
+                .chain(hack.description.chars())
                 .any(char::is_control)
         {
-            continue;
+            hacks.entry(hack.id.clone()).or_insert(hack);
         }
-        hacks.entry(id).or_insert_with(|| Hack {
-            id: id.into(),
-            label: label.into(),
-            description: description.into(),
-        });
     }
     hacks.into_values().collect()
 }
 
+fn parse_catalog(bytes: &[u8]) -> Vec<Hack> {
+    clean_catalog(bytes.split(|b| *b == b'\n').filter_map(|line| {
+        let line = std::str::from_utf8(line).ok()?;
+        let mut fields = line.splitn(3, '\t').map(str::trim);
+        Some(Hack {
+            id: fields.next()?.into(),
+            label: fields.next()?.into(),
+            description: fields.next()?.into(),
+            category: None,
+        })
+    }))
+}
+
 pub fn catalog(bin: &Path, stop: &AtomicBool) -> Result<Vec<Hack>, String> {
-    let mut command = Command::new(bin);
-    crate::native::headless(&mut command);
-    command.arg("--list-hacks");
-    let reply = crate::validator::bounded(
-        command,
-        &[],
-        Instant::now() + Duration::from_secs(3),
-        512 * 1024,
-        Some(stop),
-    )
-    .map_err(|e| format!("Could not read the paperx hack catalog: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let list = |flag| {
+        let mut command = Command::new(bin);
+        crate::native::headless(&mut command);
+        command.arg(flag);
+        crate::validator::bounded(command, &[], deadline, 512 * 1024, Some(stop))
+            .map_err(|e| format!("Could not read the paperx hack catalog: {e}"))
+    };
+    let reply = list("--list-hacks-json")?;
+    if reply.status.success()
+        && let Ok(entries) = serde_json::from_slice::<Vec<Hack>>(&reply.stdout)
+    {
+        let hacks = clean_catalog(entries);
+        if !hacks.is_empty() {
+            return Ok(hacks);
+        }
+    }
+    let reply = list("--list-hacks")?;
     if !reply.status.success() {
         return Err(format!("paperx could not list hacks: {}", reply.status));
     }
@@ -88,6 +100,33 @@ pub fn catalog(bin: &Path, stop: &AtomicBool) -> Result<Vec<Hack>, String> {
         return Err("paperx returned no usable hacks.".into());
     }
     Ok(hacks)
+}
+
+pub(crate) fn validate_rotation_pool(s: &PaperXSettings, hacks: &[Hack]) -> Result<(), String> {
+    if s.rotation.is_fixed() {
+        return Ok(());
+    }
+    let ids: std::collections::BTreeSet<_> = hacks.iter().map(|hack| &hack.id).collect();
+    for id in &s.excluded_hacks {
+        if !ids.contains(id) {
+            return Err(format!("Unknown XScreenSaver exclusion: {id}."));
+        }
+    }
+    if !s.category.is_all() && hacks.iter().any(|hack| hack.category.is_none()) {
+        return Err("This paperx catalog has no complete category data. Choose All categories to rotate hacks.".into());
+    }
+    let excluded: std::collections::BTreeSet<_> = s.excluded_hacks.iter().collect();
+    if hacks
+        .iter()
+        .filter(|hack| s.category.is_all() || hack.category == Some(s.category))
+        .filter(|hack| !excluded.contains(&hack.id))
+        .take(2)
+        .count()
+        < 2
+    {
+        return Err("XScreenSaver rotation needs at least two eligible hacks. Change the category or exclusions.".into());
+    }
+    Ok(())
 }
 
 pub fn settings(engine: &Engine) -> io::Result<&PaperXSettings> {
@@ -111,6 +150,28 @@ pub(crate) fn export_style(hack: &str) -> io::Result<[String; 2]> {
     Ok(["--hack".into(), hack.into()])
 }
 
+pub(crate) fn scene_export_style(engine: &Engine) -> io::Result<Vec<String>> {
+    let s = settings(engine)?;
+    s.validate().map_err(io::Error::other)?;
+    if s.rotation.is_fixed() {
+        Ok(export_style(&s.hack)?.into())
+    } else {
+        Ok(curated(s))
+    }
+}
+
+fn curated(s: &PaperXSettings) -> Vec<String> {
+    let mut args = vec![
+        "--random-hack".into(),
+        "--category".into(),
+        s.category.flag().into(),
+    ];
+    if !s.excluded_hacks.is_empty() {
+        args.extend(["--exclude-hacks".into(), s.excluded_hacks.join(",")]);
+    }
+    args
+}
+
 fn tuning(engine: &Engine) -> io::Result<Vec<String>> {
     let mut args = style(engine)?.to_vec();
     let s = settings(engine)?;
@@ -132,6 +193,22 @@ pub fn screensaver_args(engine: &Engine) -> io::Result<Vec<String>> {
 pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
     profile.validate().map_err(io::Error::other)?;
     let mut args = tuning(&profile.engine)?;
+    let s = settings(&profile.engine)?;
+    if !s.rotation.is_fixed() {
+        args.splice(..2, curated(s));
+        match s.rotation {
+            PaperXRotation::IntervalSeconds(seconds) => {
+                args.extend(["--cycle-seconds".into(), seconds.to_string()]);
+            }
+            PaperXRotation::BeatBars { bars, port } => args.extend([
+                "--beat-clock".into(),
+                port.to_string(),
+                "--cycle-bars".into(),
+                bars.to_string(),
+            ]),
+            PaperXRotation::Fixed => unreachable!(),
+        }
+    }
     if let DisplayTarget::Named(name) = &profile.selected_output {
         args.extend(["--output".into(), name.clone()]);
     }
@@ -159,15 +236,24 @@ impl PaperXRenderer {
         stop: &AtomicBool,
         guard: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Option<Self>> {
-        NativeRenderer::start_compatible(
+        let args = args(profile)?;
+        let fixed = settings(&profile.engine)?.rotation.is_fixed();
+        let start = if fixed {
+            NativeRenderer::start_compatible
+        } else {
+            NativeRenderer::start_mode
+        };
+        start(
             TITLE,
             bin,
-            args(profile)?,
+            args,
             profile.selected_output.clone(),
             stop,
             guard,
-            Duration::from_secs(8),
-            &[1, 2],
+            // Rotation can recover from a failed initial random hack by warming
+            // another one. Allow one full warm-up retry before timing out.
+            Duration::from_secs(if fixed { 8 } else { 17 }),
+            if fixed { &[1, 2] } else { &[] },
             TERM_GRACE,
         )
         .map(|r| {
@@ -184,8 +270,9 @@ impl PaperXRenderer {
             && matches!(
                 (settings(&old.engine), settings(&new.engine)),
                 (Ok(a), Ok(b))
-                    if (a.fps == b.fps && a.render_scale == b.render_scale)
-                        || a.hack == b.hack
+                    if a.rotation.is_fixed() && b.rotation.is_fixed()
+                        && ((a.fps == b.fps && a.render_scale == b.render_scale)
+                            || a.hack == b.hack)
             )
     }
     pub fn update(
@@ -283,9 +370,19 @@ pub(crate) fn mock_binary(root: &Path) -> PathBuf {
 import os, pathlib, signal, sys, time
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
+if args == ['--list-hacks']:
+    print('bsod\tBSOD\tTwo dimensional\nxmatrix\tXMatrix\tTwo dimensional\nglmatrix\tGLMatrix\tOpenGL')
+    sys.exit(0)
+if args == ['--list-hacks-json']:
+    if (root/'legacy-catalog').exists(): sys.exit(1)
+    import json
+    print(json.dumps([dict(id=id, label=id, description='', category=category)
+                      for id, category in [('bsod', '2d'), ('xmatrix', '2d'), ('glmatrix', 'gl')]]))
+    sys.exit(0)
 fd = int(args[args.index('--status-fd') + 1]); assert fd >= 3
 assert not any(a.startswith('--audio') for a in args)
 live = '--live-control' in args
+assert not (live and ('--cycle-seconds' in args or '--cycle-bars' in args))
 if live and (root/'legacy').exists():
     (root/'legacy-pid').write_text(str(os.getpid()))
     os.close(fd)
@@ -342,6 +439,103 @@ mod tests {
             (&*hacks[1].label, &*hacks[1].description),
             ("Zoom", "A description")
         );
+    }
+
+    #[test]
+    fn catalog_reads_rich_categories_and_falls_back_to_legacy() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("catalog");
+        let py = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        std::fs::write(
+            &bin,
+            format!(
+                "{py}\n{}",
+                r#"
+import pathlib, sys
+if sys.argv[1] == '--list-hacks-json':
+    if pathlib.Path(__file__).with_name('legacy').exists(): sys.exit(2)
+    print('[{"id":"glmatrix","label":"Matrix","description":"GL","category":"gl"},'
+          '{"id":"bsod","label":"BSOD","description":"2D","category":"2d"},'
+          '{"id":"-unsafe","label":"Unsafe","description":"Bad","category":"2d"}]')
+else:
+    assert sys.argv[1] == '--list-hacks'
+    print('old\tOld\tLegacy')
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stop = AtomicBool::new(false);
+        let hacks = catalog(&bin, &stop).unwrap();
+        assert_eq!(
+            hacks
+                .iter()
+                .map(|h| (&*h.id, h.category))
+                .collect::<Vec<_>>(),
+            [
+                ("bsod", Some(PaperXCategory::Only2d)),
+                ("glmatrix", Some(PaperXCategory::OnlyGl))
+            ]
+        );
+        std::fs::write(root.path().join("legacy"), "").unwrap();
+        assert_eq!(catalog(&bin, &stop).unwrap()[0].category, None);
+    }
+
+    #[test]
+    fn rotating_starts_with_readiness_not_live_control_and_keeps_other_paths_fixed() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = mock_binary(root.path());
+        let mut profile = fixture("bsod");
+        for (rotation, flags) in [
+            (
+                PaperXRotation::IntervalSeconds(5),
+                vec!["--cycle-seconds", "5"],
+            ),
+            (
+                PaperXRotation::BeatBars {
+                    bars: 2,
+                    port: 41925,
+                },
+                vec!["--beat-clock", "41925", "--cycle-bars", "2"],
+            ),
+        ] {
+            let Engine::PaperX { settings } = &mut profile.engine else {
+                unreachable!()
+            };
+            settings.rotation = rotation;
+            settings.category = PaperXCategory::Only2d;
+            settings.excluded_hacks = vec!["xmatrix".into(), "ant".into()];
+            let renderer =
+                PaperXRenderer::start(&bin, &profile, &AtomicBool::new(false), || Ok(()))
+                    .unwrap()
+                    .unwrap();
+            assert!(!renderer.native.has_control());
+            let parsed = std::fs::read_to_string(root.path().join("paperx-args")).unwrap();
+            let args: Vec<_> = parsed.lines().take_while(|a| *a != "--status-fd").collect();
+            assert_eq!(
+                &args[..9],
+                &[
+                    "--random-hack",
+                    "--category",
+                    "2d",
+                    "--exclude-hacks",
+                    "xmatrix,ant",
+                    "--fps",
+                    "30",
+                    "--render-scale",
+                    "0.75",
+                ]
+            );
+            assert_eq!(&args[9..], flags);
+            assert_eq!(
+                screensaver_args(&profile.engine).unwrap(),
+                screensaver_args(&fixture("bsod").engine).unwrap()
+            );
+        }
     }
 
     #[test]

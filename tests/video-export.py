@@ -16,6 +16,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 import wave
 
 P = runpy.run_path(str(Path(__file__).with_name('desktop-package.py')))
@@ -23,11 +25,151 @@ F = P['F']
 until, require, receipt, live, push = (F[k] for k in ('until', 'require', 'receipt', 'live', 'push'))
 
 
-def tone(path):
+def tone(path, seconds=1):
     with wave.open(str(path), 'wb') as wav:
         wav.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
         wav.writeframes(b''.join(struct.pack('<h', int(12000 * math.sin(2 * math.pi * 440 * i / 48000)))
-                                 for i in range(48000)))
+                                 for i in range(48000 * seconds)))
+
+
+def seed_scene(profile, library):
+    scene_source = library / 'DeletedScene.glsl'
+    scene_source.write_text('void mainImage(out vec4 c, in vec2 p) { c = vec4(.02, .88, .08, 1.); }\n')
+    profile.mkdir(mode=0o700, parents=True)
+    assignments = []
+    for output, path in [(F['TARGET'], library / 'Magenta.glsl'), (F['PEER'], scene_source)]:
+        engine = f'scenes.wallpaper.snapshot.assignments."{output}".engine'
+        assignments.append(f'''[{engine}]
+kind = "paper-toy"
+brightness = 100
+[{engine}.content]
+kind = "glsl"
+shader_path = {json.dumps(str(path))}
+shader_source = {json.dumps(path.read_text())}
+[{engine}.audio]
+mode = "off"
+recipe = "shader-only"
+[{engine}.audio.controls]
+time_reactive = false
+time_strength_percent = 135
+visual_reactive = false
+visual_strength_percent = 100
+recipe_strength_percent = 70
+''')
+    (profile / 'scenes.toml').write_text('''[[scenes]]
+name = "Archived Shader"
+[scenes.wallpaper]
+policy = "independent"
+[scenes.wallpaper.snapshot.overrides]
+''' + ''.join(assignments))
+    return scene_source
+
+
+def export_scene_and_community(d, app, wallpaper, wallpapers, launcher, saved, scene_source,
+                               ffmpeg, ffprobe, trace, encoder_trace):
+    scroll = P['scroll_details']
+    click = P['click_scene_widget']
+    live_pixels = F['frame'](d, F['PEER'])[2]
+
+    def edit(label, text, value):
+        def locate():
+            for line in F['read_ui'](d, label, enlarge=True):
+                for word in line:
+                    if text in word['text'].casefold():
+                        return int(word['left']) + int(word['width']) // 2, int(word['top']) + int(word['height']) // 2
+        F['click'](d, *until(f'visible file field for {label}', locate))
+        P['ctrl_key'](d, 'a')
+        d.run('wtype', '-s', '100', '-d', '20', value, '-s', '120')
+
+    def dropdown(label, caption, option):
+        # The closed recipe/style fields have the same value. Anchor each
+        # click to its own caption and allow wheel motion to settle first.
+        def locate():
+            for line in F['read_ui'](d, label, enlarge=True):
+                for i, word in enumerate(line):
+                    if ' '.join(item['text'] for item in line[i:]).casefold().startswith(caption):
+                        return int(word['left']) + 105, int(word['top']) + 35
+        time.sleep(.4)
+        F['click'](d, *until(f'caption above {label}', locate))
+        push(d, label + '-pick', option)
+
+    def unchanged():
+        require(wallpapers(app) == [wallpaper] and live(wallpaper) and launcher.read_bytes() == saved,
+                'export interrupted wallpaper or changed its saved state')
+        require(F['frame'](d, F['PEER'])[2] == live_pixels, 'offline export changed displayed wallpaper pixels')
+
+    def inspect(movie, audio, length):
+        info = json.loads(d.run(ffprobe, '-v', 'error', '-show_streams', '-show_format', '-of', 'json', movie))
+        (d.logs / f'{movie.stem}-ffprobe.json').write_text(json.dumps(info, indent=2) + '\n')
+        require([item['codec_name'] for item in info['streams']] == ['h264'] + (['aac'] if audio else [])
+                and int(info['streams'][0]['nb_frames']) == 30 * length
+                and abs(float(info['format']['duration']) - length) < .05
+                and (not audio or abs(float(info['streams'][1]['duration']) - length) < .05),
+                'unexpected render or mux length')
+
+    scene_source.unlink()
+    live_profile = tomllib.loads(saved.decode())['last_confirmed']
+    audio_mode = (live_profile.get('audio', 'off') if 'engine' not in live_profile
+                  else live_profile['engine']['audio']['mode'])
+    require(not scene_source.exists() and audio_mode == 'off',
+            'the source must be gone and the live profile must use the silent audio recipe')
+    unchanged()
+    wav = d.root / 'long-tone.wav'
+    tone(wav, seconds=3)
+    scroll(d, -45)
+    push(d, 'studio-pick-saved-scene-target', 'Saved Scene')
+    push(d, 'studio-open-saved-scene-picker', 'Choose a saved scene')
+    push(d, 'studio-pick-archived-shader', 'Archived Shader')
+    click(d, 'studio-open-monitor-picker', ['choose', 'a', 'monitor', 'assignment'])
+    click(d, 'studio-pick-scene-monitor', [F['PEER'].casefold()])
+    edit('studio-wav-field', 'synthetic', str(wav))
+    click(d, 'studio-clip-length', ['blank', 'uses', 'full', 'wav'])
+    d.run('wtype', '-s', '100', '-d', '50', '1', '-s', '100')
+    scroll(d, 3)
+    dropdown('studio-recipe-picker', 'wav beat recipe', 'Soft Glow')
+    dropdown('studio-style-picker', 'wav visual style', 'Pulse')
+    scroll(d, 5)
+    # Keep the verification pixel away from any previous background or watermark.
+    with P['A']['watch'](d, 'studio-saved-scene-capture', silent=True):
+        trace.unlink(missing_ok=True)
+        push(d, 'studio-export-archived-shader', 'Export MP4')
+        movie = launcher.parent / 'exports/DeletedScene-1920x1080.mp4'
+        until('published saved shader without its library file', movie.is_file, timeout=90)
+    unchanged()
+    inspect(movie, audio=True, length=1)
+    renderer = json.loads(trace.read_text())
+    encoder = json.loads(encoder_trace.read_text())
+    strength = next((float(v) for k, v in zip(renderer, renderer[1:]) if k == '--audio-recipe-strength'), .70)
+    require({('--audio-recipe', 'soft-glow'), ('--audio-visual-style', 'pulse'), ('--duration', '1')}
+            <= set(zip(renderer, renderer[1:]))
+            and ('-t', '1') in zip(encoder, encoder[1:])
+            and strength > 0
+            and not {'--beat-clock', '--status-fd', '--output'}.intersection(renderer),
+            f'expected synced offline clip and explicit effects: {renderer}, {encoder}')
+    frame = d.run(ffmpeg, '-v', 'error', '-threads', '2', '-i', movie, '-vf', 'crop=2:2:960:540',
+                  '-frames:v', '1', '-pix_fmt', 'rgb24', '-c:v', 'rawvideo', '-threads:v', '1', '-f', 'rawvideo', '-')
+    require(len(frame) == 12 and frame[1] > max(frame[0], frame[2]) + 65,
+            f'decoded Scene did not use selected monitor shader: {list(frame)}')
+    receipt(d, 'Saved Scene exported selected assignment without original or wallpaper changes',
+            scene='Archived Shader', monitor=F['PEER'], wallpaper=wallpaper, sample=list(frame[:3]),
+            recipe='Soft Glow', style='Pulse', wav_seconds=3, clip_seconds=1, renderer=renderer, encoder=encoder)
+
+    scroll(d, -45)
+    push(d, 'studio-pick-community-target', 'Community shader')
+    rect = F['window'](d, app.pid)['rect']
+    # The summary repeats the empty picker's label above the target buttons.
+    push(d, 'studio-open-community-picker', 'Choose a Community shader',
+         crop=(rect['x'] + 28, rect['y'] + 370, 450, 106))
+    push(d, 'studio-pick-drift-field', 'Drift Field')
+    scroll(d, 8)
+    with P['A']['watch'](d, 'studio-community-capture', silent=True):
+        push(d, 'studio-export-community', 'Export MP4')
+        movie = launcher.parent / 'exports/DriftField-1920x1080.mp4'
+        until('published Community shader without adding it to Local', movie.is_file, timeout=90)
+    unchanged()
+    inspect(movie, audio=True, length=1)
+    require(not scene_source.with_name('DriftField.glsl').exists(), 'Community export created a Local shader')
+    receipt(d, 'Community shader exported directly without changing Local or wallpaper', shader='Drift Field')
 
 
 def verify(d, movie, ffmpeg, ffprobe, watermark, *, background=False):
@@ -167,12 +309,16 @@ def exercise(d, stack, ffmpeg, ffprobe):
             'c = vec4(1., .10, .25, x < .33 ? 1. : x < .66 ? .5 : 0.); }\n')
     wav = d.root / 'synthetic tone.wav'
     tone(wav)
+    launcher = d.config / 'papertoy/launcher.toml'
+    round7 = a.source == 'glsl' and not a.silent
+    scene_source = seed_scene(launcher.parent, library) if round7 else None
     private_bin = d.root / 'export-tools'
     private_bin.mkdir()
     stall_encoder = d.root / 'stall-encoder'
     encoder_pid = d.root / 'encoder-pid'
     encoder_pipe = d.root / 'encoder-pipe'
     renderer_pipe = d.root / 'renderer-pipe'
+    encoder_trace = d.root / 'offline-encoder-argv.json'
     stallable = a.source == 'paperx' or (a.source == 'pipes' and not a.silent)
     if stallable:
         # Hold the pipe open without reading so the real renderer is stuck on
@@ -186,6 +332,12 @@ def exercise(d, stack, ffmpeg, ffprobe):
                            '    signal.pause()\n'
                            f'os.execv({str(ffmpeg)!r}, [{str(ffmpeg)!r}, *sys.argv[1:]])\n')
         encoder.chmod(0o700)
+    elif round7:
+        encoder = private_bin / 'ffmpeg'
+        encoder.write_text(f'#!{sys.executable}\nimport json, os, pathlib, sys\n'
+                           f'pathlib.Path({str(encoder_trace)!r}).write_text(json.dumps(sys.argv[1:]))\n'
+                           f'os.execv({str(ffmpeg)!r}, [{str(ffmpeg)!r}, *sys.argv[1:]])\n')
+        encoder.chmod(0o700)
     else:
         (private_bin / 'ffmpeg').symlink_to(ffmpeg)
     flags = []
@@ -193,8 +345,8 @@ def exercise(d, stack, ffmpeg, ffprobe):
     if a.source == 'paperx':
         extra['RUNEPAPER_PAPERX'] = str(a.paperx)
         paperx_exec = a.paperx.with_name('.paperx-wrapped').resolve(strict=True)
-    elif a.source != 'glsl':
-        bin_ = getattr(a, a.source)
+    elif a.source != 'glsl' or round7:
+        bin_ = renderer if round7 else getattr(a, a.source)
         proxy = d.root / 'trace-native-engine'
         proxy.write_text(f'#!{sys.executable}\nimport os, pathlib, sys, json\n'
                          'args = sys.argv[1:]\n'
@@ -203,8 +355,7 @@ def exercise(d, stack, ffmpeg, ffprobe):
                          f'    pathlib.Path({str(renderer_pipe)!r}).write_text(os.readlink("/proc/self/fd/1"))\n'
                          f'os.execv({str(bin_)!r}, [{str(bin_)!r}, *args])\n')
         proxy.chmod(0o700)
-        flags = ['--pipes-renderer' if a.source == 'pipes' else '--drop-renderer', proxy]
-    launcher = d.config / 'papertoy/launcher.toml'
+        flags = [{'glsl': '--renderer', 'pipes': '--pipes-renderer', 'drop': '--drop-renderer'}[a.source], proxy]
     real_renderer = renderer.with_name('.papertoy-wrapped').resolve(strict=True)
 
     def wallpapers(app):
@@ -227,7 +378,8 @@ def exercise(d, stack, ffmpeg, ffprobe):
         receipt(d, 'packaged studio', launch=name, pid=app.pid, wrapper=str(wrapper), companion=str(app_bin),
                 renderer=str(renderer), ffmpeg=str(ffmpeg), ffprobe=str(ffprobe))
         if first:
-            push(d, f'{name}-select-local-shader', 'Magenta')
+            rect = F['window'](d, app.pid)['rect']
+            push(d, f'{name}-select-local-shader', 'Magenta', crop=(rect['x'] + 16, rect['y'] + 110, 285, 440))
         # Opening Settings never starts playback, including on restart.
         previous = launcher.read_bytes() if launcher.is_file() else None
         push(d, f'{name}-apply-wallpaper', 'Apply wallpaper')
@@ -450,6 +602,9 @@ def exercise(d, stack, ffmpeg, ffprobe):
             require(not list(output.parent.glob('.runepaper-video-*')), 'background export left partial outputs')
             verify(d, output, ffmpeg, ffprobe, watermark, background=True)
             verify_background_pixels(d, output, ffmpeg, watermark)
+        if round7:
+            export_scene_and_community(d, app, wallpaper, wallpapers, launcher, saved,
+                                       scene_source, ffmpeg, ffprobe, trace, encoder_trace)
     push(d, 'quit-studio', 'Quit Papertoy Desktop')
     until('studio and wallpaper stopped', lambda: app.poll() == 0 and not live(wallpaper))
     return app.pid, wallpaper

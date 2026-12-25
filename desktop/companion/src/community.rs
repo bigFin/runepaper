@@ -179,6 +179,10 @@ pub(super) fn favorite_source(id: &str) -> Option<&'static str> {
         .map(|shader| shader.source)
 }
 
+pub(super) fn export_choices() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CATALOG.iter().map(|shader| (shader.id, shader.title))
+}
+
 fn search(query: &str) -> impl Iterator<Item = &'static Shader> {
     let query = query.trim().to_lowercase();
     CATALOG.iter().filter(move |shader| {

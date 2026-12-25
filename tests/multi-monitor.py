@@ -159,12 +159,12 @@ def round_six_clock(d, profile, children, expect_children):
     until('Resume restored both clocks', lambda: udp_owner(resumed[A], 41920) and udp_owner(resumed[B], 41921))
 
 
-def monitor(d, output):
+def monitor(d, output, *, crop=None):
     # A connector can also appear in the toolbar or collapsed fold caption.
     # Select the connector at the left of a row with an assignment status.
     def locate():
         for mask, enlarge in ((False, False), (True, False), (False, True)):
-            words = [word for line in F['read_ui'](d, 'monitor-' + output, mask, enlarge) for word in line]
+            words = [word for line in F['read_ui'](d, 'monitor-' + output, mask, enlarge, crop=crop) for word in line]
             for word in words:
                 x = int(word['left']) + int(word['width']) // 2
                 y = int(word['top']) + int(word['height']) // 2

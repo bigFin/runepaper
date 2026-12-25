@@ -178,7 +178,9 @@ def window(d, owner=None):
             n = windows[0]
             require(not owner or n['pid'] == owner, f'new controller owns Settings: {n["pid"]} vs {owner}')
             return n
-    return until('one focused Settings window', ready)
+    # On software Vulkan the first present can take ten seconds after
+    # xdg_surface.configure, before the window is mapped and can take focus.
+    return until('one focused Settings window', ready, timeout=30)
 
 
 def click(d, x, y):
@@ -191,12 +193,18 @@ def click(d, x, y):
         time.sleep(.06)
 
 
-def read_ui(d, label, threshold=False, enlarge=False):
+def read_ui(d, label, threshold=False, enlarge=False, *, crop=None):
     # OCR rendered controls, not toolkit internals. Store the exact frame used for each action.
     path = d.logs / (label + '.ppm')
     w, h, data, ppm = frame(d, TARGET)
     path.write_bytes(ppm)
     gray = data[1::3]
+    x0 = y0 = 0
+    if crop:
+        x0, y0, cw, ch = crop
+        require(0 <= x0 < x0 + cw <= w and 0 <= y0 < y0 + ch <= h, 'OCR crop outside fixture output')
+        gray = b''.join(gray[y*w+x0:y*w+x0+cw] for y in range(y0, y0+ch))
+        w, h = cw, ch
     if threshold:
         # Tesseract can give an empty page on light lettering on a dark surface.
         cutoff = 140 if threshold is True else threshold
@@ -209,7 +217,7 @@ def read_ui(d, label, threshold=False, enlarge=False):
         mask = b''.join(row2[i:i+2*w] * 2 for i in range(0, len(row2), 2*w))
         path = path.with_suffix('.pgm')
         path.write_bytes(f'P5\n{2*w} {2*h}\n255\n'.encode() + mask)
-    elif threshold:
+    elif threshold or crop:
         path = path.with_suffix('.pgm')
         path.write_bytes(f'P5\n{w} {h}\n255\n'.encode() + gray)
     tsv = d.run('tesseract', path, 'stdout', '-l', 'eng', '--psm', '11', 'tsv').decode(errors='replace')
@@ -220,12 +228,15 @@ def read_ui(d, label, threshold=False, enlarge=False):
             if enlarge:
                 for attr in ('left', 'top', 'width', 'height'):
                     word[attr] = str(int(word[attr]) // 2)
+            if crop:
+                word['left'] = str(int(word['left']) + x0)
+                word['top'] = str(int(word['top']) + y0)
             key = tuple(word[k] for k in ('block_num', 'par_num', 'line_num'))
             lines.setdefault(key, []).append(word)
     return list(lines.values())
 
 
-def push(d, label, text):
+def push(d, label, text, *, crop=None):
     def locate_tab(want):
         # Read the two adjacent tab labels separately from the preview image,
         # which can dominate full-window OCR for a solid-color shader.
@@ -267,7 +278,7 @@ def push(d, label, text):
         if want in (['library'], ['settings']) and (tab := locate_tab(want[0])):
             return tab
         for threshold, enlarge in ((False, False), (True, False), (False, True), (100, True)):
-            for line in read_ui(d, label, threshold, enlarge):
+            for line in read_ui(d, label, threshold, enlarge, crop=crop):
                 # At 2x sparse OCR occasionally joins adjacent buttons in one
                 # line and merges words in a button. Split only across the
                 # physical gap, never by finding a substring in status text.

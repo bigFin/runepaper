@@ -44,6 +44,49 @@ impl<'de> Deserialize<'de> for PaperXScale {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PaperXRotation {
+    #[default]
+    Fixed,
+    IntervalSeconds(u32),
+    BeatBars {
+        bars: u32,
+        port: u16,
+    },
+}
+
+impl PaperXRotation {
+    pub fn is_fixed(&self) -> bool {
+        *self == Self::Fixed
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PaperXCategory {
+    #[default]
+    #[serde(rename = "all")]
+    All,
+    #[serde(rename = "2d")]
+    Only2d,
+    #[serde(rename = "gl")]
+    OnlyGl,
+}
+
+impl PaperXCategory {
+    pub fn is_all(&self) -> bool {
+        *self == Self::All
+    }
+
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Only2d => "2d",
+            Self::OnlyGl => "gl",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PaperXSettings {
@@ -51,6 +94,12 @@ pub struct PaperXSettings {
     #[serde(deserialize_with = "fps")]
     pub fps: u32,
     pub render_scale: PaperXScale,
+    #[serde(skip_serializing_if = "PaperXCategory::is_all")]
+    pub category: PaperXCategory,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_hacks: Vec<String>,
+    #[serde(skip_serializing_if = "PaperXRotation::is_fixed")]
+    pub rotation: PaperXRotation,
 }
 fn fps<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     i64::deserialize(d).map(|n| n.clamp(1, 60) as u32)
@@ -61,6 +110,9 @@ impl Default for PaperXSettings {
             hack: "glmatrix".into(),
             fps: 30,
             render_scale: Default::default(),
+            rotation: Default::default(),
+            category: Default::default(),
+            excluded_hacks: Vec::new(),
         }
     }
 }
@@ -71,6 +123,29 @@ impl PaperXSettings {
         }
         if !(1..=60).contains(&self.fps) {
             return Err("XScreenSaver FPS must be between 1 and 60.");
+        }
+        match self.rotation {
+            PaperXRotation::IntervalSeconds(n) if !(5..=86_400).contains(&n) => {
+                return Err("Enter a rotation interval from 5 to 86400 seconds.");
+            }
+            PaperXRotation::BeatBars { bars, .. } if !(1..=64).contains(&bars) => {
+                return Err("Enter a rotation interval from 1 to 64 bars.");
+            }
+            PaperXRotation::BeatBars { port, .. } if port < super::MIN_BEAT_CLOCK_PORT => {
+                return Err("Enter a beat clock port from 1024 to 65535.");
+            }
+            _ => (),
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for id in &self.excluded_hacks {
+            if !valid_paperx_hack(id) {
+                return Err(
+                    "Enter excluded hack IDs separated by commas (for example, bsod, xmatrix).",
+                );
+            }
+            if !ids.insert(id) {
+                return Err("List each excluded hack only once.");
+            }
         }
         Ok(())
     }

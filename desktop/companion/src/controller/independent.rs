@@ -349,6 +349,7 @@ impl Controller {
         profile: ConfirmedProfile,
         renderer: Option<&OwnedRenderer>,
         restore: bool,
+        paperx_catalog: &mut Option<Vec<crate::paperx::Hack>>,
     ) -> Result<Prepared, String> {
         let (payload, plan) = match &profile.engine {
             Engine::PaperX { .. } => {
@@ -356,6 +357,7 @@ impl Controller {
                     .as_ref()
                     .ok_or(crate::paperx::MISSING)?;
                 crate::paperx::args(&profile).map_err(|e| e.to_string())?;
+                self.validate_paperx_pool(&profile.engine, paperx_catalog)?;
                 (None, ApplyPlan::StartOrReplace)
             }
             Engine::PaperToy { .. } => {
@@ -585,6 +587,16 @@ impl Controller {
         let WallpaperProfile::Independent { assignments, .. } = wallpaper else {
             unreachable!()
         };
+        let mut paperx_catalog = None;
+        // Validate the explicit Apply target or entire Scene, even when an
+        // assignment is offline or already playing. Never partially recall
+        // a Scene whose rotation pool is invalid.
+        for (key, assignment) in assignments {
+            if c.scene || change.target.as_ref() == Some(key) {
+                self.validate_paperx_pool(&assignment.engine, &mut paperx_catalog)
+                    .map_err(|error| format!("{key}: {error}"))?;
+            }
+        }
         let previous_intent = self.read_witness(gate.directory())?;
         if self.read_checked_profile(previous_intent)? != c.expected {
             return Err(self.needs_inspection("Saved assignments changed before playback"));
@@ -665,7 +677,12 @@ impl Controller {
                 requested.insert(key.clone());
                 continue;
             }
-            let p = match self.prepare(launch, slot.map(|s| &s.renderer), c.restore) {
+            let p = match self.prepare(
+                launch,
+                slot.map(|s| &s.renderer),
+                c.restore,
+                &mut paperx_catalog,
+            ) {
                 Ok(plan) => plan,
                 Err(error) if c.restore => {
                     skipped.push(format!("{key}: {error}"));
@@ -1113,7 +1130,7 @@ impl Controller {
                     {
                         continue;
                     }
-                    if let Ok(plan) = self.prepare(old, None, true)
+                    if let Ok(plan) = self.prepare(old, None, true, &mut None)
                         && let Ok(Some(slot)) = self.spawn_slot(plan, false, &stop, id)
                     {
                         self.active.named_mut().unwrap().insert(key, slot);
@@ -1250,7 +1267,7 @@ impl Controller {
             if self.active.named().any(|(name, _)| *name == key) {
                 continue;
             }
-            if let Ok(p) = self.prepare(assignments[&key].launch(&key), None, true)
+            if let Ok(p) = self.prepare(assignments[&key].launch(&key), None, true, &mut None)
                 && let Ok(Some(slot)) = self.spawn_slot(p, false, &SaveStop::default(), 0)
             {
                 if self.active.named_mut().is_none() {

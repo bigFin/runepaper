@@ -7,8 +7,8 @@ use crate::{
     settings::{AudioEdit, Settings},
 };
 use papertoy_profile_store::{
-    AudioControls, AudioMode, AudioRecipe, AudioVisualStyle, BeatClockSettings,
-    DEFAULT_BEAT_CLOCK_PORT, MIN_BEAT_CLOCK_PORT,
+    AudioControls, AudioMode, AudioRecipe, BeatClockSettings, DEFAULT_BEAT_CLOCK_PORT,
+    MIN_BEAT_CLOCK_PORT,
 };
 use rune::{El, LiveRegion, TextEdit, Tx, col, row, text, tok::space};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, TextInput};
@@ -514,17 +514,7 @@ fn modulation(k: &Kit, key: Option<&str>, draft: &Draft) -> El {
                 key,
                 "Visual style",
                 draft.choices.visual_style,
-                [
-                    ("Blend", AudioVisualStyle::Blend),
-                    ("Pulse", AudioVisualStyle::Pulse),
-                    ("Drift", AudioVisualStyle::Drift),
-                    ("Strobe", AudioVisualStyle::Strobe),
-                    ("Heat", AudioVisualStyle::Heat),
-                    ("Aurora", AudioVisualStyle::Aurora),
-                    ("Liquid", AudioVisualStyle::Liquid),
-                    ("Prism", AudioVisualStyle::Prism),
-                    ("Vortex", AudioVisualStyle::Vortex),
-                ],
+                crate::audio_preferences::VISUAL_STYLES,
                 |c, v| c.visual_style = v,
             )
         }))

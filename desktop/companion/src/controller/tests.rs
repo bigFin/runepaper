@@ -6441,6 +6441,87 @@ fn paperx_matched_rejection_keeps_the_previous_child_and_snapshot() {
 }
 
 #[test]
+fn paperx_rotation_preflight_preserves_playback_and_launcher_on_apply_and_scene_recall() {
+    use store::{Assignment, PaperXCategory, PaperXRotation};
+    for named in [false, true] {
+        for recall in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut c = multi_fixture(root);
+            c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+            let action = |rotation, category, excluded: &[&str]| {
+                let mut p = crate::paperx::fixture("glmatrix");
+                let store::Engine::PaperX { settings } = &mut p.engine else {
+                    unreachable!()
+                };
+                settings.rotation = rotation;
+                settings.category = category;
+                settings.excluded_hacks = excluded.iter().map(|id| (*id).into()).collect();
+                if named {
+                    p.selected_output = DisplayTarget::Named("DP-1".into());
+                }
+                match (named, recall) {
+                    (true, true) => Action::ApplyScene(WallpaperProfile::Independent {
+                        assignments: BTreeMap::from([(
+                            "DP-1".into(),
+                            Assignment {
+                                engine: p.engine,
+                                render: p.render,
+                            },
+                        )]),
+                        overrides: Default::default(),
+                    }),
+                    (false, true) => Action::ApplyScene(p.into()),
+                    (true, false) => Action::PerMonitor(Box::new(Action::ApplyPaperX(p))),
+                    (false, false) => Action::ApplyPaperX(p),
+                }
+            };
+            let mut seq = 0;
+            let mut run = |action| {
+                seq += 1;
+                c.work(Job(seq, action, 0))
+            };
+            let pidfile = root.join("paperx-pid");
+            let saved = root.join("config/launcher.toml");
+            let legacy = root.join("legacy-catalog");
+            fs::write(&legacy, "").unwrap();
+            run(action(PaperXRotation::Fixed, PaperXCategory::All, &[])).unwrap();
+            for rotation in [
+                PaperXRotation::IntervalSeconds(5),
+                PaperXRotation::BeatBars {
+                    bars: 1,
+                    port: 41925,
+                },
+            ] {
+                let pid = fs::read_to_string(&pidfile).unwrap();
+                let prior = fs::read(&saved).unwrap();
+                let mut reject = |excluded: &[&str], message: &str| {
+                    let error =
+                        run(action(rotation, PaperXCategory::Only2d, excluded)).unwrap_err();
+                    assert!(error.contains(message), "{error}");
+                    assert_eq!(fs::read(&saved).unwrap(), prior);
+                    assert_eq!(fs::read_to_string(&pidfile).unwrap(), pid);
+                    assert!(Path::new("/proc").join(&pid).exists());
+                };
+                fs::write(&legacy, "").unwrap();
+                reject(&[], "no complete category data");
+                fs::remove_file(&legacy).unwrap();
+                reject(
+                    &["not-a-hack"],
+                    "Unknown XScreenSaver exclusion: not-a-hack",
+                );
+                reject(&["bsod", "xmatrix"], "at least two eligible hacks");
+                reject(&["bsod"], "at least two eligible hacks");
+                run(action(rotation, PaperXCategory::Only2d, &["glmatrix"])).unwrap();
+                assert_ne!(fs::read(&saved).unwrap(), prior);
+                assert_ne!(fs::read_to_string(&pidfile).unwrap(), pid);
+                assert!(!Path::new("/proc").join(&pid).exists());
+            }
+        }
+    }
+}
+
+#[test]
 fn paperx_partial_tuning_restarts_or_restores_the_confirmed_wallpaper() {
     for monitor in [false, true] {
         for reject_start in [false, true] {

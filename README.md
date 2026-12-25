@@ -56,6 +56,9 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   eight saved scenes for quick switching. Tray scenes are disabled in Quiet
   mode, and a scene that uses the microphone opens Settings for fresh
   permission. Native engines and external preset files still need to be available.
+- **Auto-Cycle Playlist:** In **Scenes**, choose **Favorites** or **Saved
+  Scenes** and an interval of 5, 15, 30, or 60 minutes. Auto-cycle runs only
+  while wallpaper is playing and automatically skips items that use a microphone.
 - **Audio-reactive playback:** Choose **Off**, **System playback**,
   **Microphone**, or **System + Microphone** with ephemeral microphone
   authorization, global defaults, strength controls, and per-item overrides.
@@ -65,19 +68,25 @@ See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
   The meter is off by default, uses the renderer's existing capture, and
   stops polling when the bars are hidden.
 - **External beat clock:** Enable **Beat clock** for PaperToy, 3D Pipes, or
-  MilkDrop to receive `PAPERBEAT/1` from Artery or an Ableton bridge on
+  MilkDrop, or use **Every N bars** in PaperX, to receive `PAPERBEAT/1` from
+  Artery or an Ableton bridge on
   `127.0.0.1:41920`. You can change the port. Keep **Audio Source** set to
   **Off** for clock-only playback: this never opens an audio device. Each
   independent wallpaper with a receiver needs a different port. Previews,
   screensavers, and exports do not open the receiver. Quiet stops it along
   with wallpaper playback.
-- **Offline video export:** Below the meter in **Experimental**, open
-  **Export Video (WAV → MP4)** to render the selected Local GLSL shader or the
-  current 3D Pipes or MilkDrop draft, if its engine is installed. Choose a WAV
-  file or a silent duration, a resolution, and 30 or 60 fps. Export uses
-  optional `ffmpeg` on `PATH` (or `--ffmpeg PATH`) and does not start audio
-  capture or interrupt wallpaper. Videos save under your profile’s `exports`
-  folder unless you enter a different absolute `.mp4` path.
+- **Video Export Studio:** Under **Experimental**, open **Export Video
+  (WAV → MP4)** to render Local or Community GLSL, 3D Pipes, MilkDrop, or
+  PaperX (XScreenSaver). Export a Saved Scene without applying it, and pick
+  a monitor when the scene has multiple assignments. A saved GLSL shader
+  still exports if its original library file is gone. Choose a resolution,
+  30 or 60 fps, a silent duration or WAV file, and an optional animated
+  watermark. PaperX exports silent video only. GLSL supports background image
+  compositing and can use one of 14 beat recipes and 9 visual styles from the
+  WAV even when wallpaper Audio Source is Off. Leave clip length blank for
+  the full WAV or enter a maximum in seconds. Export requires optional
+  `ffmpeg` on `PATH` (or `--ffmpeg PATH`), does not capture audio or interrupt
+  wallpaper, and saves under the profile's `exports` folder by default.
 - **Independent Wallpaper, Screensaver, and Lock Screen still:** Set a separate
   shader and render budget for idle screensavers, toggle screensaver admission
   on or off from **App Settings** or the tray without touching wallpaper
@@ -161,9 +170,18 @@ install if the executable is missing. No paperx package is required by RunePaper
 
 Search the catalog by hack name, ID, or description, or use **Random** to choose
 another match. You can set the wallpaper's FPS and render scale per monitor,
-save it in a Scene, and swap hacks or adjust FPS and render scale without
-restarting a compatible wallpaper renderer.
-Preview and **Start XScreenSaver now** do not change the wallpaper or capture audio.
+save it in a Scene, and swap fixed hacks or adjust FPS and render scale without
+restarting a compatible fixed-mode renderer. With a recent PaperX, choose
+**Every N seconds** or **Every N bars** to rotate among random hacks. Limit
+the pool to 2D or OpenGL and exclude individual hack IDs. Rotation needs at
+least two eligible hacks. If the installed catalog can't resolve an exclusion
+or doesn't identify hack categories, RunePaper rejects the corresponding
+rotation request without replacing the running wallpaper. Older catalogs still
+work in fixed mode. Bar cycling uses an external beat clock on the configured
+port. The bar boundary starts warming
+the next hack; it switches only once that hack is ready. This rotation is
+separate from the global Auto-Cycle Playlist. Previews and **Start XScreenSaver
+now** use the selected fixed hack without starting audio capture or a beat clock.
 
 ## Import a local GLSL shader
 

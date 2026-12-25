@@ -12,6 +12,7 @@ from pathlib import Path
 import runpy
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,10 +25,22 @@ F, S, package = (P[k] for k in ('F', 'S', 'package'))
 A = package['A']
 until, require, push, receipt = (F[k] for k in ('until', 'require', 'push', 'receipt'))
 PEER = F['PEER']
+TARGET = F['TARGET']
 
 
 def gone(pids):
     return not any(Path('/proc', str(pid)).exists() for pid in pids)
+
+
+def process_details(pids):
+    details = {}
+    for child in sorted(pids):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            stat = Path('/proc', str(child), 'stat').read_text()
+            comm, _, rest = stat.rpartition(') ')
+            state, ppid, *_ = rest.split()
+            details[child] = [comm.partition('(')[2], state, int(ppid)]
+    return details
 
 
 def producer(d, paperx_pid, hack):
@@ -262,16 +275,6 @@ def warm_teardown(d, stack):
                 continue
         return found
 
-    def process_details(pids):
-        details = {}
-        for child in sorted(pids):
-            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                stat = Path('/proc', str(child), 'stat').read_text()
-                comm, _, rest = stat.rpartition(') ')
-                state, ppid, *_ = rest.split()
-                details[child] = [comm.partition('(')[2], state, int(ppid)]
-        return details
-
     for transition, button in [('pause', 'Pause wallpaper'), ('quiet', 'Turn on Quiet mode'),
                                ('quit', 'Quit Papertoy Desktop')]:
         profile_dir = d.root / ('profile-' + transition)
@@ -352,8 +355,269 @@ def warm_teardown(d, stack):
                 require(app.wait(timeout=8) == 0, 'final Quit failed')
 
 
+def curated_rotation(d, extra, catalog):
+    cli = d.args.package / 'bin/papertoy-desktop'
+    profile = d.root / 'curated-profile'
+    profile.mkdir(mode=0o700)
+    launcher = profile / 'launcher.toml'
+    allowed = {'abstractile', 'xmatrix'}
+    options = {entry['id'] for entry in catalog if entry['category'] == '2d'}
+    require(allowed <= options, 'test hacks must be in the 2D catalog')
+    excluded = sorted(options - allowed)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
+        for sock in (a, b):
+            sock.bind(('127.0.0.1', 0))
+        first, second = (sock.getsockname()[1] for sock in (a, b))
+
+    def settings(section, rotation, exclusions=excluded):
+        return (f'[{section}]\nkind = "paperx"\n'
+                f'[{section}.settings]\nhack = "glmatrix"\nfps = 20\nrender_scale = 0.5\n'
+                f'category = "2d"\nexcluded_hacks = {json.dumps(exclusions)}\nrotation = {rotation}\n')
+
+    rejected_scenes = []
+    for mode, rotation in [('Interval', '{ interval_seconds = 5 }'),
+                           ('Bars', f'{{ beat_bars = {{ bars = 1, port = {first} }} }}')]:
+        for outcome, exclusions, error in [
+            ('Unknown', [*excluded, 'not-a-catalog-hack'], 'Unknown XScreenSaver exclusion: not-a-catalog-hack'),
+            ('Empty', sorted(options), 'at least two eligible hacks'),
+            ('Single', sorted(options - {'abstractile'}), 'at least two eligible hacks'),
+        ]:
+            rejected_scenes.append((f'{mode} {outcome}', rotation, exclusions, error))
+
+    (profile / 'scenes.toml').write_text(
+        '[[scenes]]\nname = "Curated Interval"\n[scenes.wallpaper]\npolicy = "legacy-named"\n'
+        f'[scenes.wallpaper.snapshot]\nselected_output = "{PEER}"\n'
+        + settings('scenes.wallpaper.snapshot.engine', '{ interval_seconds = 5 }')
+        + '[[scenes]]\nname = "Clock Pair"\n[scenes.wallpaper]\npolicy = "independent"\n'
+        + '[scenes.wallpaper.snapshot.overrides]\n'
+        + ''.join(settings(f'scenes.wallpaper.snapshot.assignments."{output}".engine',
+                           f'{{ beat_bars = {{ bars = 1, port = {port} }} }}')
+                  for output, port in [(TARGET, first), (PEER, second)])
+        + ''.join(f'[[scenes]]\nname = "{name}"\n[scenes.wallpaper]\npolicy = "legacy-named"\n'
+                  f'[scenes.wallpaper.snapshot]\nselected_output = "{PEER}"\n'
+                  + settings('scenes.wallpaper.snapshot.engine', rotation, exclusions)
+                  for name, rotation, exclusions, _ in rejected_scenes))
+    # Use the same monitor selector and real UDP ownership checks as the native clock gate.
+    multi = runpy.run_path(str(Path(__file__).with_name('multi-monitor.py')))
+
+    def active_hack(pid):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            names = {(Path('/proc', str(p)) / 'exe').resolve(strict=True).name
+                     for p in package['descendants'](pid)}
+            hacks = names & {entry['id'] for entry in catalog}
+            require(hacks <= allowed, f'PaperX activated an excluded or OpenGL hack: {hacks}')
+            if len(hacks) == 1:
+                return next(iter(hacks))
+
+    seen = set()
+    with A['watch'](d, 'paperx-curated-silent', silent=True), d.process(
+        'curated', cli, '--profile-dir', profile, extra=extra, service=False,
+    ) as owner:
+        # Include the audio monitors started by watch(), not app descendants.
+        baseline = package['descendants'](os.getpid()) - {owner.pid} - package['descendants'](owner.pid)
+        F['window'](d, owner.pid)
+        seen.add(owner.pid)
+
+        def managed():
+            return {row[2][row[2].index('--output') + 1]: (row[0], row[2])
+                    for row in P['engine_children'](owner.pid, d.args.paperx)
+                    if '--status-fd' in row[2] and '--output' in row[2]}
+
+        def revision(n):
+            with contextlib.suppress(FileNotFoundError):
+                doc = tomllib.loads(launcher.read_text())
+                return doc if doc['revision'] == n else None
+
+        app_log = d.logs / 'curated.log'
+
+        def observed_status(offset, message, *, unchanged=None):
+            def reported():
+                if unchanged is not None:
+                    running, original = unchanged
+                    require(managed() == running and launcher.read_bytes() == original,
+                            f'{message}: wallpaper process or launcher changed before validation completed')
+                return message in app_log.read_bytes()[offset:].decode(errors='replace')
+            return until('controller status: ' + message, reported)
+
+        d.run(*tray_action(d, 'Scene: Curated Interval'))
+        until('curated interval saved', lambda: revision(1))
+        pid, argv = until('ready PaperX interval process', lambda: managed().get(PEER))
+        seen.add(pid)
+        require({'--random-hack', '--status-fd'} <= set(argv) and '--live-control' not in argv and '--hack' not in argv
+                and {('--category', '2d'), ('--exclude-hacks', ','.join(excluded)), ('--cycle-seconds', '5')}
+                <= set(zip(argv, argv[1:])), f'wrong curated wallpaper argv: {argv}')
+        initial = until('one curated hack active', lambda: active_hack(pid))
+        next_hack = until('interval switched to the other curated hack',
+                          lambda: name if (name := active_hack(pid)) and name != initial else None, timeout=24)
+        interval_pids = {pid} | package['descendants'](pid)
+        seen.update(interval_pids)
+        require(managed()[PEER][0] == pid, 'interval rotation restarted PaperX')
+        receipt(d, 'Curated interval kept its PaperX process and switched within the eligible pool',
+                process=pid, hacks=[initial, next_hack], seconds=5, exclusions=len(excluded), category='2d')
+
+        running, original = managed(), launcher.read_bytes()
+        for name, _, _, error in rejected_scenes:
+            command = tray_action(d, 'Scene: ' + name)
+            offset = app_log.stat().st_size
+            d.run(*command)
+            observed_status(offset, error, unchanged=(running, original))
+            receipt(d, 'Tray rejected invalid PaperX rotation pool', scene=name, pid=pid, status=error)
+
+        d.run(*tray_action(d, 'Scene: Clock Pair'))
+        doc = until('independent beat-bar scene saved', lambda: revision(2))
+        original = launcher.read_bytes()
+        pair = until('both real PaperX listeners own distinct ports', lambda: rows if (
+            TARGET in (rows := managed()) and PEER in rows and multi['udp_owner'](rows[TARGET][0], first)
+            and multi['udp_owner'](rows[PEER][0], second)) else None)
+        seen.update(row[0] for row in pair.values())
+        require(gone(interval_pids), 'interval rotation processes survived the scene switch')
+        for output, port in [(TARGET, first), (PEER, second)]:
+            argv = pair[output][1]
+            require('--live-control' not in argv and '--cycle-seconds' not in argv
+                    and {('--beat-clock', str(port)), ('--cycle-bars', '1')}.issubset(zip(argv, argv[1:])), str(argv))
+            saved = doc['last_confirmed']['assignments'][output]['engine']['settings']
+            require(saved['rotation']['beat_bars'] == {'bars': 1, 'port': port}, str(saved))
+        pid = pair[TARGET][0]
+        initial = until('one clocked hack active', lambda: active_hack(pid))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as send:
+            start = time.monotonic()
+
+            def beat_switch():
+                beat = (time.monotonic() - start) * 4
+                send.sendto(f'PAPERBEAT/1 240 {beat:.5f} 4 1 {time.monotonic_ns()} round7'.encode(), ('127.0.0.1', first))
+                value = active_hack(pid)
+                return value if value != initial else None
+
+            next_hack = until('beat-clock bar switched the curated hack', beat_switch, timeout=20)
+        for child, _ in pair.values():
+            seen.update(package['descendants'](child))
+        receipt(d, 'Beat bars switched between curated hacks on the live PaperX receiver',
+                process=pid, peer=pair[PEER][0], ports=[first, second], hacks=[initial, next_hack])
+
+        package['scroll_details'](d, -40)
+        # Rotation fields sit above the monitor assignment rows.
+        package['scroll_details'](d, 4)
+        rect = F['window'](d, owner.pid)['rect']
+        # Exclude the animated wallpaper outside the Settings panel from OCR.
+        multi['monitor'](d, PEER, crop=(rect['x'] + 335, rect['y'] + 80, rect['width'] - 360, 160))
+        package['scroll_details'](d, -40)
+
+        def apply_draft():
+            d.run('wtype', '-s', '100', '-k', 'Tab', '-s', '100')
+            package['ctrl_key'](d, 'Return')
+
+        P['type_field_below'](d, 'colliding-paperx-port', 'Beat clock port', str(first), offset=36)
+        # Leave text editing, then use the real Apply shortcut. OCR can miss
+        # the light-on-light Apply label above the animated backdrop.
+        apply_draft()
+
+        def collision_status():
+            status_crop = (rect['x'] + 310, rect['y'] + rect['height'] - 95, 285, 93)
+            words = ' '.join(w['text'] for line in F['read_ui'](d, 'paperx-port-rejected', enlarge=True,
+                                                               crop=status_crop) for w in line)
+            return words if 'must be unique across monitors' in words else None
+
+        message = until('visible duplicate beat-clock port message', collision_status)
+        require(managed() == pair and launcher.read_bytes() == original,
+                'duplicate port changed an active process or the saved profile')
+        receipt(d, 'Duplicate PaperX beat port rejected without changing either monitor or saved state',
+                port=first, shortcut='Ctrl+Enter', status=message)
+        P['type_field_below'](d, 'unknown-paperx-exclusion', 'Excluded hacks (comma', 'not-a-catalog-hack', offset=32)
+        # Leave the final text field, not the exclusions field whose next Tab
+        # lands in another text input and suppresses the Apply shortcut.
+        P['type_field_below'](d, 'restore-paperx-port', 'Beat clock port', str(second), offset=36)
+        offset = app_log.stat().st_size
+        apply_draft()
+        observed_status(offset, 'Unknown XScreenSaver exclusion: not-a-catalog-hack', unchanged=(pair, original))
+        receipt(d, 'Interactive Apply rejected invalid PaperX rotation pool', pid=pair[PEER][0])
+
+        package['scroll_details'](d, 35)
+        def live_preview():
+            return next((row for row in P['headless_previews'](owner.pid, d.args.paperx)
+                         if '--preview-live' in row[2]), None)
+
+        try:
+            preview = until('curated live preview after scrolling', live_preview, timeout=3)
+        except F['Failure']:
+            push(d, 'enable-curated-live-preview', 'Live preview')
+            preview = until('observed fixed live preview while rotation is active', live_preview)
+        require({'--hack', '--preview-live'} <= set(preview[2])
+                and not {'--beat-clock', '--random-hack', '--cycle-bars', '--cycle-seconds'}.intersection(preview[2]),
+                f'preview was not a fixed silent hack: {preview[2]}')
+        receipt(d, 'Observed fixed PaperX preview while wallpaper was rotating', pid=preview[0], argv=preview[2])
+
+        def x_servers():
+            found = set()
+            for child in package['direct'](pid):
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    if Path('/proc', str(child), 'exe').resolve(strict=True).name == 'Xvfb':
+                        found.add(child)
+            return found
+
+        quiet_on = tray_action(d, 'Turn on Quiet mode')
+        # The initial GLSL draft can leave an adopted bubblewrap zombie long
+        # before Quiet. Reap only that unrelated fixture child now; any new
+        # orphan or zombie from the pending beat rotation must fail the test.
+        for child, state in process_details(package['direct'](os.getpid()) - baseline).items():
+            if state == ['bwrap', 'Z', os.getpid()]:
+                os.waitpid(child, os.WNOHANG)
+        current = until('one playing X server', lambda: rows if len(rows := x_servers()) == 1 else None)
+        held = set()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as send:
+                start = time.monotonic()
+                deadline = start + 15
+                while not held and time.monotonic() < deadline:
+                    beat = 100 + (time.monotonic() - start) * 4
+                    send.sendto(f'PAPERBEAT/1 240 {beat:.5f} 4 1 {time.monotonic_ns()} round7'.encode(), ('127.0.0.1', first))
+                    for child in x_servers() - current:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(child, signal.SIGSTOP)
+                            held.add(child)
+                    time.sleep(.003)
+            require(held and current <= x_servers(), 'did not hold a warming beat-bar producer before promotion')
+            sampled = package['descendants'](owner.pid)
+            seen.update(sampled)
+            require(held <= sampled, 'warming producer was not owned by the app')
+            d.run(*quiet_on)
+            quiet_off = tray_action(d, 'Turn off Quiet mode')
+            until('Quiet reaped all active and warming PaperX descendants', lambda: gone(sampled))
+            survivors = process_details(package['descendants'](os.getpid()) - baseline - {owner.pid})
+            require(not survivors, f'Quiet left new descendants alive or unreaped: {survivors}')
+            # Keep both reservations through Quiet-off to check that neither
+            # receiver reappears and neither launcher assignment is rewritten.
+            with contextlib.ExitStack() as ports:
+                for port in (first, second):
+                    probe = ports.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                    probe.bind(('127.0.0.1', port))
+                offset = app_log.stat().st_size
+                d.run(*quiet_off)
+                observed_status(offset, 'will not restart automatically')
+            # Observe with the ports unreserved too: restart must not merely
+            # be failing because the fixture held the sockets open.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                require(not list(P['engine_children'](owner.pid, d.args.paperx))
+                        and launcher.read_bytes() == original,
+                        'Quiet-off restarted playback or rewrote launcher')
+                time.sleep(.05)
+            receipt(d, 'Quiet reaped active beat rotation and warming producer without restarting',
+                    stopped=sorted(sampled), warming=sorted(held), released_ports=[first, second])
+        finally:
+            for child in held:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child, signal.SIGCONT)
+        push(d, 'quit-curated-paperx', 'Quit Papertoy Desktop')
+        require(owner.wait(timeout=8) == 0 and gone(seen), 'curated PaperX did not cleanly quit')
+        for port in (first, second):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(('127.0.0.1', port))
+    return seen
+
+
 def test(d, stack):
     F['start'](d, stack)
+    stack.enter_context(d.process('swaybar', 'swaybar', '-b', 'smoke', '-s', d.env['SWAYSOCK']))
     A['private_audio'](d, stack, virtual_sources=True)
     d.env['LP_NUM_THREADS'] = '2'
     extra = {**F['renderer_env'](d), 'RUNEPAPER_PAPERX': str(d.args.paperx)}
@@ -369,6 +633,11 @@ def test(d, stack):
     require(len(ids) == len(set(ids)) == 242 and ids == sorted(ids), 'expected sorted catalog of 242 unique hacks')
     require(all(len(row) == 3 and row[0] and row[1] for row in rows), 'incomplete catalog entry')
     (d.logs / 'catalog.tsv').write_text(listing)
+    catalog = json.loads(subprocess.run([d.args.paperx, '--list-hacks-json'], env=child_env,
+                                        capture_output=True, text=True, timeout=3, check=True).stdout)
+    require([row['id'] for row in catalog] == ids and {row['category'] for row in catalog} == {'gl', '2d'},
+            'JSON catalog disagrees with legacy hack IDs or has no categories')
+    (d.logs / 'catalog.json').write_text(json.dumps(catalog, indent=2) + '\n')
     observed = external_preview(d, child_env)
     cli = d.args.package / 'bin/papertoy-desktop'
     file = d.config / 'papertoy/launcher.toml'
@@ -517,7 +786,7 @@ def test(d, stack):
         push(d, 'quit-without-paperx', 'Quit Papertoy Desktop')
         require(owner.wait(timeout=8) == 0, 'Quit failed with missing paperx')
         observed.add(owner.pid)
-    return observed
+    return observed | curated_rotation(d, extra, catalog)
 
 
 def main():
@@ -527,7 +796,7 @@ def main():
                        required=key in ('package', 'paperx', 'renderer'))
     p.add_argument('--evidence', type=Path, required=True)
     args = p.parse_args()
-    args.with_tray = False
+    args.with_tray = True
     logs = args.evidence.resolve()
     logs.mkdir(parents=True, exist_ok=False)
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot claim fixture descendants')

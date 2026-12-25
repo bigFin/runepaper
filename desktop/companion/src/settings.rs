@@ -3590,6 +3590,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     } else {
         space::S3
     };
+    let mut layer = Vec::new();
     let workspace = if s.folders.open {
         crate::folders::view(s, k, gutter)
     } else if s.page != Page::Wallpaper {
@@ -3604,7 +3605,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     .gap(space::S3)
                     .child(match s.page {
                         Page::AppSettings => app_settings(s, k),
-                        Page::Experimental => experimental(s, k),
+                        Page::Experimental => experimental(s, k, &mut layer),
                         Page::Wallpaper => unreachable!(),
                     }),
             )
@@ -3736,6 +3737,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         )
         .child(workspace.w_full().grow(1.).min_h(0.))
         .child(footer(s, k, gutter, width))
+        .children(layer)
 }
 
 pub(super) fn banner_surface(k: &Kit) -> El {
@@ -4890,7 +4892,7 @@ fn meter_viewport(pane: El, s: &Settings, page: Page) -> El {
         .on_drawn_layout_tx(move |s: &mut Settings, _, tx| s.observe_meter(page, tx))
 }
 
-fn experimental(s: &Settings, k: &Kit) -> El {
+fn experimental(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
     let meter = section_card(k, "Live Desktop Audio Meter")
         .child(caption(k, "Read low-rate Bass, Mid, Treble, and Kick levels from an active PaperToy wallpaper using System playback. No extra PipeWire streams are opened. This opt-in lasts until RunePaper quits."))
         .child(meter_controls(s, k, Page::Experimental));
@@ -4942,7 +4944,7 @@ fn experimental(s: &Settings, k: &Kit) -> El {
         .w_full()
         .gap(space::S3)
         .child(meter)
-        .child(crate::video_export::card(s, k))
+        .child(crate::video_export::card(s, k, layer))
         .child(engines)
         .child(crate::displays::diagnostics(s, k))
 }
@@ -5073,7 +5075,11 @@ fn footer(s: &Settings, k: &Kit, gutter: f32, width: f32) -> El {
     } else if drop {
         "MilkDrop"
     } else if paperx {
-        &s.paperx_draft.hack
+        match s.paperx_draft.mode {
+            xscreen::Mode::Fixed => &s.paperx_draft.hack,
+            xscreen::Mode::Seconds => "XScreenSaver: every N seconds",
+            xscreen::Mode::Bars => "XScreenSaver: every N bars",
+        }
     } else {
         s.selected().map_or("None", |p| shader_label(s, p))
     };
