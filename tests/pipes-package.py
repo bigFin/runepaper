@@ -343,8 +343,9 @@ def test(d, stack):
         push(d, 'joints-teapot', 'Teapot')
         type_field_below(d, 'pipes-speed', 'Speed', '1.5')
         type_field_below(d, 'pipes-count', 'Pipes (1', '4')
+        package['scroll_details'](d, 4, sidebar=True)
         type_field_below(d, 'pipes-seed', 'Seed', '7')
-        package['scroll_details'](d, 9, sidebar=True)
+        package['scroll_details'](d, 5, sidebar=True)
         push(d, 'camera-orbit', 'Orbit')
         push(d, 'finish-metallic', 'Metallic')
         def motion_preview():
