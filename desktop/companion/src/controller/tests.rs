@@ -140,6 +140,75 @@ fn monitor_pid(root: &Path, output: &str) -> PathBuf {
 }
 
 #[test]
+fn unrelated_monitor_report_does_not_mask_same_clock_relock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    let a = DisplayTarget::Named("DP-1".into());
+    let Action::PerMonitor(mut clock_apply) =
+        monitor_apply(root, "DP-1", "one", AudioMode::Off, 100, None)
+    else {
+        unreachable!()
+    };
+    let Action::Apply(_, _, _, _, _, _, beat_clock, _, _) = clock_apply.as_mut() else {
+        unreachable!()
+    };
+    beat_clock.enabled = true;
+    let port = beat_clock.port;
+    c.work(Job(1, Action::PerMonitor(clock_apply), 0)).unwrap();
+    c.work(Job(
+        2,
+        monitor_apply(root, "DP-2", "two", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    let first = monitor_pid(root, "DP-1");
+    let locked = ClockState::Locked {
+        bpm_centi: 12825,
+        playing: false,
+    };
+    let set = |c: &mut Controller, state| {
+        let ActiveSet::Independent(slots) = &mut c.active else {
+            unreachable!()
+        };
+        slots
+            .get_mut("DP-1")
+            .unwrap()
+            .renderer
+            .papertoy_mut()
+            .unwrap()
+            .set_clock_state_for_test(state);
+    };
+    set(&mut c, locked);
+    c.next_clock_sample = Instant::now();
+    assert_eq!(
+        c.idle_clock(2).unwrap().clock_status,
+        [(a.clone(), port, locked)]
+    );
+
+    // The unrelated Apply reports the delay before any idle sample observes it.
+    set(&mut c, ClockState::Delayed);
+    c.work(Job(
+        3,
+        monitor_apply(root, "DP-2", "two", AudioMode::Off, 90, None),
+        0,
+    ))
+    .unwrap();
+    let full = c.report(3, String::new(), false);
+    assert!(!full.clock_only);
+    assert_eq!(full.clock_status, [(a.clone(), port, ClockState::Delayed)]);
+    assert_eq!(monitor_pid(root, "DP-1"), first);
+
+    set(&mut c, locked);
+    c.next_clock_sample = Instant::now();
+    let recovered = c
+        .idle_clock(3)
+        .expect("same-tempo relock must replace the full report's delay");
+    assert!(recovered.clock_only);
+    assert_eq!(recovered.clock_status, [(a, port, locked)]);
+}
+
+#[test]
 fn round_six_clock_port_conflict_does_not_start_or_replace_a_monitor() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

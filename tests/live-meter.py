@@ -200,7 +200,14 @@ def test(d, stack):
 
         baseline = stream()
         require(baseline[0] in P['direct'](renderer), 'not the real renderer recorder')
-        require(any(m[1:6] == ('write(1', 1, 0x86, 0, 0) for m in records(trace)), 'missing real meter READY')
+        # The packaged desktop opts in to clock negotiation, even without a
+        # clock receiver. Legacy READY forms are covered by the wire tests.
+        ready = until('renderer READY_CAPS', lambda: next(
+            (m for m in records(trace) if m[1:5] == ('write(1', 1, 0x8a, 0)), None))
+        require(ready[5] == len(ready[6]) == 4, f'invalid READY_CAPS payload: {ready}')
+        caps, = struct.unpack('<I', bytes(ready[6]))
+        require(caps & 0x02, f'no meter capability in READY_CAPS: {caps:#x}')
+        receipt(d, 'negotiated live meter', opcode=ready[3], capabilities=caps, payload=bytes(ready[6]).hex())
         receipt(d, 'packaged renderer', package=str(d.args.package), controller=os.readlink(f'/proc/{owner}/exe'),
                 renderer=renderer, renderer_executable=str(executable),
                 renderer_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())

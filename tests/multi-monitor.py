@@ -158,19 +158,6 @@ def round_six_clock(d, profile, children, expect_children, owner):
         require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before_status,
                 'clock status updates restarted playback or changed launcher bytes')
         receipt(d, 'managed clock showed waiting, lock, expiry and paused relock', port=41920, pid=first)
-        os.kill(first, signal.SIGSTOP)
-        try:
-            clock_status('managed-clock-delayed', 'temporarily unavailable')
-            require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before_status,
-                    'a delayed telemetry reply stopped playback or rewrote the launcher')
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(first, signal.SIGCONT)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-            clock_status('managed-clock-recovered', 'Beat clock locked at', sender=sender,
-                         beat=b'PAPERBEAT/1 130 64.25 4 1 0 runepaper-test')
-        require(children() == {A: first, B: earlier[B]}, 'late clock reply restarted a renderer')
-        receipt(d, 'delayed clock telemetry recovered without replacing either renderer', pid=first, peer=earlier[B])
 
     before = profile.read_bytes()
     # The last argument is a per-launch staging filename, not a renderer setting.
@@ -181,10 +168,36 @@ def round_six_clock(d, profile, children, expect_children, owner):
     P['scroll_details'](d, -40)
     monitor(d, B)
     clock_controls(d)
-    push(d, 'reject-duplicate-port', f'Apply to {B}')
-    P['S']['status'](d, 'duplicate-port-message', 'must be unique across monitors')
-    require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before,
-            'duplicate port replaced a renderer or changed the profile')
+
+    def reject_duplicate():
+        push(d, 'reject-duplicate-port', f'Apply to {B}')
+        P['S']['status'](d, 'duplicate-port-message', 'must be unique across monitors')
+        require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before,
+                'duplicate port replaced a renderer or changed the profile')
+
+    if d.args.managed_clock_status:
+        paused = b'PAPERBEAT/1 128.25 64.25 4 0 0 runepaper-test'
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            clock_status('managed-clock-before-peer-apply', '128.25 BPM (transport paused)',
+                         sender=sender, beat=paused)
+            os.kill(first, signal.SIGSTOP)
+            try:
+                clock_status('managed-clock-delayed', 'temporarily unavailable')
+                reject_duplicate()  # This Apply publishes a full report while A is held.
+                clock_status('managed-clock-delayed-after-peer-apply', 'temporarily unavailable')
+                require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before,
+                        'a delayed telemetry reply stopped playback or rewrote the launcher')
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(first, signal.SIGCONT)
+            clock_status('managed-clock-recovered', '128.25 BPM (transport paused)',
+                         sender=sender, beat=paused)
+        require(children() == {A: first, B: earlier[B]} and profile.read_bytes() == before,
+                'same-tempo recovery restarted playback or changed launcher bytes')
+        receipt(d, 'same-tempo clock recovered after peer Apply without replacing either renderer',
+                bpm=128.25, pid=first, peer=earlier[B])
+    else:
+        reject_duplicate()
 
     P['click_scene_widget'](d, 'beat-clock-port-edit', ['41920'])
     P['ctrl_key'](d, 'a')

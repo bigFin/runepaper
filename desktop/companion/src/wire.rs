@@ -704,6 +704,11 @@ impl Renderer {
         self.pending_clock.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_clock_state_for_test(&mut self, state: ClockState) {
+        self.clock_state = state;
+    }
+
     pub fn queue_clock(&mut self) -> io::Result<()> {
         if !self.supports_clock
             || !self.beat_clock.enabled

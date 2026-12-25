@@ -2895,7 +2895,7 @@ impl Controller {
             ..self.status_report(id, text, quiet_event)
         }
     }
-    fn status_report(&self, id: u64, text: String, quiet_event: bool) -> Report {
+    fn status_report(&mut self, id: u64, text: String, quiet_event: bool) -> Report {
         let microphone_prompt = self.microphone_prompt.as_ref().and_then(|(token, c)| {
             let (audio, name) = if let Ok(s) = crate::drop::settings(&c.profile.engine) {
                 (s.audio, "MilkDrop")
@@ -2911,6 +2911,10 @@ impl Controller {
                 format!("{name} on {}", c.profile.selected_output.label()),
             ))
         });
+        let clock_status = self.clock_status();
+        // Full and progress reports also replace the UI's clock status. Compare
+        // the next idle sample to what we reported, not to the last idle sample.
+        self.last_clock_status.clone_from(&clock_status);
         Report {
             save_progress: false,
             save_stop: None,
@@ -2920,7 +2924,7 @@ impl Controller {
                 .or(self.active.shared())
                 .and_then(OwnedRenderer::audio),
             meter_renderer: self.meter_renderer(),
-            clock_status: self.clock_status(),
+            clock_status,
             clock_only: false,
             wallpaper_profile: self.saved.as_ref().map(|saved| saved.profile.clone()),
             wallpaper_v3: self.saved.as_ref().is_some_and(SavedProfile::is_v3),
