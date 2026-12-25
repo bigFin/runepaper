@@ -164,6 +164,7 @@ pub(super) struct PipesDraft {
     wireframe: bool,
     glow: bool,
     audio: AudioMode,
+    audio_app: rune::TextEdit,
     beat_clock: crate::audio_editor::BeatClockDraft,
     seed: rune::TextEdit,
     speed: rune::TextEdit,
@@ -200,11 +201,11 @@ pub(super) struct MonitorDraft {
     audio_editor: crate::audio_editor::Editor,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum MonitorAudio {
     PaperToy(AudioSettings),
-    Drop(AudioMode),
-    Pipes(AudioMode),
+    Drop(AudioMode, Option<String>),
+    Pipes(AudioMode, Option<String>),
 }
 
 pub(super) struct MonitorSubmission {
@@ -229,6 +230,7 @@ impl Default for PipesDraft {
             wireframe: false,
             glow: false,
             audio: Default::default(),
+            audio_app: Default::default(),
             beat_clock: Default::default(),
             seed: Default::default(),
             speed: Default::default(),
@@ -258,6 +260,7 @@ impl PipesDraft {
             glow,
             pulse,
             audio,
+            ref audio_app,
             beat_clock,
         } = profile.engine
         else {
@@ -274,6 +277,7 @@ impl PipesDraft {
             wireframe,
             glow,
             audio,
+            audio_app: rune::TextEdit::new(audio_app.clone().unwrap_or_default()),
             beat_clock: beat_clock.into(),
             seed: field(seed),
             speed: field(speed),
@@ -386,6 +390,9 @@ impl PipesDraft {
                 "Enter a pipe pulse from 0 to 2, or leave it blank.",
             )?,
             audio: if live { self.audio } else { AudioMode::Off },
+            audio_app: live
+                .then(|| crate::audio_app::name(self.audio, &self.audio_app))
+                .flatten(),
             beat_clock,
         })
     }
@@ -429,6 +436,10 @@ pub struct Settings {
     pub(crate) drop_starters: Option<Vec<crate::drop::Starter>>,
     pub(super) mashup_export_pending: bool,
     pub(super) mashup_export_notice: String,
+    pub(super) milk2_export_pending: bool,
+    pub(super) milk2_export_notice: String,
+    pub(super) drop_live_notice: String,
+    pub(super) drop_live_job: Option<u64>,
     pub(crate) drop_draft: DropDraft,
     pub(crate) paperx_renderer: Option<PathBuf>,
     pub(crate) paperx_catalog: Option<Result<Vec<crate::paperx::Hack>, String>>,
@@ -526,6 +537,7 @@ pub struct Settings {
     pub recipe: AudioRecipe,
     pub supports_wallpaper_audio: bool,
     pub audio_preferences: crate::audio_preferences::Store,
+    pub(crate) audio_apps: crate::audio_app::Discovery,
     pub audio_draft: crate::audio_editor::Draft,
     pub(crate) beat_clock: crate::audio_editor::BeatClockDraft,
     pub audio_editor: crate::audio_editor::Editor,
@@ -787,6 +799,8 @@ impl Settings {
                 draft.audio = audio.mode;
                 draft.recipe = audio.recipe;
                 draft.audio_draft = audio.controls.into();
+                draft.audio_draft.audio_app =
+                    rune::TextEdit::new(audio.audio_app.unwrap_or_default());
                 draft.beat_clock = audio.beat_clock.into();
             }
             Engine::Pipes { .. } => {
@@ -914,9 +928,14 @@ impl Settings {
 
     fn confirmed_monitor_audio(&self, key: &str) -> Option<MonitorAudio> {
         match self.confirmed_monitor_engine(key)? {
-            Engine::PaperToy { audio, .. } => Some(MonitorAudio::PaperToy(*audio)),
-            Engine::Drop { settings } => Some(MonitorAudio::Drop(settings.audio)),
-            Engine::Pipes { audio, .. } => Some(MonitorAudio::Pipes(*audio)),
+            Engine::PaperToy { audio, .. } => Some(MonitorAudio::PaperToy(audio.clone())),
+            Engine::Drop { settings } => Some(MonitorAudio::Drop(
+                settings.audio,
+                settings.audio_app.clone(),
+            )),
+            Engine::Pipes {
+                audio, audio_app, ..
+            } => Some(MonitorAudio::Pipes(*audio, audio_app.clone())),
             Engine::PaperX { .. } => None,
         }
     }
@@ -1030,7 +1049,7 @@ impl Settings {
         }
         for (key, (before, submitted)) in submission.audio {
             let after = self.confirmed_monitor_audio(&key);
-            let Some(after) = after.filter(|value| Some(*value) != before) else {
+            let Some(after) = after.filter(|value| Some(value) != before.as_ref()) else {
                 continue;
             };
             if active.as_ref() == Some(&key) {
@@ -1043,20 +1062,27 @@ impl Settings {
                         }
                         if effects == submitted[AudioEdit::Effects as usize] {
                             self.recipe = a.recipe;
+                            let app = std::mem::take(&mut self.audio_draft.audio_app);
                             self.audio_draft = a.controls.into();
+                            self.audio_draft.audio_app = app;
                             self.beat_clock = a.beat_clock.into();
                             self.audio_editor.clear_effects();
                         }
+                        if mode == submitted[AudioEdit::Mode as usize] {
+                            self.audio_draft.audio_app =
+                                rune::TextEdit::new(a.audio_app.unwrap_or_default());
+                        }
                     }
-                    MonitorAudio::Drop(mode)
+                    MonitorAudio::Drop(mode, app)
                         if drop_mode == submitted[AudioEdit::DropMode as usize] =>
                     {
-                        self.drop_draft.set_audio(mode)
+                        self.drop_draft.set_audio_intent(mode, app)
                     }
-                    MonitorAudio::Pipes(mode)
+                    MonitorAudio::Pipes(mode, app)
                         if pipes_mode == submitted[AudioEdit::PipesMode as usize] =>
                     {
-                        self.pipes.audio = mode
+                        self.pipes.audio = mode;
+                        self.pipes.audio_app = rune::TextEdit::new(app.unwrap_or_default());
                     }
                     _ => (),
                 }
@@ -1070,20 +1096,27 @@ impl Settings {
                         }
                         if effects == submitted[AudioEdit::Effects as usize] {
                             draft.recipe = a.recipe;
+                            let app = std::mem::take(&mut draft.audio_draft.audio_app);
                             draft.audio_draft = a.controls.into();
+                            draft.audio_draft.audio_app = app;
                             draft.beat_clock = a.beat_clock.into();
                             draft.audio_editor.clear_effects();
                         }
+                        if mode == submitted[AudioEdit::Mode as usize] {
+                            draft.audio_draft.audio_app =
+                                rune::TextEdit::new(a.audio_app.unwrap_or_default());
+                        }
                     }
-                    MonitorAudio::Drop(mode)
+                    MonitorAudio::Drop(mode, app)
                         if drop_mode == submitted[AudioEdit::DropMode as usize] =>
                     {
-                        draft.drop.set_audio(mode)
+                        draft.drop.set_audio_intent(mode, app)
                     }
-                    MonitorAudio::Pipes(mode)
+                    MonitorAudio::Pipes(mode, app)
                         if pipes_mode == submitted[AudioEdit::PipesMode as usize] =>
                     {
-                        draft.pipes.audio = mode
+                        draft.pipes.audio = mode;
+                        draft.pipes.audio_app = rune::TextEdit::new(app.unwrap_or_default());
                     }
                     _ => (),
                 }
@@ -2051,10 +2084,10 @@ impl Settings {
                         if per_monitor && let Ok(shader) = crate::wire::shader(spec) {
                             global.beat_clock = shader.beat_clock;
                         }
-                        let (audio, recipe, controls) = crate::audio_preferences::resolve(
-                            global,
-                            self.audio_preferences.item(&preferences_path),
-                        );
+                        let item = self.audio_preferences.item(&preferences_path);
+                        let (audio, recipe, controls) =
+                            crate::audio_preferences::resolve(&global, &item);
+                        let audio_app = crate::audio_preferences::resolve_app(&global, &item);
                         if automatic && audio.uses_microphone() {
                             return None;
                         }
@@ -2076,6 +2109,7 @@ impl Settings {
                             controls,
                             global.beat_clock,
                             spec.overrides.clone(),
+                            audio_app,
                             brightness,
                         );
                         (
@@ -2452,6 +2486,10 @@ impl Settings {
         if !r.quiet_event && r.id != self.generation {
             return;
         }
+        if !r.quiet_event && !r.save_progress && self.drop_live_job == Some(r.id) {
+            self.drop_live_job = None;
+            self.drop_live_notice.clone_from(&r.text);
+        }
         let quiet_changed = self.quiet_epoch != r.quiet_epoch;
         if quiet_changed {
             self.community.cancel_apply();
@@ -2663,6 +2701,12 @@ impl Settings {
                     recipe,
                     controls,
                     beat_clock: r.restored_beat_clock.unwrap_or_default(),
+                    audio_app: self
+                        .saved_wallpaper
+                        .as_ref()
+                        .and_then(|p| p.single())
+                        .and_then(|p| p.engine.audio_app())
+                        .map(str::to_owned),
                 });
             }
             if !self.draft_explicit {
@@ -2871,7 +2915,7 @@ impl Settings {
         };
         let effective = self.effective_render(defaults, connector);
         // Save the raw defaults separately from the resolved Apply snapshot.
-        let (audio, recipe, controls, beat_clock) = if self.supports_wallpaper_audio {
+        let (audio, recipe, controls, beat_clock, audio_app) = if self.supports_wallpaper_audio {
             match if self.per_monitor {
                 self.monitor_audio_for_apply(self.selected().map(PathBuf::as_path))
             } else {
@@ -2889,6 +2933,7 @@ impl Settings {
                 AudioRecipe::ShaderOnly,
                 Default::default(),
                 Default::default(),
+                None,
             )
         };
         let wallpaper = Wallpaper { policy, defaults };
@@ -2902,7 +2947,8 @@ impl Settings {
             return;
         }
         self.send_wallpaper(Action::Apply(
-            shader, output, effective, audio, recipe, controls, beat_clock, overrides, brightness,
+            shader, output, effective, audio, recipe, controls, beat_clock, overrides, audio_app,
+            brightness,
         ));
     }
     pub fn ready(&mut self) {
@@ -2962,6 +3008,10 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
     // a focused toggle into a new subtree makes keyboard focus skip the recipes.
     let controls = col().gap(space::S3).child(section_card(k, "Audio Source")
         .child(modes)
+        .children((s.audio == AudioMode::SystemPlayback).then(|| crate::audio_app::picker(
+            s, k, "wallpaper-audio-app", &s.audio_draft.audio_app,
+            |s| &mut s.audio_draft.audio_app, |s| s.mark_audio_edit(AudioEdit::Mode),
+        )))
         .children(s.meter_available().then(|| meter_controls(s, k, Page::Wallpaper)))
         .child(caption(k, "System playback listens to desktop audio. Microphone needs confirmation each time wallpaper starts."))
         .child(crate::audio_editor::beat_clock_row(
@@ -3103,6 +3153,9 @@ impl Settings {
             self.recipe = AudioRecipe::PulseZoom;
         }
         self.audio = mode;
+        if mode != AudioMode::SystemPlayback {
+            self.audio_draft.audio_app = Default::default();
+        }
         if self.recipe != previous_recipe {
             self.audio_edits[AudioEdit::Effects as usize] = self.next_draft_generation();
         }
@@ -4171,6 +4224,9 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                                         s.invalidate_microphone_prompt();
                                         s.pipes.touched = true;
                                         s.pipes.audio = mode;
+                                        if mode != AudioMode::SystemPlayback {
+                                            s.pipes.audio_app = Default::default();
+                                        }
                                     },
                                 )
                                 .key(format!("pipes-audio:{label}")),
@@ -4178,6 +4234,20 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                         },
                     ),
                 )
+                .children((s.pipes.audio == AudioMode::SystemPlayback).then(|| {
+                    crate::audio_app::picker(
+                        s,
+                        k,
+                        "pipes-audio-app",
+                        &s.pipes.audio_app,
+                        |s| &mut s.pipes.audio_app,
+                        |s| {
+                            s.mark_audio_edit(AudioEdit::PipesMode);
+                            s.invalidate_microphone_prompt();
+                            s.pipes.touched = true;
+                        },
+                    )
+                }))
                 .child(caption(
                     "Preview does not use audio devices. Microphone capture requires confirmation.",
                 ))
@@ -6299,6 +6369,7 @@ print('RESTART_QUEUED')
                         camera_speed: papertoy_profile_store::DropNumber::one(),
                         radius: papertoy_profile_store::DropNumber::one(),
                         audio: Default::default(),
+                        audio_app: None,
                         beat_clock: Default::default(),
                     },
                     ..crate::pipes::fixture()
@@ -6682,6 +6753,7 @@ print('RESTART_QUEUED')
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                None,
                 100,
             ));
             let Job(id, _, _) = jobs.recv().unwrap();
@@ -6869,11 +6941,11 @@ print('RESTART_QUEUED')
             time_reactive: Some(true),
             ..Default::default()
         };
-        s.audio_preferences.save_item(&path, item).unwrap();
+        s.audio_preferences.save_item(&path, item.clone()).unwrap();
         s.apply(&mut Tx::default());
         let Job(
             _,
-            Action::Apply(_, _, _, AudioMode::Off, AudioRecipe::ShaderOnly, controls, _, _, _),
+            Action::Apply(_, _, _, AudioMode::Off, AudioRecipe::ShaderOnly, controls, _, _, _, _),
             _,
         ) = jobs.try_recv().unwrap()
         else {
@@ -6900,6 +6972,7 @@ print('RESTART_QUEUED')
         let path = PathBuf::from("/music.glsl");
         let global = Global {
             audio: AudioMode::SystemPlayback,
+            audio_app: None,
             recipe: AudioRecipe::SoftGlow,
             controls: AudioControls {
                 time_reactive: true,
@@ -6943,7 +7016,7 @@ print('RESTART_QUEUED')
         s.apply(&mut Tx::default());
         let Job(
             _,
-            Action::Apply(ShaderSource::Confirmed, _, _, audio, recipe, controls, _, _, _),
+            Action::Apply(ShaderSource::Confirmed, _, _, audio, recipe, controls, _, _, _, _),
             _,
         ) = jobs.try_recv().unwrap()
         else {
@@ -6952,7 +7025,7 @@ print('RESTART_QUEUED')
         assert_eq!((audio, recipe), (global.audio, global.recipe));
         assert_eq!(controls.recipe_strength_percent, 25);
         assert_eq!(controls.time_strength_percent, 50);
-        assert_eq!(Store::load(&dir).global(), Some(global));
+        assert_eq!(Store::load(&dir).global(), Some(global.clone()));
         let mut fresh = Settings {
             supports_wallpaper_audio: true,
             audio_preferences: Store::load(&dir),
@@ -7500,6 +7573,7 @@ print('RESTART_QUEUED')
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             100,
         ));
         assert!(jobs.try_recv().is_err());
@@ -7753,6 +7827,7 @@ print('RESTART_QUEUED')
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             40,
         ));
         assert!(matches!(rx.try_recv(), Ok(Job(1, Action::Apply(..), 0))));
@@ -7796,8 +7871,11 @@ print('RESTART_QUEUED')
                 .or_default()
                 .quality = Quality::Economy;
             s.apply(&mut Tx::default());
-            let Job(_, Action::Apply(_, DisplayTarget::All, global, _, _, _, _, overrides, _), _) =
-                rx.try_recv().unwrap()
+            let Job(
+                _,
+                Action::Apply(_, DisplayTarget::All, global, _, _, _, _, overrides, _, _),
+                _,
+            ) = rx.try_recv().unwrap()
             else {
                 panic!("expected Apply on All Displays")
             };
@@ -7837,7 +7915,7 @@ print('RESTART_QUEUED')
         s.override_drafts.entry("DP-1".into()).or_default().quality = Quality::Economy;
         s.override_drafts.entry("DP-2".into()).or_default();
         s.apply(&mut Tx::default());
-        let Job(_, Action::Apply(_, _, effective, _, _, _, _, overrides, _), _) =
+        let Job(_, Action::Apply(_, _, effective, _, _, _, _, overrides, _, _), _) =
             rx.try_recv().unwrap()
         else {
             panic!("expected Apply")
@@ -8059,12 +8137,13 @@ print('RESTART_QUEUED')
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             100,
         ));
         s.draft = Some("/second".into());
         s.send(Action::Retry);
         assert!(
-            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,_,_,100),0)) if p==std::path::Path::new("/first"))
+            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,_,_,_,100),0)) if p==std::path::Path::new("/first"))
         );
         assert!(rx.try_recv().is_err());
         s.report(Report {

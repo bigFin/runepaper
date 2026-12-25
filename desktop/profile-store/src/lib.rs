@@ -536,7 +536,33 @@ pub fn valid_output(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 
+pub fn validate_audio_app(mode: AudioMode, app: Option<&str>) -> Result<(), &'static str> {
+    if let Some(name) = app {
+        if mode != AudioMode::SystemPlayback {
+            return Err("An audio app requires System playback capture.");
+        }
+        if name.len() > 128
+            || name.trim().is_empty()
+            || name.bytes().any(|b| b.is_ascii_control())
+            || name.starts_with(char::is_control)
+            || name.ends_with(char::is_control)
+        {
+            return Err("Enter an app name of 1 to 128 UTF-8 bytes without control characters.");
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
+    pub fn audio_app(&self) -> Option<&str> {
+        match self {
+            Self::PaperToy { audio, .. } => audio.audio_app.as_deref(),
+            Self::Pipes { audio_app, .. } => audio_app.as_deref(),
+            Self::Drop { settings } => settings.audio_app.as_deref(),
+            Self::PaperX { .. } => None,
+        }
+    }
+
     pub fn uses_audio(&self) -> bool {
         self.audio_mode() != AudioMode::Off
     }
@@ -554,6 +580,7 @@ impl Engine {
             Self::PaperToy { audio, .. } => {
                 if audio.beat_clock.enabled {
                     audio.mode = AudioMode::Off;
+                    audio.audio_app = None;
                     audio.controls.bind_audio_channel0 = false;
                 } else {
                     *audio = AudioSettings {
@@ -562,8 +589,19 @@ impl Engine {
                     };
                 }
             }
-            Self::Drop { settings } => settings.audio = AudioMode::Off,
-            Self::Pipes { audio, .. } => *audio = AudioMode::Off,
+            Self::Drop { settings } => {
+                settings.audio = AudioMode::Off;
+                settings.audio_app = None;
+                if !settings.beat_clock.enabled {
+                    settings.hardcut = DropHardcut::Off;
+                }
+            }
+            Self::Pipes {
+                audio, audio_app, ..
+            } => {
+                *audio = AudioMode::Off;
+                *audio_app = None;
+            }
             Self::PaperX { .. } => (),
         }
     }
@@ -746,6 +784,8 @@ pub enum Engine {
         pulse: DropNumber,
         #[serde(default, skip_serializing_if = "AudioMode::is_off")]
         audio: AudioMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_app: Option<String>,
         #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
         beat_clock: BeatClockSettings,
     },
@@ -804,10 +844,12 @@ impl BundleRef {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSettings {
     pub mode: AudioMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_app: Option<String>,
     pub recipe: AudioRecipe,
     pub controls: AudioControls,
     #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
@@ -924,6 +966,7 @@ impl From<ProfileV1> for ConfirmedProfile {
                 brightness: p.brightness,
                 audio: AudioSettings {
                     mode: p.audio,
+                    audio_app: None,
                     recipe: p.recipe,
                     controls: p.audio_controls,
                     beat_clock: BeatClockSettings::default(),
@@ -945,7 +988,7 @@ pub struct LegacyGlsl<'a> {
 impl ConfirmedProfile {
     pub fn legacy_glsl(&self) -> Option<LegacyGlsl<'_>> {
         if let Engine::PaperToy { audio, .. } = &self.engine
-            && !audio.beat_clock.is_default()
+            && (!audio.beat_clock.is_default() || audio.audio_app.is_some())
         {
             return None;
         }
@@ -1030,9 +1073,11 @@ impl ConfirmedProfile {
                 radius,
                 pulse,
                 audio,
+                audio_app,
                 beat_clock,
                 ..
             } => {
+                validate_audio_app(*audio, audio_app.as_deref())?;
                 beat_clock.validate()?;
                 if *audio == AudioMode::SystemAndMicrophone {
                     return Err("3D Pipes supports one audio source at a time.");
@@ -1065,6 +1110,7 @@ impl ConfirmedProfile {
                 audio,
             } => {
                 validate_brightness(*brightness)?;
+                validate_audio_app(audio.mode, audio.audio_app.as_deref())?;
                 audio.controls.validate_with_beat_clock(
                     audio.mode,
                     audio.recipe,

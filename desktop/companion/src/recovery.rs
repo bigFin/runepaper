@@ -285,6 +285,9 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 vignette,
                 chromatic,
                 beat_clock,
+                audio_app: _,
+                hardcut: _,
+                speed: _,
             } = settings;
             h.update(&[2]);
             match preset {
@@ -293,6 +296,10 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
                 }
                 DropPreset::File { path } => {
                     h.update(&[1]);
+                    text(&mut h, path);
+                }
+                DropPreset::Milk2 { path, .. } => {
+                    h.update(&[5]);
                     text(&mut h, path);
                 }
                 DropPreset::Directory { path } => {
@@ -385,6 +392,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             glow,
             pulse,
             audio,
+            audio_app: _,
             beat_clock,
         } => {
             h.update(&[
@@ -483,6 +491,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
         audio:
             AudioSettings {
                 mode: audio,
+                audio_app: _,
                 recipe,
                 controls,
                 beat_clock,
@@ -535,6 +544,30 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             h.update(b"papertoy-beat-clock\0");
             h.update(&[beat_clock.enabled as u8]);
             h.update(&beat_clock.port.to_le_bytes());
+        }
+    }
+    if let Some(app) = engine.audio_app() {
+        h.update(b"audio app\0");
+        text(&mut h, app);
+    }
+    if let Engine::Drop { settings } = engine {
+        if let papertoy_profile_store::DropPreset::Milk2 {
+            override_blend,
+            override_weight,
+            ..
+        } = settings.preset
+            && (override_blend || override_weight)
+        {
+            h.update(b"drop milk2 overrides\0");
+            h.update(&[u8::from(override_blend), u8::from(override_weight)]);
+        }
+        if !settings.hardcut.is_off() {
+            h.update(b"drop hardcut\0");
+            text(&mut h, settings.hardcut.as_str());
+        }
+        if settings.speed != 1.0 {
+            h.update(b"drop speed\0");
+            h.update(&settings.speed.to_le_bytes());
         }
     }
     h.finalize()
@@ -595,6 +628,7 @@ mod tests {
                     mode,
                     recipe: AudioRecipe::SoftGlow,
                     controls: Default::default(),
+                    audio_app: None,
                     beat_clock: Default::default(),
                 },
             },
@@ -627,6 +661,7 @@ mod tests {
                 camera_speed: store::DropNumber::one(),
                 radius: store::DropNumber::one(),
                 audio: Default::default(),
+                audio_app: None,
                 beat_clock: Default::default(),
             },
             ..bundle.clone()
@@ -637,6 +672,60 @@ mod tests {
             glsl(AudioMode::SystemAndMicrophone),
             pipes,
         ]
+    }
+
+    #[test]
+    fn round8_identity_extends_each_engine_and_rejects_cross_intent_recovery() {
+        use store::{DropHardcut, DropPreset};
+        let mut seen = std::collections::BTreeSet::new();
+        for mut p in [
+            glsl(AudioMode::SystemPlayback),
+            crate::pipes::fixture(),
+            crate::drop::fixture(),
+        ] {
+            match &mut p.engine {
+                Engine::Drop { settings } => settings.audio = AudioMode::SystemPlayback,
+                Engine::Pipes { audio, .. } => *audio = AudioMode::SystemPlayback,
+                _ => (),
+            }
+            let original = p.clone();
+            assert!(seen.insert(identity(9, &p).to_string()));
+            for name in ["One Player", "A different player"] {
+                let value = Some(name.to_owned());
+                match &mut p.engine {
+                    Engine::PaperToy { audio, .. } => audio.audio_app = value,
+                    Engine::Pipes { audio_app, .. } => *audio_app = value,
+                    Engine::Drop { settings } => settings.audio_app = value,
+                    _ => unreachable!(),
+                }
+                p.validate().unwrap();
+                assert!(seen.insert(identity(9, &p).to_string()));
+                assert_ne!(identity(9, &p), identity(9, &original));
+            }
+            if let Engine::Drop { .. } = p.engine {
+                let edit = |apply: fn(&mut store::DropSettings)| {
+                    let mut next = p.clone();
+                    let Engine::Drop { settings } = &mut next.engine else {
+                        unreachable!()
+                    };
+                    apply(settings);
+                    next.validate().unwrap();
+                    identity(9, &next).to_string()
+                };
+                assert!(seen.insert(edit(|s| s.speed = 0.25)));
+                assert!(seen.insert(edit(|s| s.hardcut = DropHardcut::Soft)));
+                assert!(seen.insert(edit(|s| s.preset = DropPreset::Milk2 {
+                    path: "/pair.milk2".into(),
+                    override_blend: false,
+                    override_weight: false,
+                })));
+                assert!(seen.insert(edit(|s| s.preset = DropPreset::Milk2 {
+                    path: "/pair.milk2".into(),
+                    override_blend: true,
+                    override_weight: false,
+                })));
+            }
+        }
     }
     #[test]
     fn round_two_fields_extend_recovery_identity_without_changing_default_bytes() {
@@ -1090,6 +1179,7 @@ mod tests {
                 camera_speed: store::DropNumber::one(),
                 radius: store::DropNumber::one(),
                 audio: Default::default(),
+                audio_app: None,
                 beat_clock: Default::default(),
             };
             p.validate().unwrap();

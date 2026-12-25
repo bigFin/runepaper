@@ -272,13 +272,17 @@ impl Controller {
                     .map(|(_, a)| &mut a.engine)
                     .ok_or("No other monitor owns audio.")?;
                 let audio = match owner {
-                    Engine::PaperToy { audio, .. } => *audio,
+                    Engine::PaperToy { audio, .. } => audio.clone(),
                     Engine::Drop { settings } => store::AudioSettings {
                         mode: settings.audio,
+                        audio_app: settings.audio_app.clone(),
                         ..Default::default()
                     },
-                    Engine::Pipes { audio, .. } => store::AudioSettings {
+                    Engine::Pipes {
+                        audio, audio_app, ..
+                    } => store::AudioSettings {
                         mode: *audio,
+                        audio_app: audio_app.clone(),
                         ..Default::default()
                     },
                     Engine::PaperX { .. } => unreachable!("paperx has no audio"),
@@ -301,8 +305,18 @@ impl Controller {
                             target.controls.bind_audio_channel0 = false;
                         }
                     }
-                    Engine::Drop { settings } => settings.audio = audio.mode,
-                    Engine::Pipes { audio: target, .. } => *target = audio.mode,
+                    Engine::Drop { settings } => {
+                        settings.audio = audio.mode;
+                        settings.audio_app = audio.audio_app;
+                    }
+                    Engine::Pipes {
+                        audio: target,
+                        audio_app,
+                        ..
+                    } => {
+                        *target = audio.mode;
+                        *audio_app = audio.audio_app;
+                    }
                     Engine::PaperX { .. } => {
                         return Err("XScreenSaver does not capture audio.".into());
                     }
@@ -637,8 +651,15 @@ impl Controller {
                 .find(|(name, _)| *name == key)
                 .map(|(_, slot)| slot);
             let launch = assignment.launch(key);
-            let identical = slot.is_some_and(|s| s.applied == launch);
-            if identical && !c.scene {
+            // Explicit Apply, Recall and Resume restore confirmed intent.
+            // Automatic fallback only recovers missing playback; it leaves
+            // an otherwise unchanged running slot alone.
+            let can_keep = slot.is_some_and(|s| {
+                s.applied == launch
+                    && (change.authorized_only
+                        || !matches!(&s.renderer, OwnedRenderer::Drop(r) if r.is_transient()))
+            });
+            if can_keep && !c.scene {
                 requested.insert(key.clone());
                 continue;
             }
@@ -673,7 +694,7 @@ impl Controller {
                 // the identical stream is already running on this output.
                 microphone = Some(launch.clone());
             }
-            if identical {
+            if can_keep {
                 requested.insert(key.clone());
                 continue;
             }

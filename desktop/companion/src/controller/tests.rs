@@ -47,6 +47,7 @@ fn audio_apply(root: &Path, mode: AudioMode, brightness: u8) -> Action {
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         brightness,
     )
 }
@@ -121,6 +122,7 @@ fn monitor_apply(
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         brightness,
     )))
 }
@@ -150,7 +152,7 @@ fn unrelated_monitor_report_does_not_mask_same_clock_relock() {
     else {
         unreachable!()
     };
-    let Action::Apply(_, _, _, _, _, _, beat_clock, _, _) = clock_apply.as_mut() else {
+    let Action::Apply(_, _, _, _, _, _, beat_clock, _, _, _) = clock_apply.as_mut() else {
         unreachable!()
     };
     beat_clock.enabled = true;
@@ -303,6 +305,7 @@ fn round_six_clock_port_conflict_does_not_start_or_replace_a_monitor() {
                 port,
             },
             Default::default(),
+            None,
             100,
         )))
     };
@@ -2313,6 +2316,7 @@ fn bundle_apply(root: &Path, mode: AudioMode) -> Action {
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         100,
     )
 }
@@ -2584,6 +2588,7 @@ fn negotiated_trials_reuse_microphone_and_only_confirm_finalized_settings() {
                 },
                 Default::default(),
                 Default::default(),
+                None,
                 brightness,
             )
         };
@@ -2865,6 +2870,7 @@ fn glsl_channel0_override_cannot_change_bundle_playback_or_confirmation() {
             },
             Default::default(),
             Default::default(),
+            None,
             100,
         )
     };
@@ -2881,7 +2887,7 @@ fn glsl_channel0_override_cannot_change_bundle_playback_or_confirmation() {
             .unwrap();
         assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
         let saved = store::load(&c.dir).unwrap().unwrap();
-        let store::Engine::PaperToy { audio, .. } = saved.profile.single().unwrap().engine else {
+        let store::Engine::PaperToy { audio, .. } = &saved.profile.single().unwrap().engine else {
             panic!("expected confirmed PaperToy bundle");
         };
         assert_eq!(audio.mode, AudioMode::SystemPlayback);
@@ -2907,6 +2913,7 @@ fn bundle_apply_switch_trial_offline_retry_and_corruption() {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             100,
         )
     };
@@ -3041,6 +3048,7 @@ fn imported_bytes_are_checked_once_then_restore_and_retry_are_offline() {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             100,
         )
     };
@@ -3089,6 +3097,7 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
     let mut prefs = Store::load(&c.dir);
     let global = Global {
         audio: AudioMode::SystemPlayback,
+        audio_app: None,
         recipe: AudioRecipe::SoftGlow,
         controls: AudioControls {
             time_reactive: true,
@@ -3097,7 +3106,7 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
         },
         beat_clock: Default::default(),
     };
-    prefs.save_global(global).unwrap();
+    prefs.save_global(global.clone()).unwrap();
     let mut item = Override {
         visual_strength_percent: Some(205),
         recipe_strength_percent: Some(44),
@@ -3107,8 +3116,8 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
     let mut pid = String::new();
     for (id, glow) in [(2, 44), (3, 45)] {
         item.recipe_strength_percent = Some(glow);
-        prefs.save_item(&path, item).unwrap();
-        let (mode, recipe, controls) = resolve(global, prefs.item(&path));
+        prefs.save_item(&path, item.clone()).unwrap();
+        let (mode, recipe, controls) = resolve(&global, &prefs.item(&path));
         c.work(Job(
             id,
             Action::Apply(
@@ -3120,6 +3129,7 @@ fn resolved_audio_survives_preference_changes_restart_restore_and_retry() {
                 controls,
                 Default::default(),
                 Default::default(),
+                None,
                 100,
             ),
             0,
@@ -3959,6 +3969,7 @@ fn quiet_restart_loads_draft_and_clears_parked_retry_instead_of_replaying_it() {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             100,
         )
     };
@@ -4221,6 +4232,7 @@ fn peer_library_apply_must_not_spawn_while_shared_profile_writer_is_unsettled() 
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             store::FULL_BRIGHTNESS,
         )
     };
@@ -4347,6 +4359,7 @@ fn gate_precedes_apply_validation_and_restore_but_not_draft_reads() {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             store::FULL_BRIGHTNESS,
         )
     };
@@ -4419,8 +4432,8 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 } else {
                     old.profile.legacy_glsl().unwrap().brightness
                 },
-                audio: match old.profile.single().unwrap().engine {
-                    store::Engine::PaperToy { audio, .. } => audio,
+                audio: match &old.profile.single().unwrap().engine {
+                    store::Engine::PaperToy { audio, .. } => audio.clone(),
                     _ => panic!(),
                 },
             },
@@ -4486,6 +4499,7 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                 old.profile.legacy_glsl().unwrap().audio_controls,
                 Default::default(),
                 old.profile.single().unwrap().overrides.clone(),
+                None,
                 candidate.profile.legacy_glsl().unwrap().brightness,
             ),
             restored.quiet_epoch,
@@ -4597,6 +4611,7 @@ fn interrupted_save(replace: bool, fail_save: bool, interrupt: SaveInterrupt) {
                     old.profile.legacy_glsl().unwrap().audio_controls,
                     Default::default(),
                     old.profile.single().unwrap().overrides.clone(),
+                    None,
                     candidate.profile.legacy_glsl().unwrap().brightness,
                 ),
                 restored.quiet_epoch,
@@ -4710,6 +4725,7 @@ fn missing_finalize_reply_leaves_one_save_and_requires_explicit_retry() {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                None,
                 store::FULL_BRIGHTNESS,
             ),
             0,
@@ -4809,6 +4825,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         100,
     );
     assert!(
@@ -4867,6 +4884,7 @@ fn uncertain_save_does_not_adopt_an_unrelated_record_at_the_candidate_revision()
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         100,
     );
     assert!(fresh.work(Job(9, apply, 0)).unwrap().contains("revision 8"));
@@ -4988,6 +5006,7 @@ fn witness_conflict_reaps_own_audio_renderer_on_restore_and_apply() {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                None,
                 100,
             )
         };
@@ -5026,6 +5045,7 @@ fn witness_conflict_discards_a_parked_apply_before_reinspection() {
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         100,
     );
     c.work(Job(2, apply, 0)).unwrap();
@@ -5119,6 +5139,7 @@ fn unreadable_recovery_witness_fails_closed_before_restore_or_apply() {
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         100,
     );
     assert!(
@@ -5589,6 +5610,7 @@ fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         27,
     );
     assert!(c.work(Job(4, apply, 0)).unwrap().contains("revision 8"));
@@ -5631,6 +5653,7 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             brightness,
         )
     };
@@ -5750,6 +5773,7 @@ fn parked_apply_retry_checks_the_whole_prior_record_before_launch() {
         Default::default(),
         Default::default(),
         Default::default(),
+        None,
         store::FULL_BRIGHTNESS,
     );
     assert!(c.work(Job(2, apply, 0)).unwrap().contains("Waiting"));
@@ -5841,6 +5865,7 @@ fn same_revision_save_conflict_does_not_adopt_the_winner() {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                None,
                 brightness,
             )
         };
@@ -5935,6 +5960,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                None,
                 store::FULL_BRIGHTNESS,
             ),
             0,
@@ -6072,6 +6098,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             store::FULL_BRIGHTNESS,
         ),
         0,
@@ -6452,6 +6479,279 @@ fn drop_fixture(root: &Path) -> Controller {
 
 fn drop_pid(root: &Path) -> PathBuf {
     Path::new("/proc").join(fs::read_to_string(root.join("drop-pid")).unwrap())
+}
+
+#[test]
+fn round8_transient_drop_actions_reach_only_the_active_slot_and_never_save() {
+    use crate::drop::LiveAction;
+    for monitor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let mut p = crate::drop::fixture();
+        let target = monitor.then(|| "DP-1".to_owned());
+        let action = if let Some(key) = &target {
+            p.selected_output = DisplayTarget::Named(key.clone());
+            Action::PerMonitor(Box::new(Action::ApplyDrop(p.clone())))
+        } else {
+            Action::ApplyDrop(p.clone())
+        };
+        c.work(Job(1, action, 0)).unwrap();
+        let path = c.dir.join(store::PROFILE_FILENAME);
+        let raw = fs::read(&path).unwrap();
+        assert!(
+            c.work(Job(
+                2,
+                Action::DropLive(Some("DP-2".into()), LiveAction::Remash(42)),
+                0
+            ))
+            .unwrap_err()
+            .contains("No running")
+        );
+        let pid = drop_pid(root);
+        for (id, action) in [
+            (3, LiveAction::RandomizeColor(12)),
+            (4, LiveAction::UndoColor),
+            (5, LiveAction::Remash(9)),
+            (6, LiveAction::UndoPreset),
+        ] {
+            assert!(
+                c.work(Job(id, Action::DropLive(target.clone(), action), 0))
+                    .unwrap()
+                    .contains("unchanged")
+            );
+        }
+        assert_eq!(drop_pid(root), pid);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        c.work(Job(7, Action::Pause, 0)).unwrap();
+        assert!(!pid.exists());
+    }
+}
+
+fn round8_apply_monitor_drop(profile: &ConfirmedProfile) -> Action {
+    Action::PerMonitor(Box::new(Action::ApplyDrop(profile.clone())))
+}
+
+fn round8_monitor_drop(mode: AudioMode) -> ConfirmedProfile {
+    let mut profile = crate::drop::fixture();
+    profile.selected_output = DisplayTarget::Named("DP-1".into());
+    let store::Engine::Drop { settings } = &mut profile.engine else {
+        unreachable!()
+    };
+    settings.audio = mode;
+    settings.preset = store::DropPreset::Mashup { seed: 3, dir: None };
+    profile
+}
+
+fn round8_assert_drop_replaced(root: &Path, old: &Path) {
+    let new = drop_pid(root);
+    assert_ne!(
+        new, old,
+        "confirmed intent must replace the transient renderer"
+    );
+    assert!(!old.exists() && new.exists());
+    let args = fs::read_to_string(root.join("drop-args")).unwrap();
+    assert!(args.contains("--mashup-seed\n3\n"), "{args}");
+}
+
+#[test]
+fn round8_unchanged_monitor_apply_replaces_transient_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.drop_renderer = Some(crate::drop::mock_binary(root));
+    let profile = round8_monitor_drop(AudioMode::Off);
+    c.work(Job(1, round8_apply_monitor_drop(&profile), 0))
+        .unwrap();
+    let old = drop_pid(root);
+    let saved = c.saved.as_ref().unwrap().profile.clone();
+    c.work(Job(
+        2,
+        Action::DropLive(
+            Some("DP-1".into()),
+            crate::drop::LiveAction::RandomizeColor(42),
+        ),
+        0,
+    ))
+    .unwrap();
+    assert_eq!(drop_pid(root), old);
+    assert!(
+        fs::read_to_string(root.join("drop-control"))
+            .unwrap()
+            .contains("COLOR_ROLL 1 42\n")
+    );
+    c.work(Job(3, round8_apply_monitor_drop(&profile), 0))
+        .unwrap();
+    round8_assert_drop_replaced(root, &old);
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, saved);
+}
+
+#[test]
+fn round8_unchanged_monitor_scene_replaces_transient_drop_but_keeps_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.drop_renderer = Some(crate::drop::mock_binary(root));
+    let profile = round8_monitor_drop(AudioMode::Off);
+    c.work(Job(1, round8_apply_monitor_drop(&profile), 0))
+        .unwrap();
+    c.work(Job(
+        2,
+        monitor_apply(root, "DP-2", "peer", AudioMode::Off, 100, None),
+        0,
+    ))
+    .unwrap();
+    let old = drop_pid(root);
+    let peer = monitor_pid(root, "DP-2");
+    let scene = c.saved.as_ref().unwrap().profile.clone();
+    c.work(Job(
+        3,
+        Action::DropLive(Some("DP-1".into()), crate::drop::LiveAction::Remash(42)),
+        0,
+    ))
+    .unwrap();
+    assert_eq!(drop_pid(root), old);
+    assert!(
+        fs::read_to_string(root.join("drop-control"))
+            .unwrap()
+            .contains("MASHUP 1 42\n")
+    );
+    c.work(Job(4, Action::ApplyScene(scene.clone()), 0))
+        .unwrap();
+    round8_assert_drop_replaced(root, &old);
+    assert!(peer.exists());
+    assert_eq!(monitor_pid(root, "DP-2"), peer);
+    assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, scene);
+}
+
+#[test]
+fn round8_transient_monitor_drop_requires_fresh_microphone_consent() {
+    for recall in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = multi_fixture(root);
+        c.drop_renderer = Some(crate::drop::mock_binary(root));
+        let profile = round8_monitor_drop(AudioMode::Microphone);
+        assert!(
+            c.work(Job(1, round8_apply_monitor_drop(&profile), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        let old = drop_pid(root);
+        let scene = c.saved.as_ref().unwrap().profile.clone();
+        let apply = || {
+            if recall {
+                Action::ApplyScene(scene.clone())
+            } else {
+                round8_apply_monitor_drop(&profile)
+            }
+        };
+        let path = c.dir.join(store::PROFILE_FILENAME);
+        let raw = fs::read(&path).unwrap();
+        c.work(Job(
+            3,
+            Action::DropLive(Some("DP-1".into()), crate::drop::LiveAction::Remash(42)),
+            0,
+        ))
+        .unwrap();
+        assert!(
+            c.work(Job(4, apply(), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        c.work(Job(5, Action::CancelMicrophone, 0)).unwrap();
+        assert!(
+            c.work(Job(6, Action::ConfirmMicrophone(4), 0))
+                .unwrap_err()
+                .contains("expired")
+        );
+        assert!(
+            c.work(Job(7, apply(), 0))
+                .unwrap_err()
+                .contains("confirm microphone")
+        );
+        assert!(old.exists() && drop_pid(root) == old);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        c.work(Job(8, Action::ConfirmMicrophone(7), 0)).unwrap();
+        round8_assert_drop_replaced(root, &old);
+        assert_eq!(store::load(&c.dir).unwrap().unwrap().profile, scene);
+        assert!(
+            fs::read_to_string(root.join("drop-args"))
+                .unwrap()
+                .contains("--audio\n--audio-source\nmic\n")
+        );
+        assert!(
+            c.work(Job(9, Action::ConfirmMicrophone(7), 0))
+                .unwrap_err()
+                .contains("expired")
+        );
+    }
+}
+
+#[test]
+fn round8_monitor_resume_restores_transient_drop_but_automatic_recovery_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = multi_fixture(root);
+    c.drop_renderer = Some(crate::drop::mock_binary(root));
+    let profile = round8_monitor_drop(AudioMode::Off);
+    c.work(Job(1, round8_apply_monitor_drop(&profile), 0))
+        .unwrap();
+    let old = drop_pid(root);
+    let path = c.dir.join(store::PROFILE_FILENAME);
+    let raw = fs::read(&path).unwrap();
+    c.work(Job(
+        2,
+        Action::DropLive(Some("DP-1".into()), crate::drop::LiveAction::Remash(42)),
+        0,
+    ))
+    .unwrap();
+    let gate = c.playback_gate().unwrap();
+    c.restore_previous(&gate, 3, &mut |_| {}).unwrap();
+    drop(gate);
+    assert!(old.exists() && drop_pid(root) == old);
+    c.work(Job(4, Action::Resume, 0)).unwrap();
+    round8_assert_drop_replaced(root, &old);
+    assert_eq!(fs::read(&path).unwrap(), raw);
+}
+
+#[test]
+fn round8_papertoy_replaces_stream_when_app_is_set_changed_or_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = quiet_fixture(root);
+    let mut previous = String::new();
+    for (id, app) in [None, Some("First Player"), Some("Second Player"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut action = audio_apply(root, AudioMode::SystemPlayback, 100);
+        let Action::Apply(_, _, _, _, _, _, _, _, ref mut audio_app, _) = action else {
+            unreachable!()
+        };
+        *audio_app = app.map(str::to_owned);
+        c.work(Job(id as u64 + 1, action, 0)).unwrap();
+        let pid = fs::read_to_string(root.join("pid")).unwrap();
+        assert_ne!(previous, pid);
+        previous = pid;
+        let saved = store::load(&c.dir).unwrap().unwrap();
+        assert_eq!(saved.profile.single().unwrap().engine.audio_app(), app);
+        let flags = wire::launch_args(saved.profile.single().unwrap()).unwrap();
+        if let Some(app) = app {
+            assert!(flags.windows(5).any(|flags| flags
+                == [
+                    "--audio-reactive",
+                    "--audio-capture",
+                    "desktop",
+                    "--audio-app",
+                    app
+                ]));
+        } else {
+            assert!(!flags.contains(&"--audio-app".into()));
+        }
+    }
 }
 
 #[test]

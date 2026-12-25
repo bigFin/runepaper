@@ -345,6 +345,7 @@ pub struct Renderer {
     pub render: RenderPreferences,
     pub overrides: papertoy_profile_store::OutputOverrides,
     pub audio: AudioMode,
+    pub audio_app: Option<String>,
     pub recipe: papertoy_profile_store::AudioRecipe,
     pub audio_controls: papertoy_profile_store::AudioControls,
     pub beat_clock: papertoy_profile_store::BeatClockSettings,
@@ -370,6 +371,7 @@ pub(super) fn read_snapshot(dir: &Path, snapshot: &store::BundleRef) -> Result<V
 }
 pub(super) const UNSUPPORTED: &str = "Expected a PaperToy shader or bundle.";
 pub(super) struct Shader<'a> {
+    pub audio_app: Option<&'a str>,
     pub content: &'a PaperToyContent,
     pub shader_path: &'a str,
     pub audio: AudioMode,
@@ -419,6 +421,7 @@ pub(super) fn shader(profile: &ConfirmedProfile) -> Result<Shader<'_>, &'static 
         content,
         shader_path,
         audio: audio.mode,
+        audio_app: audio.audio_app.as_deref(),
         recipe: audio.recipe,
         audio_controls,
         beat_clock: audio.beat_clock,
@@ -429,9 +432,19 @@ pub(super) fn shader(profile: &ConfirmedProfile) -> Result<Shader<'_>, &'static 
 pub(super) fn launch_args(source: &ConfirmedProfile) -> io::Result<Vec<String>> {
     let shader = shader(source).map_err(io::Error::other)?;
     let mut args = managed_args(&source.selected_output, source.render, &source.overrides)?;
+    store::validate_audio_app(shader.audio, shader.audio_app).map_err(io::Error::other)?;
     let audio: &[&str] = match shader.audio {
         AudioMode::Off => &["--no-audio"],
-        AudioMode::SystemPlayback => &["--audio-reactive"],
+        AudioMode::SystemPlayback => match shader.audio_app {
+            Some(name) => &[
+                "--audio-reactive",
+                "--audio-capture",
+                "desktop",
+                "--audio-app",
+                name,
+            ],
+            None => &["--audio-reactive"],
+        },
         AudioMode::Microphone => &["--audio-reactive", "--audio-capture", "source"],
         AudioMode::SystemAndMicrophone => &["--audio-reactive", "--audio-capture", "both"],
     };
@@ -619,6 +632,9 @@ impl Renderer {
     ) -> io::Result<(Self, u8)> {
         let shader = shader(source).map_err(io::Error::other)?;
         let mut cmd = Command::new(bin);
+        if shader.audio_app.is_some() {
+            crate::native::clear_pipewire_overrides(&mut cmd);
+        }
         cmd.args(args);
         if let Some(feed) = feed {
             quiet_current()?;
@@ -688,6 +704,7 @@ impl Renderer {
             render: source.render,
             overrides: source.overrides.clone(),
             audio: shader.audio,
+            audio_app: shader.audio_app.map(str::to_owned),
             recipe: shader.recipe,
             audio_controls: shader.audio_controls,
             beat_clock: shader.beat_clock,
@@ -1840,6 +1857,7 @@ while h := sys.stdin.buffer.read(16):
                             };
                             *audio = AudioSettings {
                                 mode,
+                                audio_app: None,
                                 recipe,
                                 controls: AudioControls {
                                     recipe_strength_percent: 70,
@@ -1898,6 +1916,7 @@ while h := sys.stdin.buffer.read(16):
                 brightness: 100,
                 audio: papertoy_profile_store::AudioSettings {
                     mode: AudioMode::Off,
+                    audio_app: None,
                     recipe: AudioRecipe::SoftGlow,
                     controls: AudioControls {
                         time_reactive: true,

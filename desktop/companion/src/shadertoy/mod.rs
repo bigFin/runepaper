@@ -667,7 +667,7 @@ mod tests {
             audio,
             ..Default::default()
         };
-        audio_preferences.save_global(global).unwrap();
+        audio_preferences.save_global(global.clone()).unwrap();
         let (tx, requests) = sync_channel(1);
         let (worker, jobs) = sync_channel(1);
         let mut s = Settings {
@@ -682,7 +682,7 @@ mod tests {
             output: Some(papertoy_profile_store::DisplayTarget::All),
             ..Default::default()
         };
-        s.load_audio(global);
+        s.load_audio(global.clone());
         s.switch_workspace(Workspace::Shadertoy);
         let card = compat::parse(
             json!({

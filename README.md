@@ -178,6 +178,22 @@ switches while the external transport is locked and playing. You can still use
 **Preset duration** for the previous behavior or with an older binary.
 Explicit cycling applies to wallpaper only, not previews or exports.
 
+PaperDrop `f05ce3c` adds **Double preset (.milk2)**. A file supplies both
+decks and their blend unless you override it, and can be used in previews,
+video exports and Saved Scenes. **Export .milk2** saves a dual-deck selection
+or another copy of an imported pair in the profile's `double-presets` folder
+without overwriting files. Set **Speed** from 0.25 to 3, or use **Hardcut** on
+a running playlist with audio or a beat clock. **Randomize Color**, **Undo
+Color**, **Remash**, and **Undo Preset** change the running wallpaper only.
+Apply or restart to return to saved settings; these buttons do not change Scenes.
+
+When **System playback** is selected in PaperToy, 3D Pipes, or MilkDrop,
+enter a playback app name or choose **Discover live apps**. Discovery needs
+`pw-dump` on `PATH`; manual entry works without the discovery tool. Leave the
+name blank to capture system playback as before. A selected app that is not
+playing stays silent. Previews and video exports never capture live app audio,
+and discovery does not ask for microphone consent.
+
 ## Optional XScreenSaver wallpapers
 
 Install [paperx](https://github.com/bigFin/paperx) on `PATH`, or set

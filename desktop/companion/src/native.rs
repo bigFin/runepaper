@@ -195,10 +195,20 @@ impl std::fmt::Display for ControlRejected {
 impl std::error::Error for ControlRejected {}
 
 pub(crate) fn is_unknown_command(error: &io::Error) -> bool {
+    rejection_reason(error) == Some("UnknownCommand")
+}
+
+pub(crate) fn rejection_reason(error: &io::Error) -> Option<&str> {
     error
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<ControlRejected>())
-        .is_some_and(|rejected| rejected.reason == "UnknownCommand")
+        .map(|rejected| rejected.reason.as_str())
+}
+
+pub(crate) fn clear_pipewire_overrides(cmd: &mut Command) {
+    for name in ["PIPEWIRE_NODE", "PIPEWIRE_PROPS", "PIPEWIRE_AUTOCONNECT"] {
+        cmd.env_remove(name);
+    }
 }
 
 pub struct NativeRenderer {
@@ -287,6 +297,9 @@ impl NativeRenderer {
         crate::validator::nonblocking(&status)?;
         let fd = writer.as_raw_fd();
         let mut cmd = Command::new(bin);
+        if args.iter().any(|arg| arg == "--audio-app") {
+            clear_pipewire_overrides(&mut cmd);
+        }
         cmd.args(args).arg("--status-fd").arg(fd.to_string());
         // SAFETY: only the child clears CLOEXEC on our pinned write end.
         unsafe {

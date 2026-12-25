@@ -106,22 +106,28 @@ impl Editor {
     pub(super) fn clear_modes(&mut self) {
         for draft in self.drafts.values_mut() {
             draft.choices.audio = None;
+            draft.choices.all_apps = false;
+            draft.audio_app = TextEdit::default();
         }
     }
 
     pub(super) fn clear_effects(&mut self) {
         for draft in self.drafts.values_mut() {
+            let app = std::mem::take(&mut draft.audio_app);
             *draft = Override {
                 audio: draft.choices.audio,
+                all_apps: draft.choices.all_apps,
                 ..Default::default()
             }
             .into();
+            draft.audio_app = app;
         }
     }
 }
 
 pub struct Draft {
     choices: Override,
+    pub(super) audio_app: TextEdit,
     time: TextEdit,
     visual: TextEdit,
     glow: TextEdit,
@@ -157,6 +163,7 @@ impl From<Override> for Draft {
             time: field(choices.time_strength_percent),
             visual: field(choices.visual_strength_percent),
             glow: field(choices.recipe_strength_percent.map(u16::from)),
+            audio_app: TextEdit::new(choices.audio_app.clone().unwrap_or_default()),
             choices,
             notice: String::new(),
         }
@@ -191,7 +198,11 @@ impl Draft {
             time_strength_percent: percent(&self.time, 1000)?,
             visual_strength_percent: percent(&self.visual, 1000)?,
             recipe_strength_percent: percent(&self.glow, 100)?.map(|n| n as u8),
-            ..self.choices
+            audio_app: crate::audio_app::name(
+                self.choices.audio.unwrap_or(AudioMode::SystemPlayback),
+                &self.audio_app,
+            ),
+            ..self.choices.clone()
         })
     }
 
@@ -225,6 +236,7 @@ impl Draft {
         };
         Ok(Global {
             audio,
+            audio_app: crate::audio_app::name(audio, &self.audio_app),
             recipe,
             controls: AudioControls {
                 time_reactive,
@@ -265,6 +277,7 @@ impl Settings {
         self.audio = global.audio;
         self.recipe = global.recipe;
         self.audio_draft = global.controls.into();
+        self.audio_draft.audio_app = TextEdit::new(global.audio_app.unwrap_or_default());
         self.beat_clock = global.beat_clock.into();
     }
 
@@ -311,19 +324,20 @@ impl Settings {
         Ok((global, item))
     }
 
+    fn effective_item(&self, path: Option<&Path>, item: Option<Override>) -> Override {
+        item.or_else(|| {
+            (!self.per_monitor)
+                .then(|| path.map(|p| self.audio_preferences.item(p)))
+                .flatten()
+        })
+        .unwrap_or_default()
+    }
+
     fn resolve_choices(
-        &self,
         path: Option<&Path>,
-        global: Global,
-        item: Option<Override>,
+        global: &Global,
+        item: &Override,
     ) -> (AudioMode, AudioRecipe, AudioControls) {
-        let item = item
-            .or_else(|| {
-                (!self.per_monitor)
-                    .then(|| path.map(|p| self.audio_preferences.item(p)))
-                    .flatten()
-            })
-            .unwrap_or_default();
         let (mode, recipe, mut controls) = crate::audio_preferences::resolve(global, item);
         if path.is_some_and(crate::bundle::path) {
             controls.bind_audio_channel0 = false;
@@ -338,34 +352,60 @@ impl Settings {
         path: Option<&Path>,
     ) -> Result<(AudioMode, AudioRecipe, AudioControls, u8), String> {
         let (global, item) = self.audio_choices(path, false)?;
-        let (mode, recipe, controls) = self.resolve_choices(path, global, item);
+        let item = self.effective_item(path, item);
+        let (mode, recipe, controls) = Self::resolve_choices(path, &global, &item);
         Ok((mode, recipe, controls, self.brightness.percent()?))
     }
 
     pub(super) fn monitor_audio_for_apply(
         &self,
         path: Option<&Path>,
-    ) -> Result<(AudioMode, AudioRecipe, AudioControls, BeatClockSettings), String> {
+    ) -> Result<
+        (
+            AudioMode,
+            AudioRecipe,
+            AudioControls,
+            BeatClockSettings,
+            Option<String>,
+        ),
+        String,
+    > {
         let (global, item) = self.audio_choices(path, true)?;
-        let (mode, recipe, controls) = self.resolve_choices(path, global, item);
-        Ok((mode, recipe, controls, global.beat_clock))
+        let item = self.effective_item(path, item);
+        let (mode, recipe, controls) = Self::resolve_choices(path, &global, &item);
+        let app = crate::audio_preferences::resolve_app(&global, &item);
+        papertoy_profile_store::validate_audio_app(mode, app.as_deref())?;
+        Ok((mode, recipe, controls, global.beat_clock, app))
     }
 
     pub(super) fn save_audio_for_apply(
         &mut self,
-    ) -> Result<(AudioMode, AudioRecipe, AudioControls, BeatClockSettings), String> {
+    ) -> Result<
+        (
+            AudioMode,
+            AudioRecipe,
+            AudioControls,
+            BeatClockSettings,
+            Option<String>,
+        ),
+        String,
+    > {
         let path = self
             .selected()
             .cloned()
             .ok_or("Choose a shader before applying audio settings.")?;
         let (global, item) = self.audio_choices(Some(&path), true)?;
-        let (mode, recipe, controls) = self.resolve_choices(Some(&path), global, item);
+        let effective = self.effective_item(Some(&path), item.clone());
+        let (mode, recipe, controls) = Self::resolve_choices(Some(&path), &global, &effective);
+        let app = crate::audio_preferences::resolve_app(&global, &effective);
+        papertoy_profile_store::validate_audio_app(mode, app.as_deref())?;
+        let beat_clock = global.beat_clock;
         if let Some(item) = item {
             self.audio_preferences.save_with_item(global, &path, item)?;
         } else {
             self.audio_preferences.save_global(global)?;
         }
-        Ok((mode, recipe, controls, global.beat_clock))
+        Ok((mode, recipe, controls, beat_clock, app))
     }
 }
 
@@ -405,6 +445,14 @@ fn options<T: Copy + Eq + 'static, const N: usize>(
                 let before = choices.audio;
                 let before_recipe = choices.recipe;
                 set(choices, value);
+                if choices.audio != before
+                    && choices
+                        .audio
+                        .is_some_and(|mode| mode != AudioMode::SystemPlayback)
+                {
+                    draft.audio_app = TextEdit::default();
+                    choices.all_apps = false;
+                }
                 if before_recipe != choices.recipe
                     && let Some(strength) =
                         choices.recipe.and_then(AudioRecipe::new_recipe_strength)
@@ -637,6 +685,49 @@ pub fn item_view(s: &Settings, k: &Kit) -> Option<El> {
             crate::audio_preferences::MODES,
             |c, v| c.audio = v,
         ))
+        .children(
+            (draft.choices.audio.unwrap_or(s.audio) == AudioMode::SystemPlayback).then(|| {
+                let path = key.to_owned();
+                let edit_path = path.clone();
+                let changed_path = path.clone();
+                let inherited = s.audio_draft.audio_app.text.as_str();
+                let help = if draft.choices.all_apps
+                    || !draft.audio_app.text.is_empty()
+                    || inherited.is_empty()
+                {
+                    "Set a playback app for this shader, or clear to use all apps.".to_owned()
+                } else {
+                    format!("Inheriting playback app: {inherited}")
+                };
+                col()
+                    .gap(space::S1)
+                    .child(text(help).font(k.ty.ui).color(k.c.text_muted).wrap())
+                    .child(crate::audio_app::picker(
+                        s,
+                        k,
+                        "shader-audio-app",
+                        &draft.audio_app,
+                        move |s| &mut edit(s, Some(&edit_path)).audio_app,
+                        move |s| {
+                            let draft = edit(s, Some(&changed_path));
+                            draft.choices.all_apps = draft.audio_app.text.is_empty();
+                            s.mark_audio_edit(AudioEdit::Mode);
+                        },
+                    ))
+                    .child(
+                        Button::new("Inherit playback app")
+                            .on_press(move |s: &mut Settings| {
+                                let draft = edit(s, Some(&path));
+                                draft.audio_app = TextEdit::default();
+                                draft.choices.all_apps = false;
+                                s.mark_audio_edit(AudioEdit::Mode);
+                            })
+                            .build(k)
+                            .key("shader-audio-app-inherit")
+                            .press_on_return(),
+                    )
+            }),
+        )
         .child(options(
             k,
             Some(key),
@@ -756,6 +847,7 @@ mod tests {
                 audio_controls,
                 beat_clock,
                 overrides,
+                _,
                 brightness,
             ),
             _,
@@ -787,6 +879,7 @@ mod tests {
                 brightness,
                 audio: papertoy_profile_store::AudioSettings {
                     mode: audio,
+                    audio_app: None,
                     recipe,
                     controls: audio_controls,
                     beat_clock,
@@ -924,7 +1017,9 @@ mod tests {
             time_reactive: Some(true),
             ..Default::default()
         };
-        Store::load(&dir).save_item(Path::new(B), other).unwrap();
+        Store::load(&dir)
+            .save_item(Path::new(B), other.clone())
+            .unwrap();
         s.apply(&mut Tx::default());
         assert!(s.status.contains("changed outside"), "{}", s.status);
         assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));

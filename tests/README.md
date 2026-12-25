@@ -160,6 +160,16 @@ also checks Quit with a running wallpaper and a stalled preview, and verifies
 that disabled discovery doesn't write the saved profile. Pass `--older-drop`
 with a pre-stream executable to verify still preview and legacy wallpaper startup.
 
+With the Round 8 engines, run `tests/round8-package.py` with the same `--package`,
+`--renderer` (PaperToy audio), `--drop`, `--pipes`, and fresh `--evidence` paths.
+It checks double-preset playback and export, live speed, hardcut and undo
+controls, and recovery of the confirmed preset after a transient change on an
+independent monitor, both on Apply and on Scene recall. It also checks playback
+app discovery without capture and the exact
+PipeWire capture links with inherited overrides present in the controller.
+The ordinary desktop and Pipes fixtures still cover microphone consent and
+tray regressions.
+
 To verify XScreenSaver, supply a paperx package with `--live-control`:
 
 ```sh

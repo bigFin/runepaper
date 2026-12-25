@@ -25,6 +25,13 @@ pub enum DropPreset {
     Directory {
         path: String,
     },
+    Milk2 {
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        override_blend: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        override_weight: bool,
+    },
 }
 
 mod mashup_seed {
@@ -147,7 +154,36 @@ impl DropCycle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DropHardcut {
+    #[default]
+    Off,
+    Soft,
+    Medium,
+    Punchy,
+}
+
+impl DropHardcut {
+    pub const CHOICES: [Self; 4] = [Self::Off, Self::Soft, Self::Medium, Self::Punchy];
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Soft => "soft",
+            Self::Medium => "medium",
+            Self::Punchy => "punchy",
+        }
+    }
+}
+
+fn speed_is_default(speed: &f32) -> bool {
+    *speed == 1.0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DropSettings {
     pub preset: DropPreset,
@@ -166,6 +202,12 @@ pub struct DropSettings {
     pub cycle: DropCycle,
     pub beat_sensitivity: DropNumber,
     pub audio: AudioMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_app: Option<String>,
+    #[serde(skip_serializing_if = "DropHardcut::is_off")]
+    pub hardcut: DropHardcut,
+    #[serde(skip_serializing_if = "speed_is_default")]
+    pub speed: f32,
     #[serde(default, skip_serializing_if = "DropNumber::is_zero")]
     pub bloom: DropNumber,
     #[serde(default, skip_serializing_if = "DropMirror::is_off")]
@@ -177,6 +219,34 @@ pub struct DropSettings {
     #[serde(default, skip_serializing_if = "BeatClockSettings::is_default")]
     pub beat_clock: BeatClockSettings,
 }
+// Keep Eq total even for drafts or deserialized values not yet validated.
+impl PartialEq for DropSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.preset == other.preset
+            && self.deck_b == other.deck_b
+            && self.deck_b_bundled == other.deck_b_bundled
+            && self.blend_mode == other.blend_mode
+            && self.blend_weight == other.blend_weight
+            && self.kaleidoscope == other.kaleidoscope
+            && self.hue_shift == other.hue_shift
+            && self.saturation == other.saturation
+            && self.brightness == other.brightness
+            && self.preset_duration == other.preset_duration
+            && self.cycle == other.cycle
+            && self.beat_sensitivity == other.beat_sensitivity
+            && self.audio == other.audio
+            && self.audio_app == other.audio_app
+            && self.hardcut == other.hardcut
+            && self.speed.to_bits() == other.speed.to_bits()
+            && self.bloom == other.bloom
+            && self.mirror == other.mirror
+            && self.vignette == other.vignette
+            && self.chromatic == other.chromatic
+            && self.beat_clock == other.beat_clock
+    }
+}
+impl Eq for DropSettings {}
+
 impl Default for DropSettings {
     fn default() -> Self {
         Self {
@@ -193,6 +263,9 @@ impl Default for DropSettings {
             cycle: DropCycle::Legacy,
             beat_sensitivity: DropNumber(1.),
             audio: AudioMode::Off,
+            audio_app: None,
+            hardcut: DropHardcut::Off,
+            speed: 1.0,
             bloom: Default::default(),
             mirror: DropMirror::Off,
             vignette: Default::default(),
@@ -202,21 +275,41 @@ impl Default for DropSettings {
     }
 }
 impl DropSettings {
+    pub fn is_playlist(&self) -> bool {
+        matches!(
+            self.preset,
+            DropPreset::Bundled {} | DropPreset::Directory { .. }
+        )
+    }
+
+    pub fn can_export_milk2(&self) -> bool {
+        matches!(self.preset, DropPreset::Milk2 { .. })
+            || self.deck_b.is_some()
+            || self.deck_b_bundled.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         match &self.preset {
             DropPreset::Bundled {} | DropPreset::Mashup { dir: None, .. } => (),
             DropPreset::BundledPreset { name } => validate_bundled_preset(name)?,
             DropPreset::Mashup {
                 dir: Some(path), ..
-            } => validate_path(path, false)?,
-            DropPreset::File { path } => validate_path(path, true)?,
-            DropPreset::Directory { path } => validate_path(path, false)?,
+            } => validate_path(path, None)?,
+            DropPreset::File { path } => validate_path(path, Some("milk"))?,
+            DropPreset::Milk2 { path, .. } => {
+                validate_path(path, Some("milk2"))?;
+                if self.deck_b.is_some() || self.deck_b_bundled.is_some() || !self.cycle.is_legacy()
+                {
+                    return Err("A .milk2 file supplies both decks and cannot be cycled.");
+                }
+            }
+            DropPreset::Directory { path } => validate_path(path, None)?,
         }
         if self.deck_b.is_some() && self.deck_b_bundled.is_some() {
             return Err("Choose either a starter or a file for Deck B, not both.");
         }
         if let Some(path) = &self.deck_b {
-            validate_path(path, true)?;
+            validate_path(path, Some("milk"))?;
         }
         if let Some(name) = &self.deck_b_bundled {
             validate_bundled_preset(name)?;
@@ -262,7 +355,17 @@ impl DropSettings {
         if self.audio == AudioMode::SystemAndMicrophone {
             return Err("MilkDrop supports one audio source at a time.");
         }
+        crate::validate_audio_app(self.audio, self.audio_app.as_deref())?;
         self.beat_clock.validate()?;
+        if !(0.25..=3.0).contains(&self.speed) {
+            return Err("Speed must be from 0.25 to 3.");
+        }
+        if !self.hardcut.is_off()
+            && (!self.is_playlist()
+                || (self.audio == AudioMode::Off && self.beat_clock.active_port().is_none()))
+        {
+            return Err("Hardcut requires a preset playlist and audio capture or a beat clock.");
+        }
         if !self.cycle.is_legacy()
             && !matches!(
                 self.preset,
@@ -300,7 +403,7 @@ pub fn validate_bundled_preset(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_path(text: &str, milk: bool) -> Result<(), &'static str> {
+fn validate_path(text: &str, extension: Option<&str>) -> Result<(), &'static str> {
     let path = Path::new(text);
     if !path.is_absolute()
         || text.len() > MAX_IDENTIFIER_BYTES
@@ -308,12 +411,17 @@ fn validate_path(text: &str, milk: bool) -> Result<(), &'static str> {
     {
         return Err("Enter an absolute preset path without control characters (up to 4096 bytes).");
     }
-    if milk
+    if let Some(ext) = extension
         && !text
-            .get(text.len().saturating_sub(5)..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".milk"))
+            .get(text.len().saturating_sub(ext.len() + 1)..)
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext))
     {
-        return Err("Choose a .milk preset file.");
+        return Err(if ext == "milk2" {
+            "Choose a .milk2 double preset file."
+        } else {
+            "Choose a .milk preset file."
+        });
     }
     Ok(())
 }

@@ -31,6 +31,8 @@ pub enum Request {
     Preview(Arc<StillPreview>),
     Format(Arc<str>),
     ExportMashup(crate::drop::MashupExport),
+    ExportMilk2(crate::drop::Milk2Export),
+    DiscoverAudioApps(Instant),
 }
 
 pub struct StillPreview {

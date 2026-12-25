@@ -277,6 +277,9 @@ def browse_and_mashup(d, cli, extra, bare):
         push(d, 'choose-starter-deck-b', 'Starter')
         if probes == [['--list-bundled-presets-json']]:
             push(d, 'filter-geometric-starters', 'Geometric')
+        # The double-preset controls put the Deck B starter rows below the
+        # initial viewport. Keep the mood chips and the first rows on screen.
+        package['scroll_details'](d, 2, sidebar=True)
         since = len(entries())
         push(d, 'pick-kaleido-lotus-deck-b', 'Kaleido Lotus')
         deck_b = {'--deck-b-bundled': lotus}
@@ -284,6 +287,7 @@ def browse_and_mashup(d, cli, extra, bare):
         if probes == [['--list-bundled-presets-json']]:
             push(d, 'clear-starter-mood-filter', 'All moods')
 
+        package['scroll_details'](d, -30, sidebar=True)
         push(d, 'open-deck-a-starters', 'Pick Starter')
         since = len(entries())
         push(d, 'pick-aurora-warp-deck-a', 'Aurora Warp')
@@ -339,7 +343,8 @@ def browse_and_mashup(d, cli, extra, bare):
             since = len(entries())
             push(d, f'drop-blend-{expected}', display)
             preview(expected, since, mashup, {'--blend-mode': expected})
-        package['scroll_details'](d, 3)
+        # Keep the Mirror row below the pane's clipped top edge.
+        package['scroll_details'](d, 2)
         push(d, 'mirror-quad', 'Quad')
         pipes['type_field_below'](d, 'bloom-field', 'Bloom', '0.6')
         preview('bloom and mirror flags', 0, mashup, {'--bloom': '0.6', '--mirror': 'quad'})

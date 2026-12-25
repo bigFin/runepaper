@@ -120,11 +120,13 @@ pub enum Action {
         AudioControls,
         store::BeatClockSettings,
         OutputOverrides,
+        Option<String>,
         u8,
     ),
     ApplyPipes(ConfirmedProfile),
     ApplyDrop(ConfirmedProfile),
     ApplyPaperX(ConfirmedProfile),
+    DropLive(Option<String>, crate::drop::LiveAction),
     ApplyScene(WallpaperProfile),
     PlaylistNext(Box<Action>, bool),
     PerMonitor(Box<Action>),
@@ -1380,6 +1382,28 @@ impl Controller {
     ) -> Result<String, String> {
         self.refresh_quiet();
         self.poll_independent_loss();
+        if let Action::DropLive(target, action) = action {
+            if self.quiet().blocks_playback() || self.quiet.epoch != quiet_epoch {
+                return Err(
+                    "Live controls require running MilkDrop wallpaper outside Quiet mode.".into(),
+                );
+            }
+            let slot = match (&mut self.active, target) {
+                (ActiveSet::Shared(slot), None) => slot.as_mut(),
+                (ActiveSet::Independent(slots), Some(key)) => slots.get_mut(&key),
+                _ => None,
+            };
+            if let Some(OwnedRenderer::Drop(renderer)) = slot.map(|slot| &mut slot.renderer) {
+                let mut current = self.quiet.guard(&self.dir);
+                return renderer.live_action(action, || {
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    current()
+                });
+            }
+            return Err("No running MilkDrop wallpaper on this target.".into());
+        }
         let prompt = self.microphone_prompt.take();
         let action = match action {
             Action::ExitQuietThen(inner) => {
@@ -1447,6 +1471,7 @@ impl Controller {
             ));
         }
         match action {
+            Action::DropLive(..) => unreachable!("handled before wallpaper transactions"),
             #[cfg(test)]
             Action::Restore => self.restore(&self.playback_gate()?, id, false, true, emit),
             #[cfg(test)]
@@ -1684,11 +1709,13 @@ impl Controller {
                 mut audio_controls,
                 beat_clock,
                 overrides,
+                audio_app,
                 brightness,
             ) => {
                 if matches!(&output, DisplayTarget::Named(name) if !wire::valid_output(name)) {
                     return Err("Expected one literal output name.".into());
                 }
+                store::validate_audio_app(audio, audio_app.as_deref())?;
                 audio_controls.validate_with_beat_clock(audio, recipe, beat_clock)?;
                 store::validate_brightness(brightness)?;
                 render.validate()?;
@@ -1811,6 +1838,7 @@ impl Controller {
                         brightness,
                         audio: store::AudioSettings {
                             mode: audio,
+                            audio_app,
                             recipe,
                             controls: audio_controls,
                             beat_clock,
@@ -2340,6 +2368,7 @@ impl Controller {
             || r.render != profile.render
             || (profile.selected_output == DisplayTarget::All && r.overrides != profile.overrides)
             || r.audio != shader.audio
+            || r.audio_app.as_deref() != shader.audio_app
             || r.beat_clock != shader.beat_clock
             || r.audio_controls.bind_audio_channel0 != shader.audio_controls.bind_audio_channel0
         {

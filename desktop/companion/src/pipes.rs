@@ -138,6 +138,9 @@ pub fn args(profile: &ConfirmedProfile) -> io::Result<Vec<String>> {
         };
         args.extend(["--audio".into(), "--audio-source".into(), source.into()]);
     }
+    if let Some(app) = profile.engine.audio_app() {
+        args.extend(["--audio-app".into(), app.to_owned()]);
+    }
     if let Engine::Pipes { beat_clock, .. } = &profile.engine
         && let Some(port) = beat_clock.active_port()
     {
@@ -198,6 +201,7 @@ impl PipesRenderer {
         self.0.has_control()
             && old.selected_output == new.selected_output
             && old.render.fps_cap == new.render.fps_cap
+            && old.engine.audio_app() == new.engine.audio_app()
             && matches!(
                 (&old.engine, &new.engine),
                 (
@@ -320,6 +324,7 @@ pub fn fixture() -> ConfirmedProfile {
             camera_speed: papertoy_profile_store::DropNumber::one(),
             radius: papertoy_profile_store::DropNumber::one(),
             audio: Default::default(),
+            audio_app: None,
             beat_clock: Default::default(),
         },
         render: papertoy_profile_store::RenderPreferences {
@@ -361,6 +366,7 @@ fn literal_arguments_and_capabilities() {
         camera_speed: papertoy_profile_store::DropNumber::one(),
         radius: papertoy_profile_store::DropNumber::one(),
         audio: Default::default(),
+        audio_app: None,
         beat_clock: Default::default(),
     };
     p.render.fps_cap = None;
@@ -468,6 +474,40 @@ pub fn stalled_preview_pid(root: &Path) -> u32 {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn playback_app_is_a_literal_and_replaces_the_capture_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = mock_binary(dir.path());
+        let mut p = fixture();
+        let Engine::Pipes {
+            audio, audio_app, ..
+        } = &mut p.engine
+        else {
+            unreachable!()
+        };
+        *audio = AudioMode::SystemPlayback;
+        *audio_app = Some("Music App".into());
+        assert!(args(&p).unwrap().windows(5).any(|flags| flags
+            == [
+                "--audio",
+                "--audio-source",
+                "desktop",
+                "--audio-app",
+                "Music App"
+            ]));
+        let live = PipesRenderer::start(&bin, &p, &AtomicBool::new(false), || Ok(()), false)
+            .unwrap()
+            .unwrap();
+        for name in [Some("New app".into()), None] {
+            let mut next = p.clone();
+            let Engine::Pipes { audio_app, .. } = &mut next.engine else {
+                unreachable!()
+            };
+            *audio_app = name;
+            assert!(!live.can_update(&p, &next));
+        }
+    }
 
     #[test]
     fn published_geometry_launches_and_live_resets_without_restarting() {

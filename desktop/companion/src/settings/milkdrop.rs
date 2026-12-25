@@ -1,5 +1,7 @@
 use super::*;
-use papertoy_profile_store::{DropCycle, DropMirror, DropNumber, DropPreset, DropSettings};
+use papertoy_profile_store::{
+    DropCycle, DropHardcut, DropMirror, DropNumber, DropPreset, DropSettings,
+};
 
 const AUDIO: [AudioMode; 3] = [
     AudioMode::Off,
@@ -20,13 +22,15 @@ enum PresetMode {
     Mashup,
     File,
     Folder,
+    Milk2,
 }
-const PRESET_MODES: [PresetMode; 5] = [
+const PRESET_MODES: [PresetMode; 6] = [
     PresetMode::All,
     PresetMode::Starter,
     PresetMode::Mashup,
     PresetMode::File,
     PresetMode::Folder,
+    PresetMode::Milk2,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +76,11 @@ pub(crate) struct DropDraft {
     beat: rune::TextEdit,
     rate: rune::TextEdit,
     audio: usize,
+    audio_app: rune::TextEdit,
+    speed: rune::TextEdit,
+    hardcut: DropHardcut,
+    milk2_override_blend: bool,
+    milk2_override_weight: bool,
     beat_clock: crate::audio_editor::BeatClockDraft,
     pub(super) output: DisplayTarget,
     pub(super) touched: bool,
@@ -108,6 +117,7 @@ impl DropDraft {
         let mut starter = None;
         let mut mashup_seed = 0;
         let mut mashup_dir = None;
+        let (mut milk2_override_blend, mut milk2_override_weight) = (false, false);
         let preset = match settings.preset {
             DropPreset::Bundled {} => PresetMode::All,
             DropPreset::BundledPreset { name } => {
@@ -122,6 +132,16 @@ impl DropDraft {
             DropPreset::File { path: file } => {
                 path = file;
                 PresetMode::File
+            }
+            DropPreset::Milk2 {
+                path: file,
+                override_blend,
+                override_weight,
+            } => {
+                path = file;
+                milk2_override_blend = override_blend;
+                milk2_override_weight = override_weight;
+                PresetMode::Milk2
             }
             DropPreset::Directory { path: dir } => {
                 path = dir;
@@ -176,6 +196,11 @@ impl DropDraft {
                     .map_or_else(String::new, |n| n.to_string()),
             ),
             audio: AUDIO.iter().position(|&v| v == settings.audio)?,
+            audio_app: rune::TextEdit::new(settings.audio_app.unwrap_or_default()),
+            speed: rune::TextEdit::new(settings.speed.to_string()),
+            hardcut: settings.hardcut,
+            milk2_override_blend,
+            milk2_override_weight,
             beat_clock: settings.beat_clock.into(),
             output: profile.selected_output,
             touched: false,
@@ -186,11 +211,13 @@ impl DropDraft {
         AUDIO[self.audio]
     }
 
-    pub(super) fn set_audio(&mut self, mode: AudioMode) {
+    pub(super) fn set_audio_intent(&mut self, mode: AudioMode, app: Option<String>) {
         self.audio = AUDIO
             .iter()
             .position(|&value| value == mode)
             .expect("validated MilkDrop audio mode");
+        self.audio_app = rune::TextEdit::new(app.unwrap_or_default());
+        self.clear_unavailable_hardcut();
     }
 
     fn seed(&self) -> Option<u64> {
@@ -208,6 +235,16 @@ impl DropDraft {
 
     fn playlist(&self) -> bool {
         matches!(self.preset, PresetMode::All | PresetMode::Folder)
+    }
+
+    fn hardcut_available(&self) -> bool {
+        self.playlist() && (self.audio() != AudioMode::Off || self.beat_clock.enabled)
+    }
+
+    fn clear_unavailable_hardcut(&mut self) {
+        if !self.hardcut_available() {
+            self.hardcut = DropHardcut::Off;
+        }
     }
 
     fn cycle(&self, silent: bool) -> Result<DropCycle, &'static str> {
@@ -265,6 +302,11 @@ impl DropDraft {
                     dir: (!self.mashup_dir.text.is_empty()).then(|| self.mashup_dir.text.clone()),
                 },
                 PresetMode::File => DropPreset::File { path: path() },
+                PresetMode::Milk2 => DropPreset::Milk2 {
+                    path: path(),
+                    override_blend: self.milk2_override_blend,
+                    override_weight: self.milk2_override_weight,
+                },
                 PresetMode::Folder => DropPreset::Directory { path: path() },
             },
             deck_b: (self.deck_b_mode == DeckBMode::File).then(|| self.deck_b.text.clone()),
@@ -291,6 +333,22 @@ impl DropDraft {
             cycle: self.cycle(silent)?,
             beat_sensitivity: number(&self.beat, "beat sensitivity")?,
             audio: if silent { AudioMode::Off } else { self.audio() },
+            audio_app: if silent {
+                None
+            } else {
+                crate::audio_app::name(self.audio(), &self.audio_app)
+            },
+            hardcut: if silent {
+                DropHardcut::Off
+            } else {
+                self.hardcut
+            },
+            speed: self
+                .speed
+                .text
+                .trim()
+                .parse()
+                .map_err(|_| "Enter a speed from 0.25 to 3.")?,
             beat_clock: if silent {
                 Default::default()
             } else {
@@ -358,7 +416,7 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
         .child(native_sources(s, k))
         .child(scenes_bar(s, k))
         .child(deck_a_card(s, k))
-        .child(deck_b_card(s, k))
+        .children((d.preset != PresetMode::Milk2).then(|| deck_b_card(s, k)))
         .child(
             section_card(k, "Audio reactivity")
                 .child(choices(
@@ -370,9 +428,26 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
                     |s, i| {
                         s.mark_audio_edit(super::AudioEdit::DropMode);
                         s.drop_draft.audio = i;
+                        if AUDIO[i] != AudioMode::SystemPlayback {
+                            s.drop_draft.audio_app = Default::default();
+                        }
+                        s.drop_draft.clear_unavailable_hardcut();
                         edited(s, false);
                     },
                 ))
+                .children((d.audio() == AudioMode::SystemPlayback).then(|| {
+                    crate::audio_app::picker(
+                        s,
+                        k,
+                        "drop-audio-app",
+                        &d.audio_app,
+                        |s| &mut s.drop_draft.audio_app,
+                        |s| {
+                            s.mark_audio_edit(super::AudioEdit::DropMode);
+                            edited(s, false);
+                        },
+                    )
+                }))
                 .child(caption(
                     k,
                     "Preview uses a test beat, never your audio devices.",
@@ -388,12 +463,14 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
                         {
                             s.drop_draft.cycle_mode = CycleMode::Legacy;
                         }
+                        s.drop_draft.clear_unavailable_hardcut();
                         edited(s, false);
                     },
                     |s| &mut s.drop_draft.beat_clock.port,
                     |s, _| edited(s, false),
                 )),
         )
+        .child(live_actions(s, k))
         .children(d.profile().err().map(|message| caption(k, &message)))
 }
 
@@ -409,13 +486,25 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
             "DNA Mashup",
             "File",
             "Folder",
+            "Double preset (.milk2)",
         ],
         PRESET_MODES
             .iter()
             .position(|mode| *mode == d.preset)
             .unwrap(),
         |s, i| {
-            s.drop_draft.preset = PRESET_MODES[i];
+            let d = &mut s.drop_draft;
+            let next = PRESET_MODES[i];
+            if (d.preset == PresetMode::Milk2) != (next == PresetMode::Milk2) {
+                d.path = Default::default();
+            }
+            d.preset = next;
+            if next == PresetMode::Milk2 {
+                d.deck_b_mode = DeckBMode::Off;
+                d.milk2_override_blend = false;
+                d.milk2_override_weight = false;
+            }
+            d.clear_unavailable_hardcut();
             if !s.drop_draft.playlist() {
                 s.drop_draft.cycle_mode = CycleMode::Legacy;
             }
@@ -426,6 +515,7 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
         PresetMode::All => None,
         PresetMode::Starter => Some(starters(s, k, false)),
         PresetMode::Mashup => Some(mashup_controls(s, k)),
+        PresetMode::Milk2 => Some(milk2_file(s, k)),
         PresetMode::File | PresetMode::Folder => Some(field(
             k,
             &d.path,
@@ -444,6 +534,163 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
         .child(selection)
         .children(d.playlist().then(|| cycle_controls(d, k)))
         .children(controls)
+        .children(
+            (d.preset == PresetMode::Milk2 || d.deck_b_mode != DeckBMode::Off).then(|| {
+                col()
+                    .gap(space::S1)
+                    .child(
+                        Button::new("Export .milk2")
+                            .help("Save both decks to the profile’s double-presets folder")
+                            .disabled(s.milk2_export_pending || d.engine(true).is_err())
+                            .on_press(export_milk2)
+                            .build(k)
+                            .key("drop-export-milk2")
+                            .press_on_return(),
+                    )
+                    .child(caption(k, &s.milk2_export_notice).live_region(LiveRegion::Polite))
+            }),
+        )
+}
+
+fn milk2_file(s: &Settings, k: &Kit) -> El {
+    col()
+        .gap(space::S1)
+        .child(caption(
+            k,
+            "The file supplies both decks and their blend. Override the blend below if needed.",
+        ))
+        .child(field(
+            k,
+            &s.drop_draft.path,
+            "Absolute .milk2 path",
+            "/path/to/pair.milk2",
+            "drop-preset-path",
+            |s| &mut s.drop_draft.path,
+            true,
+        ))
+        .child(
+            Button::new("Choose .milk2 file")
+                .on_press_tx(|s: &mut Settings, tx: &mut Tx| {
+                    let output = s.drop_draft.output.clone();
+                    tx.open_file(
+                        rune::FileDialogOptions {
+                            title: "Choose a MilkDrop double preset".into(),
+                            ..Default::default()
+                        }
+                        .filter("MilkDrop double presets", &["milk2", "MILK2"]),
+                        move |s: &mut Settings, result, _| {
+                            if s.workspace != Workspace::Drop
+                                || s.drop_draft.preset != PresetMode::Milk2
+                                || s.drop_draft.output != output
+                            {
+                                return;
+                            }
+                            match result {
+                                Ok(Some(path)) => match path.to_str() {
+                                    Some(path) => {
+                                        s.drop_draft.path = rune::TextEdit::new(path);
+                                        edited(s, true);
+                                    }
+                                    None => s.status("Preset path must be UTF-8.".into()),
+                                },
+                                Ok(None) => (),
+                                Err(e) => s.status(format!("Could not choose a preset: {e}")),
+                            }
+                        },
+                    );
+                })
+                .build(k)
+                .key("drop-choose-milk2")
+                .press_on_return(),
+        )
+}
+
+fn export_milk2(s: &mut Settings) {
+    if s.milk2_export_pending {
+        return;
+    }
+    let (Some(bin), Some(worker), Ok(Engine::Drop { settings })) = (
+        s.drop_renderer.clone(),
+        &s.validator,
+        s.drop_draft.engine(true),
+    ) else {
+        return;
+    };
+    let request = crate::drop::Milk2Export {
+        bin,
+        settings,
+        profile: s.profile_dir.clone(),
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    s.milk2_export_pending = worker.try_send(Request::ExportMilk2(request)).is_ok();
+    s.milk2_export_notice = if s.milk2_export_pending {
+        "Exporting .milk2…"
+    } else {
+        "Export worker is busy. Try again shortly."
+    }
+    .into();
+}
+
+fn live_actions(s: &Settings, k: &Kit) -> El {
+    use crate::drop::LiveAction;
+    let target = s.active_monitor();
+    let saved = s.saved_wallpaper.as_ref();
+    let running_drop = match target {
+        Some(key) => {
+            s.running_outputs.iter().any(|name| name == key)
+                && s.monitor_profile(key)
+                    .is_some_and(|p| matches!(p.engine, Engine::Drop { .. }))
+        }
+        None => {
+            s.playback == Playback::Running
+                && saved
+                    .and_then(|w| w.single())
+                    .is_some_and(|p| matches!(p.engine, Engine::Drop { .. }))
+        }
+    };
+    let disabled =
+        !running_drop || s.quiet.blocks_playback() || s.pending() || s.microphone_prompt.is_some();
+    let mut buttons = row().gap(space::S1).flex_wrap();
+    for (i, label) in ["Randomize Color", "Undo Color", "Remash", "Undo Preset"]
+        .into_iter()
+        .enumerate()
+    {
+        buttons = buttons.child(
+            Button::new(label)
+                .disabled(disabled)
+                .on_press(move |s: &mut Settings| {
+                    if s.microphone_prompt.is_some() {
+                        return;
+                    }
+                    let seed = || {
+                        use std::hash::{BuildHasher, RandomState};
+                        RandomState::new().hash_one(Instant::now())
+                    };
+                    let action = match i {
+                        0 => LiveAction::RandomizeColor(seed()),
+                        1 => LiveAction::UndoColor,
+                        2 => LiveAction::Remash(seed()),
+                        _ => LiveAction::UndoPreset,
+                    };
+                    let previous = s.generation;
+                    s.send(Action::DropLive(
+                        s.active_monitor().map(str::to_owned),
+                        action,
+                    ));
+                    if s.generation != previous {
+                        s.drop_live_job = Some(s.generation);
+                        s.drop_live_notice = "Waiting for PaperDrop…".into();
+                    }
+                })
+                .build(k)
+                .key(format!("drop-live-{i}"))
+                .press_on_return(),
+        );
+    }
+    section_card(k, "Running wallpaper")
+        .child(caption(k, "These controls change live playback only. Apply or restart to return to saved settings. Scenes are unchanged."))
+        .child(buttons)
+        .child(caption(k, &s.drop_live_notice).live_region(LiveRegion::Polite))
 }
 
 fn cycle_controls(d: &DropDraft, k: &Kit) -> El {
@@ -744,6 +991,47 @@ fn starters(s: &Settings, k: &Kit, deck_b: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn milk2_scene_and_draft_round_trip_without_opening_capture_in_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = crate::drop::fixture();
+        let Engine::Drop { settings } = &mut p.engine else {
+            unreachable!()
+        };
+        settings.preset = DropPreset::Milk2 {
+            path: "/offline disk/a pair.milk2".into(),
+            override_blend: false,
+            override_weight: true,
+        };
+        settings.speed = 2.25;
+        settings.audio = AudioMode::SystemPlayback;
+        settings.audio_app = Some("Music Player".into());
+        let profile = root.path().join("profile");
+        let mut scenes = crate::scenes::Scenes::load(&profile);
+        let wall: WallpaperProfile = p.clone().into();
+        scenes
+            .insert("Double preset", wall.clone(), |text| {
+                crate::scenes::Scenes::save(&profile, &text)
+            })
+            .unwrap();
+        assert!(
+            crate::scenes::Scenes::load(&profile)
+                .entries()
+                .any(|(_, scene)| scene.wallpaper == wall)
+        );
+        let d = DropDraft::from_profile(p.clone()).unwrap();
+        assert_eq!(d.profile().unwrap(), p);
+        let silent = d.engine(true).unwrap();
+        assert_eq!(silent.audio_mode(), AudioMode::Off);
+        assert_eq!(silent.audio_app(), None);
+        assert!(
+            crate::drop::style(&silent)
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair == ["--speed", "2.25"])
+        );
+    }
 
     #[test]
     fn cycle_draft_round_trips_and_keeps_previews_silent() {
@@ -1108,7 +1396,7 @@ mod tests {
         };
         s.drop_draft.preset = PresetMode::Mashup;
         s.drop_draft.mashup_seed = rune::TextEdit::new(u64::MAX.to_string());
-        s.drop_draft.set_audio(AudioMode::Microphone);
+        s.drop_draft.set_audio_intent(AudioMode::Microphone, None);
         s.request_preview();
         let Request::Preview(old) = jobs.try_recv().unwrap() else {
             unreachable!()
@@ -1230,6 +1518,7 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
             d.blend,
             |s, i| {
                 s.drop_draft.blend = i;
+                s.drop_draft.milk2_override_blend = true;
                 edited(s, true);
             },
         ))
@@ -1240,11 +1529,28 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                 "Blend weight",
                 "0 to 1",
                 "drop-weight",
-                |s| &mut s.drop_draft.weight,
+                |s| {
+                    s.drop_draft.milk2_override_weight = true;
+                    &mut s.drop_draft.weight
+                },
                 true,
             )
             .w(128.),
         )
+        .children((d.preset == PresetMode::Milk2).then(|| {
+            Button::new("Use .milk2 blend settings")
+                .disabled(!d.milk2_override_blend && !d.milk2_override_weight)
+                .on_press(|s: &mut Settings| {
+                    s.drop_draft.milk2_override_blend = false;
+                    s.drop_draft.milk2_override_weight = false;
+                    s.drop_draft.blend = 0;
+                    s.drop_draft.weight = rune::TextEdit::new("0.5");
+                    edited(s, true);
+                })
+                .build(k)
+                .key("drop-milk2-blend-reset")
+                .press_on_return()
+        }))
         .child(caption(k, "Kaleidoscope"))
         .child(choices(
             k,
@@ -1380,6 +1686,15 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
                     .w(128.),
                 ),
         );
+    let motion = section_card(k, "Motion")
+        .child(field(k, &d.speed, "Speed (0.25 to 3)", "1.0", "drop-speed", |s| &mut s.drop_draft.speed, true))
+        .children(d.hardcut_available().then(|| choices(k, "Hardcut", "drop-hardcut", &["Off", "Soft", "Medium", "Punchy"],
+            DropHardcut::CHOICES.iter().position(|&h| h == d.hardcut).unwrap(), |s, i| {
+                s.drop_draft.hardcut = DropHardcut::CHOICES[i];
+                edited(s, false);
+            },
+        )))
+        .child(caption(k, "Hardcut switches presets on strong beats during wallpaper playback. It needs a playlist and audio or a beat clock."));
     let hardware = section_card(k, "Hardware & Display")
         .children(
             (s.per_monitor || crate::displays::replacing_assignments(s))
@@ -1404,5 +1719,6 @@ pub(super) fn details(s: &Settings, k: &Kit) -> El {
         .child(preview_card(s, k, 272.))
         .child(dual)
         .child(grade)
+        .child(motion)
         .child(hardware)
 }

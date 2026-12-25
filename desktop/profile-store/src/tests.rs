@@ -1,6 +1,147 @@
 use super::*;
 
 #[test]
+fn audio_app_validates_the_exact_literal_and_only_desktop_capture() {
+    for value in ["Player One", "-literal", &"é".repeat(64)] {
+        assert!(validate_audio_app(AudioMode::SystemPlayback, Some(value)).is_ok());
+        for mode in [
+            AudioMode::Off,
+            AudioMode::Microphone,
+            AudioMode::SystemAndMicrophone,
+        ] {
+            assert!(validate_audio_app(mode, Some(value)).is_err());
+            assert!(validate_audio_app(mode, None).is_ok());
+        }
+    }
+    for value in [
+        "",
+        "  ",
+        "a\0b",
+        "a\rb",
+        "a\nb",
+        "a\u{7f}",
+        "\u{85}name",
+        "name\u{85}",
+        &"é".repeat(65),
+    ] {
+        assert!(
+            validate_audio_app(AudioMode::SystemPlayback, Some(value)).is_err(),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn audio_app_round_trips_and_never_bypasses_v1_or_single_monitor_audio_rules() {
+    let root = tempdir().unwrap();
+    let mut toy = profile("exact\r\n");
+    toy.selected_output = DisplayTarget::All;
+    audio(&mut toy).mode = AudioMode::SystemPlayback;
+    assert!(toy.to_v1().is_some());
+    audio(&mut toy).audio_app = Some("Music Player".into());
+    assert!(toy.to_v1().is_none());
+    let revision = save_confirmed(root.path(), None, &toy).unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(
+        load(root.path()).unwrap().unwrap().profile.single(),
+        Some(&toy)
+    );
+    let WallpaperProfile::Independent {
+        mut assignments,
+        overrides,
+    } = independent_fixture()
+    else {
+        unreachable!()
+    };
+    let Engine::Pipes {
+        audio, audio_app, ..
+    } = &mut assignments.get_mut("DP.2").unwrap().engine
+    else {
+        unreachable!()
+    };
+    *audio = AudioMode::SystemPlayback;
+    *audio_app = Some("Browser".into());
+    let Engine::Drop { settings } = &mut assignments.get_mut("all").unwrap().engine else {
+        unreachable!()
+    };
+    settings.audio = AudioMode::SystemPlayback;
+    settings.audio_app = Some("Another app".into());
+    let mut wall = WallpaperProfile::Independent {
+        assignments,
+        overrides,
+    };
+    assert!(wall.validate().is_err());
+    let WallpaperProfile::Independent { assignments, .. } = &mut wall else {
+        unreachable!()
+    };
+    assignments.get_mut("DP-1").unwrap().engine.disable_audio();
+    let drop = &mut assignments.get_mut("all").unwrap().engine;
+    drop.disable_audio();
+    assert!(drop.audio_app().is_none());
+    wall.validate().unwrap();
+    let raw = toml::to_string(&wall).unwrap();
+    assert!(raw.contains("audio_app = \"Browser\""));
+    assert_eq!(toml::from_str::<WallpaperProfile>(&raw).unwrap(), wall);
+}
+
+#[test]
+fn round8_drop_validates_milk2_motion_and_omits_legacy_defaults() {
+    let defaults = DropSettings::default();
+    let old = toml::to_string(&defaults).unwrap();
+    for key in ["speed", "hardcut", "audio_app"] {
+        assert!(!old.contains(key));
+    }
+    assert_eq!(toml::from_str::<DropSettings>(&old).unwrap(), defaults);
+
+    let mut s = DropSettings {
+        preset: DropPreset::Milk2 {
+            path: "/missing pair.MILK2".into(),
+            override_blend: true,
+            override_weight: false,
+        },
+        speed: 0.25,
+        audio: AudioMode::SystemPlayback,
+        audio_app: Some("Music Player".into()),
+        ..Default::default()
+    };
+    assert!(s.can_export_milk2() && s.validate().is_ok());
+    assert_eq!(
+        toml::from_str::<DropSettings>(&toml::to_string(&s).unwrap()).unwrap(),
+        s
+    );
+    let file = s.preset.clone();
+    for path in ["relative.milk2", "/wrong.milk", "/newline\n.milk2"] {
+        s.preset = DropPreset::Milk2 {
+            path: path.into(),
+            override_blend: false,
+            override_weight: false,
+        };
+        assert!(s.validate().is_err());
+    }
+    s.preset = file;
+    s.deck_b = Some("/another.milk".into());
+    assert!(s.validate().is_err());
+    s.deck_b = None;
+    s.cycle = DropCycle::Seconds(15);
+    assert!(s.validate().is_err());
+    s.cycle = DropCycle::Legacy;
+    s.hardcut = DropHardcut::Punchy;
+    assert!(s.validate().is_err());
+    s.preset = DropPreset::Bundled {};
+    assert!(s.validate().is_ok());
+    for speed in [f32::NAN, f32::INFINITY, 0.24, 3.01] {
+        s.speed = speed;
+        assert!(s.validate().is_err());
+    }
+    s.speed = 3.0;
+    s.audio = AudioMode::Off;
+    s.audio_app = None;
+    assert!(s.validate().is_err());
+    s.beat_clock.enabled = true;
+    assert!(s.validate().is_ok());
+}
+
+#[test]
 fn v3_playlists_are_optional_clamped_and_preserved_across_wallpaper_saves() {
     let root = tempdir().unwrap();
     let wallpaper = independent_fixture();
@@ -70,6 +211,7 @@ fn independent_fixture() -> WallpaperProfile {
                         camera_speed: DropNumber::one(),
                         radius: DropNumber::one(),
                         audio: Default::default(),
+                        audio_app: None,
                         beat_clock: Default::default(),
                         joints: PipesJoints::Mixed,
                         seed: Some(u64::MAX),
@@ -1329,6 +1471,7 @@ fn pipes(seed: Option<u64>) -> ConfirmedProfile {
             camera_speed: DropNumber::one(),
             radius: DropNumber::one(),
             audio: Default::default(),
+            audio_app: None,
             beat_clock: Default::default(),
             joints: PipesJoints::Mixed,
             seed,
@@ -1615,6 +1758,9 @@ fn drop_profile_round_trips_without_resolving_preset_paths_or_rewriting() {
         cycle: DropCycle::Legacy,
         beat_sensitivity: (f32::MAX as f64).try_into().unwrap(),
         audio: AudioMode::Microphone,
+        audio_app: None,
+        hardcut: DropHardcut::Off,
+        speed: 1.0,
         bloom: 0.0.try_into().unwrap(),
         mirror: DropMirror::Off,
         vignette: 0.0.try_into().unwrap(),
@@ -1896,6 +2042,7 @@ fn native_expansions_validate_and_keep_legacy_defaults_absent() {
                 camera_speed: DropNumber::one(),
                 radius: DropNumber::one(),
                 audio: Default::default(),
+                audio_app: None,
                 beat_clock: Default::default(),
             };
             let text = toml::to_string(&engine).unwrap();
@@ -2175,6 +2322,7 @@ fn round_six_beat_clock_defaults_validation_and_standalone_hybrid() {
                         camera_speed: DropNumber::one(),
                         radius: DropNumber::one(),
                         audio: AudioMode::Off,
+                        audio_app: None,
                         beat_clock: BeatClockSettings {
                             enabled: true,
                             port: 41920,
@@ -2265,6 +2413,7 @@ fn round_six_pipes_twelve_themes_and_wireframe_round_trip() {
                 camera_speed: DropNumber::one(),
                 radius: DropNumber::one(),
                 audio: AudioMode::Off,
+                audio_app: None,
                 beat_clock: Default::default(),
             };
             let text = toml::to_string(&engine).unwrap();

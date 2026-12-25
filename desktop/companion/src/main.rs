@@ -1,5 +1,6 @@
 mod appearance;
 mod archive_reset;
+mod audio_app;
 mod audio_editor;
 mod audio_preferences;
 mod bundle;
@@ -817,6 +818,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             s.mashup_export_pending = false;
                             s.mashup_export_notice = result.unwrap_or_else(|e| e);
                         });
+                    }
+                    Ok(validator::Request::ExportMilk2(request)) => {
+                        let result = request.run(&stopping);
+                        updates.update(move |s, _| {
+                            s.milk2_export_pending = false;
+                            s.milk2_export_notice = result.unwrap_or_else(|e| e);
+                        });
+                    }
+                    Ok(validator::Request::DiscoverAudioApps(deadline)) => {
+                        let result = audio_app::discover(deadline, &stopping);
+                        updates.update(move |s, _| s.audio_apps.finish(result));
                     }
                     Ok(validator::Request::Format(source)) => {
                         let result = preview_helper

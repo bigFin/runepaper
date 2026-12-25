@@ -27,11 +27,6 @@ pub struct MashupExport {
 impl MashupExport {
     pub fn run(self, cancelled: &AtomicBool) -> Result<String, String> {
         let export = || -> io::Result<String> {
-            if Instant::now() >= self.deadline || cancelled.load(Ordering::Acquire) {
-                return Err(io::Error::other(
-                    "Export expired or was canceled before it started",
-                ));
-            }
             DropSettings {
                 preset: DropPreset::Mashup {
                     seed: self.seed,
@@ -41,55 +36,116 @@ impl MashupExport {
             }
             .validate()
             .map_err(io::Error::other)?;
-            crate::controller::private_dir(&self.profile)?;
-            let folder = self.profile.join("mashups");
-            crate::controller::private_dir(&folder)?;
-            let name = format!("mashup-{}.milk", self.seed);
-            let dest = folder.join(&name);
-            if dest.symlink_metadata().is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{name} already exists"),
-                ));
+            let mut args = vec!["--mashup-seed".into(), self.seed.to_string()];
+            if let Some(dir) = self.source {
+                args.extend(["--mashup-dir".into(), dir]);
             }
-            let staging = tempfile::Builder::new()
-                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .tempdir_in(&folder)?;
-            let staged = staging.path().join(&name);
-            let mut command = Command::new(&self.bin);
-            crate::native::headless(&mut command);
-            command
-                .arg("--export-mashup")
-                .arg(&staged)
-                .args(["--mashup-seed", &self.seed.to_string()]);
-            if let Some(dir) = &self.source {
-                command.args(["--mashup-dir", dir]);
-            }
-            let reply = crate::validator::bounded(command, &[], self.deadline, 0, Some(cancelled))?;
-            if !reply.status.success() {
-                return Err(io::Error::other(format!(
-                    "paperdrop exited with {}. A recent paperdrop is required",
-                    reply.status
-                )));
-            }
-            if cancelled.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Export canceled",
-                ));
-            }
-            let meta = fs::symlink_metadata(&staged)?;
-            if !meta.is_file() || meta.len() == 0 {
-                return Err(io::Error::other(
-                    "paperdrop did not produce a regular preset file",
-                ));
-            }
-            // Publish complete bytes without replacing a preset or following a link.
-            fs::hard_link(staged, dest)?;
-            Ok(format!("Exported {name}"))
+            export_preset(
+                &self.bin,
+                &self.profile,
+                "mashups",
+                &format!("mashup-{}.milk", self.seed),
+                "--export-mashup",
+                &args,
+                self.deadline,
+                cancelled,
+            )
         };
         export().map_err(|e| format!("Could not export mashup: {e}."))
     }
+}
+
+pub struct Milk2Export {
+    pub bin: PathBuf,
+    pub profile: PathBuf,
+    pub settings: DropSettings,
+    pub deadline: Instant,
+}
+
+impl Milk2Export {
+    pub fn run(self, cancelled: &AtomicBool) -> Result<String, String> {
+        let export = || -> io::Result<String> {
+            self.settings.validate().map_err(io::Error::other)?;
+            if !self.settings.can_export_milk2() {
+                return Err(io::Error::other("Select both decks or a .milk2 file"));
+            }
+            // Selector and blend intent only. No render, audio, clock or cycle options.
+            let args = deck_args(&self.settings);
+            let mut hash = blake3::Hasher::new();
+            for arg in &args {
+                hash.update(arg.as_bytes());
+                hash.update(b"\0");
+            }
+            let name = format!("double-preset-{}.milk2", &hash.finalize().to_hex()[..12]);
+            export_preset(
+                &self.bin,
+                &self.profile,
+                "double-presets",
+                &name,
+                "--export-milk2",
+                &args,
+                self.deadline,
+                cancelled,
+            )
+        };
+        export().map_err(|e| format!("Could not export .milk2: {e}."))
+    }
+}
+
+fn export_preset(
+    bin: &Path,
+    profile: &Path,
+    subfolder: &str,
+    name: &str,
+    flag: &str,
+    args: &[String],
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> io::Result<String> {
+    if Instant::now() >= deadline || cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::other(
+            "Export expired or was canceled before it started",
+        ));
+    }
+    crate::controller::private_dir(profile)?;
+    let folder = profile.join(subfolder);
+    crate::controller::private_dir(&folder)?;
+    let dest = folder.join(name);
+    if dest.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{name} already exists"),
+        ));
+    }
+    let staging = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(&folder)?;
+    let staged = staging.path().join(name);
+    let mut command = Command::new(bin);
+    crate::native::headless(&mut command);
+    command.arg(flag).arg(&staged).args(args);
+    let reply = crate::validator::bounded(command, &[], deadline, 0, Some(cancelled))?;
+    if !reply.status.success() {
+        return Err(io::Error::other(format!(
+            "paperdrop exited with {}. A recent paperdrop is required",
+            reply.status
+        )));
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Export canceled",
+        ));
+    }
+    let meta = fs::symlink_metadata(&staged)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(io::Error::other(
+            "paperdrop did not produce a regular preset file",
+        ));
+    }
+    // Publish complete bytes without replacing a preset or following a link.
+    fs::hard_link(staged, dest)?;
+    Ok(format!("Exported {name}"))
 }
 
 #[cfg(test)]
@@ -343,6 +399,7 @@ fn external_deck_a(preset: &DropPreset) -> Option<(&'static str, &str, bool)> {
         | DropPreset::BundledPreset { .. }
         | DropPreset::Mashup { dir: None, .. } => None,
         DropPreset::File { path } => Some(("--preset", path.as_str(), false)),
+        DropPreset::Milk2 { path, .. } => Some(("--milk2", path.as_str(), false)),
         DropPreset::Directory { path } => Some(("--preset-dir", path.as_str(), true)),
         DropPreset::Mashup { dir: Some(dir), .. } => Some(("--mashup-dir", dir.as_str(), true)),
     }
@@ -394,6 +451,48 @@ pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
 fn style_for(engine: &Engine, wallpaper: bool) -> io::Result<Vec<String>> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
+    let mut args = deck_args(s);
+    args.extend([
+        "--kaleidoscope".into(),
+        s.kaleidoscope.to_string(),
+        "--hue-shift".into(),
+        s.hue_shift.to_string(),
+        "--saturation".into(),
+        s.saturation.to_string(),
+        "--brightness".into(),
+        s.brightness.to_string(),
+    ]);
+    if s.speed != 1.0 {
+        args.extend(["--speed".into(), s.speed.to_string()]);
+    }
+    if wallpaper && !s.hardcut.is_off() {
+        args.extend(["--hardcut".into(), s.hardcut.as_str().into()]);
+    }
+    // Explicit cycling is live only and cannot be combined with preset-duration.
+    match (wallpaper, s.cycle) {
+        (true, DropCycle::Seconds(n)) => args.extend(["--cycle-seconds".into(), n.to_string()]),
+        (true, DropCycle::Bars(n)) => args.extend(["--cycle-bars".into(), n.to_string()]),
+        _ if !matches!(s.preset, DropPreset::Milk2 { .. }) => {
+            args.extend(["--preset-duration".into(), s.preset_duration.to_string()]);
+        }
+        _ => (),
+    }
+    args.extend(["--beat-sensitivity".into(), s.beat_sensitivity.to_string()]);
+    if f64::from(s.bloom) > 0.0 {
+        args.extend(["--bloom".into(), s.bloom.to_string()]);
+    }
+    for (flag, value) in [("--vignette", s.vignette), ("--chromatic", s.chromatic)] {
+        if f64::from(value) > 0.0 {
+            args.extend([flag.into(), value.to_string()]);
+        }
+    }
+    if !s.mirror.is_off() {
+        args.extend(["--mirror".into(), s.mirror.as_str().into()]);
+    }
+    Ok(args)
+}
+
+fn deck_args(s: &DropSettings) -> Vec<String> {
     let mut args = Vec::new();
     if let Some((flag, path, _)) = external_deck_a(&s.preset) {
         args.extend([flag.to_owned(), path.to_owned()]);
@@ -410,39 +509,21 @@ fn style_for(engine: &Engine, wallpaper: bool) -> io::Result<Vec<String>> {
     } else if let Some(path) = &s.deck_b {
         args.extend(["--deck-b".into(), path.clone()]);
     }
-    args.extend([
-        "--blend-mode".into(),
-        blend_name(s.blend_mode).into(),
-        "--blend-weight".into(),
-        s.blend_weight.to_string(),
-        "--kaleidoscope".into(),
-        s.kaleidoscope.to_string(),
-        "--hue-shift".into(),
-        s.hue_shift.to_string(),
-        "--saturation".into(),
-        s.saturation.to_string(),
-        "--brightness".into(),
-        s.brightness.to_string(),
-    ]);
-    // Explicit cycling is live only and cannot be combined with preset-duration.
-    match (wallpaper, s.cycle) {
-        (true, DropCycle::Seconds(n)) => args.extend(["--cycle-seconds".into(), n.to_string()]),
-        (true, DropCycle::Bars(n)) => args.extend(["--cycle-bars".into(), n.to_string()]),
-        _ => args.extend(["--preset-duration".into(), s.preset_duration.to_string()]),
+    let (blend, weight) = match s.preset {
+        DropPreset::Milk2 {
+            override_blend,
+            override_weight,
+            ..
+        } => (override_blend, override_weight),
+        _ => (true, true),
+    };
+    if blend {
+        args.extend(["--blend-mode".into(), blend_name(s.blend_mode).into()]);
     }
-    args.extend(["--beat-sensitivity".into(), s.beat_sensitivity.to_string()]);
-    if f64::from(s.bloom) > 0.0 {
-        args.extend(["--bloom".into(), s.bloom.to_string()]);
+    if weight {
+        args.extend(["--blend-weight".into(), s.blend_weight.to_string()]);
     }
-    for (flag, value) in [("--vignette", s.vignette), ("--chromatic", s.chromatic)] {
-        if f64::from(value) > 0.0 {
-            args.extend([flag.into(), value.to_string()]);
-        }
-    }
-    if !s.mirror.is_off() {
-        args.extend(["--mirror".into(), s.mirror.as_str().into()]);
-    }
-    Ok(args)
+    args
 }
 
 pub fn args(profile: &ConfirmedProfile, microphone_confirmed: bool) -> io::Result<Vec<String>> {
@@ -464,7 +545,12 @@ pub fn args(profile: &ConfirmedProfile, microphone_confirmed: bool) -> io::Resul
         _ => return Err(io::Error::other("Microphone needs a new confirmation")),
     };
     if let Some(source) = source {
-        args.extend(["--audio".into(), "--audio-source".into(), source.into()]);
+        args.push("--audio".into());
+        if let Some(app) = profile.engine.audio_app() {
+            args.extend(["--audio-app".into(), app.to_owned()]);
+        } else {
+            args.extend(["--audio-source".into(), source.into()]);
+        }
     }
     if let Some(port) = settings(&profile.engine)?.beat_clock.active_port() {
         args.extend(["--beat-clock".into(), port.to_string()]);
@@ -476,13 +562,41 @@ pub struct DropRenderer {
     pub native: NativeRenderer,
     pub audio: AudioMode,
     sequence: u64,
+    transient: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveAction {
+    RandomizeColor(u64),
+    UndoColor,
+    Remash(u64),
+    UndoPreset,
+}
+
+impl LiveAction {
+    fn command(self) -> (&'static str, Option<u64>, &'static str) {
+        match self {
+            Self::RandomizeColor(seed) => ("COLOR_ROLL", Some(seed), "Randomized live color."),
+            Self::UndoColor => ("COLOR_UNDO", None, "Undid the last live color change."),
+            Self::Remash(seed) => ("MASHUP", Some(seed), "Remashed the live preset."),
+            Self::UndoPreset => ("UNDO", None, "Undid the last live preset change."),
+        }
+    }
 }
 
 fn fx(s: &DropSettings) -> String {
+    let prefix = if matches!(s.preset, DropPreset::Milk2 { .. }) {
+        // .milk2 supplies its own blend. An unrelated FX edit must not replace it.
+        String::new()
+    } else {
+        format!(
+            "blend={} weight={} ",
+            blend_name(s.blend_mode),
+            s.blend_weight
+        )
+    };
     format!(
-        "blend={} weight={} kaleido={} mirror={} bloom={} vignette={} chromatic={} hue={} sat={} bright={} beat={}",
-        blend_name(s.blend_mode),
-        s.blend_weight,
+        "{prefix}kaleido={} mirror={} bloom={} vignette={} chromatic={} hue={} sat={} bright={} beat={}",
         s.kaleidoscope,
         s.mirror.as_str(),
         s.bloom,
@@ -520,11 +634,59 @@ impl DropRenderer {
             native,
             audio,
             sequence: 0,
+            transient: false,
         }))
     }
 
+    pub fn live_action(
+        &mut self,
+        action: LiveAction,
+        guard: impl FnMut() -> io::Result<()>,
+    ) -> Result<String, String> {
+        if !self.native.has_control() {
+            return Err("This PaperDrop version does not support live controls.".into());
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let seq = self.sequence;
+        let (verb, seed, success) = action.command();
+        let line = match seed {
+            Some(seed) => format!("{verb} {seq} {seed}\n"),
+            None => format!("{verb} {seq}\n"),
+        };
+        match self
+            .native
+            .control(&line, seq, Instant::now() + Duration::from_secs(2), guard)
+        {
+            Ok(()) => {
+                // The running state no longer stands in for the confirmed profile.
+                self.transient = true;
+                Ok(format!(
+                    "{success} Saved wallpaper and Scenes are unchanged."
+                ))
+            }
+            Err(e) => match crate::native::rejection_reason(&e) {
+                Some("NoColorUndo") => Err("There is no live color change to undo.".into()),
+                Some("NoUndo") => Err("There is no live preset change to undo.".into()),
+                Some("UnknownCommand") => {
+                    Err("This PaperDrop version does not support that live action.".into())
+                }
+                Some(_) => Err(format!("PaperDrop could not apply the live action: {e}.")),
+                None => {
+                    // A missing ACK does not prove that the command failed.
+                    self.transient = true;
+                    Err(format!("Could not confirm the PaperDrop live action: {e}."))
+                }
+            },
+        }
+    }
+
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
+
     pub fn can_update(&self, old: &ConfirmedProfile, new: &ConfirmedProfile) -> bool {
-        if !self.native.has_control()
+        if self.transient
+            || !self.native.has_control()
             || old.selected_output != new.selected_output
             || old.render != new.render
         {
@@ -534,6 +696,10 @@ impl DropRenderer {
             return false;
         };
         a.audio == b.audio
+            && a.audio_app == b.audio_app
+            // Reopen the double preset to recover embedded blend defaults.
+            && (!matches!(a.preset, DropPreset::Milk2 { .. })
+                || (a.blend_mode == b.blend_mode && a.blend_weight == b.blend_weight))
             && a.beat_clock == b.beat_clock
             && a.cycle == b.cycle
             && ((a.deck_b == b.deck_b && a.deck_b_bundled == b.deck_b_bundled)
@@ -589,7 +755,10 @@ impl DropRenderer {
         if fx(old) != next_fx {
             let mut old_with_blend = old.clone();
             old_with_blend.blend_mode = new.blend_mode;
-            if fx(&old_with_blend) == next_fx {
+            if fx(&old_with_blend) == next_fx
+                && old.speed == new.speed
+                && old.hardcut == new.hardcut
+            {
                 match send("BLEND", blend_name(new.blend_mode)) {
                     Ok(()) => return Ok(()),
                     Err(e) if crate::native::is_unknown_command(&e) => (),
@@ -598,7 +767,25 @@ impl DropRenderer {
             }
             // Combined FX updates stay atomic; older engines also take the
             // previous blend modes through FX when BLEND is unavailable.
-            send("FX", &next_fx)?;
+            let mut payload = next_fx;
+            // Older engines accept existing FX keys, but not Round 8 keys.
+            // Include the new keys only when applying (or resetting) them.
+            if old.speed != new.speed || old.hardcut != new.hardcut {
+                use std::fmt::Write;
+                write!(
+                    payload,
+                    " speed={} hardcut={}",
+                    new.speed,
+                    new.hardcut.as_str()
+                )
+                .unwrap();
+            }
+            send("FX", &payload)?;
+        } else if old.speed != new.speed || old.hardcut != new.hardcut {
+            send(
+                "FX",
+                &format!("speed={} hardcut={}", new.speed, new.hardcut.as_str()),
+            )?;
         }
         Ok(())
     }
@@ -681,12 +868,18 @@ while not (root/'drop-lose-output').exists():
     if not command: break
     with (root/'drop-control').open('a') as log:
         log.write(f'{os.getpid()} {command}')
-    verb, seq, _ = command.split(' ', 2)
-    assert verb in ('MASHUP', 'FX', 'PRESET', 'DECK_B', 'BLEND')
+    verb, seq, *payload = command.split()
+    assert verb in ('MASHUP', 'FX', 'PRESET', 'DECK_B', 'BLEND', 'COLOR_ROLL', 'COLOR_UNDO', 'UNDO')
+    if verb in ('COLOR_UNDO', 'UNDO'): assert not payload
+    if verb in ('MASHUP', 'COLOR_ROLL'): assert len(payload) == 1 and 0 <= int(payload[0]) <= 2**64-1
     if (root/'drop-control-stall').exists() or (seq != '1' and (root/'drop-control-stall-after-first').exists()): continue
     reject = (root/'drop-control-error').exists() or (verb in ('PRESET', 'DECK_B') and (root/'drop-legacy-commands').exists())
     if verb == 'BLEND' and (root/'drop-legacy-blend').exists():
         reply = f'ERR {seq} UnknownCommand\n'
+    elif verb == 'COLOR_ROLL' and (root/'drop-legacy-commands').exists():
+        reply = f'ERR {seq} UnknownCommand\n'
+    elif verb in ('COLOR_UNDO', 'UNDO') and (root/'drop-no-undo').exists():
+        reply = f'ERR {seq} {"NoColorUndo" if verb == "COLOR_UNDO" else "NoUndo"}\n'
     else:
         reply = f'ERR {seq} Refused\n' if reject else f'OK {seq}\n'
     os.write(fd, reply.encode())
@@ -700,6 +893,224 @@ sys.exit(0)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use papertoy_profile_store::DropHardcut;
+
+    #[test]
+    fn round8_drop_args_preserve_milk2_blend_and_never_capture_in_offline_styles() {
+        let mut profile = fixture();
+        let Engine::Drop { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        settings.preset = DropPreset::Milk2 {
+            path: "/lost disk/my pair.milk2".into(),
+            override_blend: true,
+            override_weight: false,
+        };
+        settings.audio = AudioMode::SystemPlayback;
+        settings.audio_app = Some("Music app".into());
+        settings.speed = 1.5;
+        let offline = style(&profile.engine).unwrap();
+        assert!(
+            offline
+                .windows(2)
+                .any(|pair| pair == ["--milk2", "/lost disk/my pair.milk2"])
+        );
+        assert!(
+            offline
+                .windows(2)
+                .any(|pair| pair == ["--blend-mode", "mix"])
+        );
+        assert!(offline.windows(2).any(|pair| pair == ["--speed", "1.5"]));
+        for invalid in [
+            "--blend-weight",
+            "--deck-b",
+            "--audio",
+            "--audio-app",
+            "--hardcut",
+        ] {
+            assert!(!offline.iter().any(|arg| arg == invalid));
+        }
+        assert!(args(&profile, false).unwrap().ends_with(&[
+            "--audio".into(),
+            "--audio-app".into(),
+            "Music app".into()
+        ]));
+        let Engine::Drop { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        let seen = std::cell::Cell::new(false);
+        assert!(
+            preflight(settings, &AtomicBool::new(false), |path| {
+                seen.set(true);
+                assert_eq!(path, Path::new("/lost disk/my pair.milk2"));
+                Err(io::ErrorKind::NotFound.into())
+            })
+            .is_err()
+                && seen.get()
+        );
+        settings.preset = DropPreset::Bundled {};
+        settings.hardcut = DropHardcut::Medium;
+        assert!(
+            args(&profile, false)
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair == ["--hardcut", "medium"])
+        );
+        assert!(
+            !style(&profile.engine)
+                .unwrap()
+                .contains(&"--hardcut".into())
+        );
+        assert!(!args(&fixture(), false).unwrap().contains(&"--speed".into()));
+    }
+
+    #[test]
+    fn round8_live_fx_switch_reset_and_transient_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = mock_binary(root);
+        let stop = AtomicBool::new(false);
+        let mut a = fixture();
+        let Engine::Drop { settings } = &mut a.engine else {
+            unreachable!()
+        };
+        settings.audio = AudioMode::SystemPlayback;
+        settings.audio_app = Some("Old app".into());
+        let mut b = a.clone();
+        let Engine::Drop { settings } = &mut b.engine else {
+            unreachable!()
+        };
+        settings.hardcut = DropHardcut::Punchy;
+        settings.speed = 1.25;
+        let mut child = DropRenderer::start(&bin, &a, &stop, || Ok(()), false)
+            .unwrap()
+            .unwrap();
+        child.update(&a, &b, || Ok(())).unwrap();
+        child.update(&b, &a, || Ok(())).unwrap();
+        let Engine::Drop { settings } = &mut b.engine else {
+            unreachable!()
+        };
+        settings.audio_app = Some("New app".into());
+        assert!(!child.can_update(&a, &b));
+        let Engine::Drop { settings } = &mut b.engine else {
+            unreachable!()
+        };
+        settings.audio_app = None;
+        assert!(!child.can_update(&a, &b));
+        fs::write(root.join("drop-no-undo"), "").unwrap();
+        assert!(
+            child
+                .live_action(LiveAction::UndoColor, || Ok(()))
+                .unwrap_err()
+                .contains("no live color")
+        );
+        assert!(
+            child
+                .live_action(LiveAction::UndoPreset, || Ok(()))
+                .unwrap_err()
+                .contains("no live preset")
+        );
+        fs::remove_file(root.join("drop-no-undo")).unwrap();
+        fs::write(root.join("drop-legacy-commands"), "").unwrap();
+        assert!(
+            child
+                .live_action(LiveAction::RandomizeColor(7), || Ok(()))
+                .unwrap_err()
+                .contains("does not support")
+        );
+        assert!(child.can_update(&a, &a));
+        fs::remove_file(root.join("drop-legacy-commands")).unwrap();
+        for action in [
+            LiveAction::RandomizeColor(u64::MAX),
+            LiveAction::UndoColor,
+            LiveAction::Remash(11),
+            LiveAction::UndoPreset,
+        ] {
+            assert!(
+                child
+                    .live_action(action, || Ok(()))
+                    .unwrap()
+                    .contains("Scenes are unchanged")
+            );
+        }
+        assert!(!child.can_update(&a, &a));
+        let transcript = fs::read_to_string(root.join("drop-control")).unwrap();
+        for command in [
+            "FX 1 speed=1.25 hardcut=punchy\n",
+            "FX 2 speed=1 hardcut=off\n",
+            "COLOR_UNDO 3\n",
+            "UNDO 4\n",
+            "COLOR_ROLL 6 18446744073709551615\n",
+            "COLOR_UNDO 7\n",
+            "MASHUP 8 11\n",
+            "UNDO 9\n",
+        ] {
+            assert!(transcript.contains(command), "{transcript}");
+        }
+    }
+
+    #[test]
+    fn milk2_export_publishes_staged_bytes_and_refuses_overwrite_or_single_deck() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("paperdrop");
+        let python = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        fs::write(&bin, format!("{python}\n{}", r#"
+import os, pathlib, sys
+assert sys.argv[1] == '--export-milk2'
+assert 'WAYLAND_DISPLAY' not in os.environ and os.environ['PIPEWIRE_RUNTIME_DIR'] == '/dev/null'
+assert sys.argv[3:] in (['--milk2', '/imported pair.milk2'], ['--deck-b-bundled', '01-everforest-pulse.milk', '--blend-mode', 'mix', '--blend-weight', '0.5'])
+pathlib.Path(sys.argv[2]).write_text('[Preset 1]\nfixture\n[Preset 2]\nfixture\n')
+"#)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = dir.path().join("profile");
+        let run = |settings| {
+            Milk2Export {
+                bin: bin.clone(),
+                profile: profile.clone(),
+                settings,
+                deadline: Instant::now() + Duration::from_secs(3),
+            }
+            .run(&AtomicBool::new(false))
+        };
+        assert!(
+            run(DropSettings::default())
+                .unwrap_err()
+                .contains("both decks")
+        );
+        for settings in [
+            DropSettings {
+                deck_b_bundled: Some("01-everforest-pulse.milk".into()),
+                ..Default::default()
+            },
+            DropSettings {
+                preset: DropPreset::Milk2 {
+                    path: "/imported pair.milk2".into(),
+                    override_blend: false,
+                    override_weight: false,
+                },
+                ..Default::default()
+            },
+        ] {
+            let status = run(settings.clone()).unwrap();
+            let path = profile
+                .join("double-presets")
+                .join(status.strip_prefix("Exported ").unwrap());
+            let raw = fs::read_to_string(path).unwrap();
+            assert!(raw.contains("[Preset 2]"));
+            assert!(run(settings).unwrap_err().contains("already exists"));
+        }
+        assert_eq!(
+            fs::read_dir(profile.join("double-presets"))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert!(!profile.join("launcher.toml").exists());
+    }
 
     #[test]
     fn starter_and_mashup_args_use_only_the_selected_sources() {
