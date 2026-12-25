@@ -3940,6 +3940,28 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
             .key(format!("pipes-theme:{label}")),
         );
     }
+    let mut joints = row()
+        .flex_wrap()
+        .gap(space::S1)
+        .role("group")
+        .label("Joints");
+    for (label, joint) in [
+        ("Classic", PipesJoints::Classic),
+        ("Mixed", PipesJoints::Mixed),
+        ("Teapot", PipesJoints::Teapot),
+        ("Crystal", PipesJoints::Crystal),
+        ("Gear", PipesJoints::Gear),
+    ] {
+        joints = joints.child(
+            crate::displays::choice(k, label, s.pipes.joints == joint, move |s| {
+                s.invalidate_microphone_prompt();
+                s.pipes.touched = true;
+                s.pipes.joints = joint;
+                s.request_preview();
+            })
+            .key(format!("pipes-joints:{label}")),
+        );
+    }
     let camera_finish = section_card(k, "Camera & Finish")
         .child(caption("Camera"))
         .child(
@@ -4052,28 +4074,7 @@ fn pipes_library(s: &Settings, k: &Kit) -> El {
                 .child(caption("Theme"))
                 .child(themes)
                 .child(caption("Joints"))
-                .child(
-                    SegmentedControl::new(
-                        &["Classic", "Mixed", "Teapot", "Crystal", "Gear"],
-                        Some(s.pipes.joints as usize),
-                    )
-                    .label("Joints")
-                    .fit()
-                    .on_pick(|s: &mut Settings, i, _| {
-                        s.invalidate_microphone_prompt();
-                        s.pipes.touched = true;
-                        s.pipes.joints = [
-                            PipesJoints::Classic,
-                            PipesJoints::Mixed,
-                            PipesJoints::Teapot,
-                            PipesJoints::Crystal,
-                            PipesJoints::Gear,
-                        ][i];
-                        s.request_preview();
-                    })
-                    .build(k)
-                    .key("pipes-joints"),
-                ),
+                .child(joints),
         )
         .child(
             section_card(k, "Motion")

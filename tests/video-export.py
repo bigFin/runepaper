@@ -426,8 +426,8 @@ def exercise(d, stack, ffmpeg, ffprobe):
         elif not a.silent:
             push(d, f'{name}-focus-wav-input', 'Leave blank for a silent video')
             d.run('wtype', '-s', '100', '-d', '20', str(wav), '-s', '100')
-        if a.silent or a.source in ('glsl', 'paperx'):
-            # Duration or the GLSL background controls can put Export below the viewport.
+        if a.silent or a.source in ('glsl', 'paperx', 'pipes'):
+            # Clip length and other options can put Export below the viewport.
             P['scroll_details'](d, 7)
 
     stem = {'glsl': 'Magenta', 'pipes': '3d-pipes', 'drop': 'milkdrop', 'paperx': 'xscreensaver'}[a.source]

@@ -74,7 +74,10 @@ def preview_animation(d, label):
 
 def type_field_below(d, label, words, value, *, offset=25):
     def locate():
-        for line in F['read_ui'](d, label, enlarge=True):
+        rect = F['window'](d)['rect']
+        # Read the sidebar without the moving shader preview beside it.
+        crop = (rect['x'], rect['y'], min(310, rect['width']), rect['height'])
+        for line in F['read_ui'](d, label, enlarge=True, crop=crop):
             for i, word in enumerate(line):
                 if ' '.join(w['text'] for w in line[i:]).casefold().startswith(words.casefold()):
                     return int(word['left']) + 12, int(word['top']) + offset
@@ -82,8 +85,9 @@ def type_field_below(d, label, words, value, *, offset=25):
         first = locate()
         if first is not None:
             time.sleep(.35)
-            if locate() == first:
-                return first
+            second = locate()
+            if second is not None and all(abs(a - b) <= 2 for a, b in zip(first, second)):
+                return second
     x, y = until(f'visible settled field label {words}', settled)
     F['click'](d, x, y)
     package['ctrl_key'](d, 'a')
