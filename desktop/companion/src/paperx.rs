@@ -478,7 +478,9 @@ for command in sys.stdin:
     assert verb in ('HACK', 'FPS', 'SCALE', 'TRANSITION', 'FX')
     with (root/'paperx-control').open('a') as log: log.write(command)
     if seq != '1' and (root/'stall-rollback').exists(): continue
-    if verb == 'FX' and (root/'stall-fx').exists(): continue
+    if verb == 'FX':
+        (root/'paperx-live-fx').write_text(value)
+        if (root/'stall-fx').exists(): continue
     if verb == 'TRANSITION' and (root/'legacy-transition').exists():
         os.write(fd, f'ERR {seq} UnknownCommand\n'.encode())
     elif verb in ('FPS', 'SCALE') and (root/'legacy-tuning').exists():

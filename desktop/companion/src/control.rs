@@ -48,14 +48,23 @@ pub enum Command {
     Status,
     Next,
     Prev,
-    Scene { name: String },
+    Scene {
+        name: String,
+    },
     Pause,
     Resume,
     TogglePause,
-    ColorRoll { seed: Option<u64> },
+    ColorRoll {
+        seed: Option<u64>,
+    },
     ColorUndo,
-    Remash { seed: Option<u64> },
+    Remash {
+        seed: Option<u64>,
+    },
     Undo,
+    // Constructed only by the local performance bridge. Not a JSON IPC verb.
+    #[serde(skip)]
+    Knobs(crate::performance::Knobs),
 }
 
 pub type Reply = mpsc::SyncSender<Value>;

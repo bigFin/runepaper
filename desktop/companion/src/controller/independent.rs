@@ -37,22 +37,80 @@ impl Topology {
 
 pub(super) struct Slot {
     pub renderer: OwnedRenderer,
+    // The confirmed launch intent, never a snapshot of performance knobs.
     pub applied: ConfirmedProfile,
     pub generation: u64,
+    pub performance: PerformanceState,
+}
+
+#[derive(Default)]
+pub(super) enum PerformanceState {
+    #[default]
+    Confirmed,
+    Tuned(Box<ConfirmedProfile>),
+    Uncertain,
 }
 
 impl Slot {
     pub(super) fn keeps_confirmed(&self, profile: &ConfirmedProfile) -> bool {
         self.applied == *profile
+            && matches!(self.performance, PerformanceState::Confirmed)
             && !matches!(&self.renderer, OwnedRenderer::Drop(r) if r.is_transient())
     }
 
     pub(super) fn can_update_native(&self, profile: &ConfirmedProfile) -> bool {
+        if !matches!(self.performance, PerformanceState::Confirmed) {
+            return false;
+        }
         match &self.renderer {
             OwnedRenderer::Drop(r) => r.can_update(&self.applied, profile),
             OwnedRenderer::Pipes(r) => r.can_update(&self.applied, profile),
             OwnedRenderer::PaperX(r) => r.can_update(&self.applied, profile),
             _ => false,
+        }
+    }
+
+    pub(super) fn performance_profile(&self) -> Result<&ConfirmedProfile, String> {
+        match &self.performance {
+            PerformanceState::Confirmed => Ok(&self.applied),
+            PerformanceState::Tuned(profile) => Ok(profile),
+            PerformanceState::Uncertain => Err(
+                "Live settings are unconfirmed. Resume or Apply to restore saved playback.".into(),
+            ),
+        }
+    }
+
+    pub(super) fn update_performance(
+        &mut self,
+        next: ConfirmedProfile,
+        guard: impl FnMut() -> io::Result<()>,
+    ) -> Result<(), String> {
+        let previous = self.performance_profile()?.clone();
+        let supported = match &self.renderer {
+            OwnedRenderer::Pipes(r) => r.can_update(&previous, &next),
+            OwnedRenderer::PaperX(r) => r.can_update(&previous, &next),
+            _ => false,
+        };
+        if !supported {
+            return Err("This wallpaper does not support live performance controls.".into());
+        }
+        match Self::update_native(&mut self.renderer, &previous, &next, guard) {
+            Ok(()) => {
+                self.performance = if self.applied == next {
+                    PerformanceState::Confirmed
+                } else {
+                    PerformanceState::Tuned(Box::new(next))
+                };
+                Ok(())
+            }
+            Err(error) => {
+                // A correlated rejection is definitive. A missing ACK, an
+                // interrupted write, or a broken pipe cannot prove no change.
+                if crate::native::rejection_reason(&error).is_none() {
+                    self.performance = PerformanceState::Uncertain;
+                }
+                Err(error.to_string())
+            }
         }
     }
     pub(super) fn update_native(
@@ -81,6 +139,9 @@ pub(super) struct Change {
 }
 
 impl Change {
+    pub(super) fn wallpaper(&self) -> &WallpaperProfile {
+        &self.wallpaper
+    }
     pub(super) fn uses_microphone(&self) -> bool {
         super::playlist_microphone(&self.wallpaper)
     }
@@ -486,8 +547,8 @@ impl Controller {
                 )
             }
             Engine::Drop { .. } => {
-                self.drop_renderer.as_ref().ok_or(crate::drop::MISSING)?;
-                crate::drop::args(&profile, true).map_err(|e| e.to_string())?;
+                let bin = self.drop_renderer.as_ref().ok_or(crate::drop::MISSING)?;
+                crate::drop::args_at(bin, &profile, true).map_err(|e| e.to_string())?;
                 (None, ApplyPlan::StartOrReplace)
             }
             Engine::Pipes { .. } => {
@@ -611,6 +672,7 @@ impl Controller {
             renderer,
             applied: profile,
             generation,
+            performance: Default::default(),
         }))
     }
 
@@ -728,12 +790,45 @@ impl Controller {
         };
         let (prior, _) = self.editable_assignments();
         let topology = self.topology.snapshot();
+        // Adding a peer does not apply to the existing native wallpaper.
+        // Move its slot intact, including its transient performance state.
+        let carried = match (&self.active, c.expected.as_ref().map(|s| &s.profile)) {
+            (ActiveSet::Shared(Some(slot)), Some(WallpaperProfile::LegacyNamed(previous)))
+                if matches!(
+                    slot.renderer,
+                    OwnedRenderer::PaperX(_) | OwnedRenderer::Pipes(_)
+                ) && self.renderer_matches_saved
+                    && slot.applied == *previous
+                    && !from_quiet
+                    && !c.restore
+                    && !c.scene =>
+            {
+                match &previous.selected_output {
+                    DisplayTarget::Named(key)
+                        if change.target.as_ref().is_some_and(|target| target != key)
+                            && topology
+                                .as_ref()
+                                .is_none_or(|outputs| outputs.contains(key))
+                            && assignments.get(key) == prior.get(key)
+                            && assignments.contains_key(key) =>
+                    {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let mut prepared = Vec::new();
         let mut skipped = Vec::new();
         let mut requested = BTreeSet::new();
         let mut resume_disconnected = BTreeSet::new();
         let mut microphone = None;
         for (key, assignment) in assignments {
+            if carried.as_ref() == Some(key) {
+                requested.insert(key.clone());
+                continue;
+            }
             if change
                 .restore_only
                 .as_ref()
@@ -911,7 +1006,16 @@ impl Controller {
         let shared_matches = self.renderer_matches_saved
             && matches!(&self.active, ActiveSet::Shared(Some(slot))
                 if c.expected.as_ref().and_then(|p| p.profile.single()) == Some(&slot.applied));
-        self.take_renderer();
+        if let Some(key) = &carried {
+            let ActiveSet::Shared(Some(slot)) =
+                std::mem::replace(&mut self.active, ActiveSet::Shared(None))
+            else {
+                unreachable!("carried native slot checked above");
+            };
+            self.active = ActiveSet::Independent(BTreeMap::from([(key.clone(), slot)]));
+        } else {
+            self.take_renderer();
+        }
         if self.active.named_mut().is_none() {
             self.active = ActiveSet::Independent(BTreeMap::new());
         }
@@ -1112,6 +1216,16 @@ impl Controller {
                             wallpaper.clone(),
                             c.expected.as_ref(),
                         ));
+                        if let Some(key) = &carried
+                            && let Some(slot) =
+                                self.active.named_mut().and_then(|slots| slots.get_mut(key))
+                        {
+                            // Independent launch profiles store overrides separately.
+                            slot.applied.overrides.clear();
+                            if let PerformanceState::Tuned(profile) = &mut slot.performance {
+                                profile.overrides.clear();
+                            }
+                        }
                         for (key, profile) in std::mem::take(&mut trials) {
                             if self.slot_control(&key, 2, id, &[], &stop) != Ok(wire::FINALIZED) {
                                 self.remove_slot(&key);
@@ -1269,19 +1383,31 @@ impl Controller {
                     }
                 }
                 if previous_shared {
-                    self.paused = self.saved.is_some();
-                    if !shared_matches {
+                    if let Some(key) = &carried
+                        && let Some(slot) = self.active.named_mut().unwrap().remove(key)
+                    {
+                        self.active = ActiveSet::Shared(Some(slot));
+                        self.paused = false;
+                    } else if !shared_matches {
+                        self.paused = self.saved.is_some();
                         let why = result.unwrap_err();
                         return Err(format!("{why} {}", self.needs_inspection("The saved shared wallpaper was not the one playing; no wallpaper was restarted")));
-                    }
-                    if c.expected
-                        .as_ref()
-                        .and_then(|p| p.profile.single())
-                        .is_some_and(|p| !p.engine.audio_mode().uses_microphone())
-                    {
-                        let _ = self.restore_previous(gate, id, emit);
+                    } else {
+                        self.paused = self.saved.is_some();
+                        if c.expected
+                            .as_ref()
+                            .and_then(|p| p.profile.single())
+                            .is_some_and(|p| !p.engine.audio_mode().uses_microphone())
+                        {
+                            let _ = self.restore_previous(gate, id, emit);
+                        }
                     }
                 }
+            }
+            if let Some(key) = &carried {
+                // If rollback could not establish the old launcher identity,
+                // do not retain a provisional independent assignment.
+                self.remove_slot(key);
             }
             if let Some(message) = waiting_for
                 && !self.recovery

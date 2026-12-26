@@ -19,8 +19,7 @@ use std::{
 pub struct MashupExport {
     pub bin: PathBuf,
     pub profile: PathBuf,
-    pub seed: u64,
-    pub source: Option<String>,
+    pub preset: DropPreset,
     pub deadline: Instant,
 }
 
@@ -28,23 +27,37 @@ impl MashupExport {
     pub fn run(self, cancelled: &AtomicBool) -> Result<String, String> {
         let export = || -> io::Result<String> {
             DropSettings {
-                preset: DropPreset::Mashup {
-                    seed: self.seed,
-                    dir: self.source.clone(),
-                },
+                preset: self.preset.clone(),
                 ..Default::default()
             }
             .validate()
             .map_err(io::Error::other)?;
-            let mut args = vec!["--mashup-seed".into(), self.seed.to_string()];
-            if let Some(dir) = self.source {
-                args.extend(["--mashup-dir".into(), dir]);
-            }
+            let (name, args) = match &self.preset {
+                DropPreset::Mashup { seed, dir } => {
+                    let mut args = vec!["--mashup-seed".into(), seed.to_string()];
+                    if let Some(dir) = dir {
+                        args.extend(["--mashup-dir".into(), dir.clone()]);
+                    }
+                    (format!("mashup-{seed}.milk"), args)
+                }
+                preset @ DropPreset::MashupSlots { .. } => {
+                    let mut hash = blake3::Hasher::new();
+                    for name in preset.mashup_slots().unwrap() {
+                        hash.update(name.as_bytes());
+                        hash.update(b"\0");
+                    }
+                    (
+                        format!("mashup-dna-{}.milk", &hash.finalize().to_hex()[..12]),
+                        slot_args(&self.bin, preset)?.into(),
+                    )
+                }
+                _ => return Err(io::Error::other("Choose a mashup first")),
+            };
             export_preset(
                 &self.bin,
                 &self.profile,
                 "mashups",
-                &format!("mashup-{}.milk", self.seed),
+                &name,
                 "--export-mashup",
                 &args,
                 self.deadline,
@@ -70,7 +83,7 @@ impl Milk2Export {
                 return Err(io::Error::other("Select both decks or a .milk2 file"));
             }
             // Selector and blend intent only. No render, audio, clock or cycle options.
-            let args = deck_args(&self.settings);
+            let args = deck_args(&self.settings, Some(&self.bin))?;
             let mut hash = blake3::Hasher::new();
             for arg in &args {
                 hash.update(arg.as_bytes());
@@ -181,8 +194,10 @@ if sys.argv[4] == '2':
     let request = |seed, millis| MashupExport {
         bin: bin.clone(),
         profile: profile.clone(),
-        seed,
-        source: Some("/mock presets".into()),
+        preset: DropPreset::Mashup {
+            seed,
+            dir: Some("/mock presets".into()),
+        },
         deadline: Instant::now() + Duration::from_millis(millis),
     };
     let stop = AtomicBool::new(false);
@@ -397,6 +412,7 @@ fn external_deck_a(preset: &DropPreset) -> Option<(&'static str, &str, bool)> {
     match preset {
         DropPreset::Bundled {}
         | DropPreset::BundledPreset { .. }
+        | DropPreset::MashupSlots { .. }
         | DropPreset::Mashup { dir: None, .. } => None,
         DropPreset::File { path } => Some(("--preset", path.as_str(), false)),
         DropPreset::Milk2 { path, .. } => Some(("--milk2", path.as_str(), false)),
@@ -444,14 +460,19 @@ pub fn preflight(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn style(engine: &Engine) -> io::Result<Vec<String>> {
-    style_for(engine, false)
+    style_for(engine, false, None)
 }
 
-fn style_for(engine: &Engine, wallpaper: bool) -> io::Result<Vec<String>> {
+pub fn style_at(bin: &Path, engine: &Engine) -> io::Result<Vec<String>> {
+    style_for(engine, false, Some(bin))
+}
+
+fn style_for(engine: &Engine, wallpaper: bool, bin: Option<&Path>) -> io::Result<Vec<String>> {
     let s = settings(engine)?;
     s.validate().map_err(io::Error::other)?;
-    let mut args = deck_args(s);
+    let mut args = deck_args(s, bin)?;
     args.extend([
         "--kaleidoscope".into(),
         s.kaleidoscope.to_string(),
@@ -492,7 +513,46 @@ fn style_for(engine: &Engine, wallpaper: bool) -> io::Result<Vec<String>> {
     Ok(args)
 }
 
-fn deck_args(s: &DropSettings) -> Vec<String> {
+fn slot_args(bin: &Path, preset: &DropPreset) -> io::Result<[String; 2]> {
+    let cwd = std::env::current_dir()?;
+    let catalog = if let Some(path) = std::env::var_os("PAPERDROP_PRESETS_DIR") {
+        if path.is_empty() {
+            return Err(io::Error::other("PAPERDROP_PRESETS_DIR is empty"));
+        }
+        cwd.join(path)
+    } else {
+        let exe = bin.canonicalize()?;
+        let installed = exe
+            .parent()
+            .unwrap_or(&cwd)
+            .join("../share/paperdrop/presets");
+        if installed.is_dir() {
+            installed
+        } else {
+            cwd.join("presets")
+        }
+    }
+    .canonicalize()?;
+    let mut paths = Vec::with_capacity(4);
+    for name in preset.mashup_slots().unwrap() {
+        let path = catalog.join(name);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err(io::Error::other(format!(
+                "Bundled mashup preset not found: {name}"
+            )));
+        }
+        let path = path
+            .to_str()
+            .filter(|path| !path.contains(','))
+            .ok_or_else(|| {
+                io::Error::other("The PaperDrop preset catalog path must be UTF-8 without commas")
+            })?;
+        paths.push(path.to_owned());
+    }
+    Ok(["--mashup".into(), paths.join(",")])
+}
+
+fn deck_args(s: &DropSettings, bin: Option<&Path>) -> io::Result<Vec<String>> {
     let mut args = Vec::new();
     if let Some((flag, path, _)) = external_deck_a(&s.preset) {
         args.extend([flag.to_owned(), path.to_owned()]);
@@ -502,6 +562,10 @@ fn deck_args(s: &DropSettings) -> Vec<String> {
             args.extend(["--bundled-preset".into(), name.clone()])
         }
         DropPreset::Mashup { seed, .. } => args.extend(["--mashup-seed".into(), seed.to_string()]),
+        preset @ DropPreset::MashupSlots { .. } => args.extend(slot_args(
+            bin.ok_or_else(|| io::Error::other("Mashup DNA needs a PaperDrop installation"))?,
+            preset,
+        )?),
         _ => (),
     }
     if let Some(name) = &s.deck_b_bundled {
@@ -523,12 +587,29 @@ fn deck_args(s: &DropSettings) -> Vec<String> {
     if weight {
         args.extend(["--blend-weight".into(), s.blend_weight.to_string()]);
     }
-    args
+    Ok(args)
 }
 
+#[cfg(test)]
 pub fn args(profile: &ConfirmedProfile, microphone_confirmed: bool) -> io::Result<Vec<String>> {
+    launch_args(profile, microphone_confirmed, None)
+}
+
+pub fn args_at(
+    bin: &Path,
+    profile: &ConfirmedProfile,
+    microphone_confirmed: bool,
+) -> io::Result<Vec<String>> {
+    launch_args(profile, microphone_confirmed, Some(bin))
+}
+
+fn launch_args(
+    profile: &ConfirmedProfile,
+    microphone_confirmed: bool,
+    bin: Option<&Path>,
+) -> io::Result<Vec<String>> {
     profile.validate().map_err(io::Error::other)?;
-    let mut args = style_for(&profile.engine, true)?;
+    let mut args = style_for(&profile.engine, true, bin)?;
     if let DisplayTarget::Named(name) = &profile.selected_output {
         if !crate::wire::valid_output(name) {
             return Err(io::Error::other("Expected one literal output name"));
@@ -614,6 +695,38 @@ fn fx(s: &DropSettings) -> String {
 }
 
 impl DropRenderer {
+    pub fn performance_knobs(
+        &mut self,
+        knobs: crate::performance::Knobs,
+        guard: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        use crate::performance::Knob;
+        use std::fmt::Write;
+        self.sequence = self.sequence.wrapping_add(1);
+        let seq = self.sequence;
+        let mut line = format!("FX {seq}");
+        for (knob, value) in knobs {
+            let key = match knob {
+                Knob::Weight => "weight",
+                Knob::Bloom => "bloom",
+                Knob::DropSpeed => "speed",
+                Knob::Kaleido => "kaleido",
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            };
+            write!(line, " {key}={value}").unwrap();
+        }
+        line.push('\n');
+        let result =
+            self.native
+                .control(&line, seq, Instant::now() + Duration::from_secs(2), guard);
+        if result
+            .as_ref()
+            .map_or_else(|e| crate::native::rejection_reason(e).is_none(), |_| true)
+        {
+            self.transient = true;
+        }
+        result
+    }
     pub fn start(
         bin: &Path,
         profile: &ConfirmedProfile,
@@ -622,7 +735,7 @@ impl DropRenderer {
         microphone_confirmed: bool,
     ) -> io::Result<Option<Self>> {
         let audio = settings(&profile.engine)?.audio;
-        let args = args(profile, microphone_confirmed)?;
+        let args = args_at(bin, profile, microphone_confirmed)?;
         let native = NativeRenderer::start_compatible(
             "MilkDrop",
             bin,
@@ -1114,6 +1227,107 @@ pathlib.Path(sys.argv[2]).write_text('[Preset 1]\nfixture\n[Preset 2]\nfixture\n
             2
         );
         assert!(!profile.join("launcher.toml").exists());
+    }
+
+    #[test]
+    fn dna_uses_the_same_four_absolute_paths_in_wallpaper_preview_and_both_exports() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin/paperdrop");
+        fs::create_dir(bin.parent().unwrap()).unwrap();
+        let catalog = root.path().join("share/paperdrop/presets");
+        fs::create_dir_all(&catalog).unwrap();
+        let names = [
+            "1 motion.milk",
+            "2 overlay.milk",
+            "3 warp.milk",
+            "4 comp.milk",
+        ];
+        for name in names {
+            fs::write(catalog.join(name), "test milk").unwrap();
+        }
+        let python = include_str!("controller/mock_renderer.py")
+            .lines()
+            .next()
+            .unwrap();
+        let log = root.path().join("calls");
+        fs::write(&bin, format!("{python}\nimport json, pathlib, sys\nwith open({log:?}, 'a') as f: print(json.dumps(sys.argv[1:]), file=f)\npathlib.Path(sys.argv[2]).write_text('test export')\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let [motion, overlays, warp, comp] = names.map(str::to_owned);
+        let preset = DropPreset::MashupSlots {
+            motion,
+            overlays,
+            warp,
+            comp,
+        };
+        let mut profile = fixture();
+        let settings = DropSettings {
+            preset: preset.clone(),
+            deck_b_bundled: Some("b.milk".into()),
+            ..Default::default()
+        };
+        profile.engine = Engine::Drop {
+            settings: settings.clone(),
+        };
+        let expected: Vec<_> = names.iter().map(|name| catalog.join(name)).collect();
+        let check =
+            |argv: &[String]| {
+                let mashup = argv.iter().position(|arg| arg == "--mashup").unwrap();
+                let paths: Vec<_> = argv[mashup + 1]
+                    .split(',')
+                    .map(|part| Path::new(part).canonicalize().unwrap())
+                    .collect();
+                assert_eq!(paths, expected);
+                assert!(!argv.iter().any(|arg| arg == "--mashup-dir"
+                    || arg == "--mashup-seed"
+                    || arg == "--audio"));
+            };
+        check(&style_at(&bin, &profile.engine).unwrap());
+        check(&launch_args(&profile, false, Some(&bin)).unwrap());
+        let out = root.path().join("profile");
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        MashupExport {
+            bin: bin.clone(),
+            profile: out.clone(),
+            preset,
+            deadline,
+        }
+        .run(&stop)
+        .unwrap();
+        Milk2Export {
+            bin: bin.clone(),
+            profile: out,
+            settings,
+            deadline,
+        }
+        .run(&stop)
+        .unwrap();
+        let data = fs::read_to_string(log).unwrap();
+        let calls: Vec<Vec<String>> = data
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][0], "--export-mashup");
+        assert_eq!(calls[1][0], "--export-milk2");
+        assert!(!calls[0].iter().any(|arg| arg == "--deck-b-bundled"));
+        assert!(
+            calls[1]
+                .windows(2)
+                .any(|pair| pair == ["--deck-b-bundled", "b.milk"])
+        );
+        for call in calls {
+            check(&call);
+        }
+        fs::remove_file(&expected[3]).unwrap();
+        symlink(&expected[0], &expected[3]).unwrap();
+        assert!(
+            style_at(&bin, &profile.engine)
+                .unwrap_err()
+                .to_string()
+                .contains(names[3])
+        );
     }
 
     #[test]

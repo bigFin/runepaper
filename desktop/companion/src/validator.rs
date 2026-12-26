@@ -571,7 +571,7 @@ pub fn preview_drop(request: &StillPreview) -> Result<Vec<u8>, String> {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("still.png");
         let mut cmd = Command::new(bin);
-        cmd.args(crate::drop::style(engine)?)
+        cmd.args(crate::drop::style_at(bin, engine)?)
             .arg("--export-still-png")
             .arg(&output)
             .args([

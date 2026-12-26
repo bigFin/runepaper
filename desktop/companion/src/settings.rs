@@ -1,5 +1,6 @@
 mod control;
 mod milkdrop;
+mod performance;
 mod xscreen;
 
 pub(super) struct Search(Vec<String>);
@@ -30,6 +31,7 @@ impl Search {
     }
 }
 pub(crate) use milkdrop::DropDraft;
+pub(crate) use performance::Performance;
 pub(crate) use xscreen::Draft as PaperXDraft;
 
 use crate::catalog::{Command, Listing};
@@ -456,6 +458,7 @@ impl PipesDraft {
 
 #[derive(Default)]
 pub struct Settings {
+    pub(crate) performance: Performance,
     pub(super) file_drop_notice: String,
     pub(super) file_drop_pending: bool,
     pub(super) pipes_search: rune::TextEdit,
@@ -2591,6 +2594,9 @@ impl Settings {
         let mut r = r;
         let completion = r.control_completion.take();
         self.apply_report(r);
+        if !self.playback_switch_disabled() {
+            self.sync_performance(false);
+        }
         if let Some((reply, result)) = completion {
             let _ = reply.try_send(result);
         }
@@ -3855,7 +3861,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     .py(space::S3)
                     .gap(space::S3)
                     .child(match s.page {
-                        Page::AppSettings => app_settings(s, k),
+                        Page::AppSettings => app_settings(s, k, &mut layer),
                         Page::Experimental => experimental(s, k, &mut layer),
                         Page::Wallpaper => unreachable!(),
                     }),
@@ -3906,7 +3912,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         let wide = width >= LIBRARY_SPLIT_WIDTH;
         let (library, details) = match s.workspace {
             Workspace::Pipes => (pipes_library(s, k), pipes_details(s, k)),
-            Workspace::Drop => (milkdrop::library(s, k), milkdrop::details(s, k)),
+            Workspace::Drop => (milkdrop::library(s, k, &mut layer), milkdrop::details(s, k)),
             Workspace::PaperX => (xscreen::library(s, k), xscreen::details(s, k)),
             _ => (library(s, k, wide), details(s, k, height)),
         };
@@ -5114,7 +5120,7 @@ fn updates_card(s: &Settings, k: &Kit) -> Option<El> {
     )
 }
 
-fn app_settings(s: &Settings, k: &Kit) -> El {
+fn app_settings(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
     let quiet = section_card(k, "Quiet Mode")
         .child(caption(k, "Quiet mode stops wallpaper rendering, audio capture, and automatic previews across RunePaper until you turn it off."))
         .child(text(s.quiet.status()).font(k.ty.body_medium).color(k.c.text_base).wrap())
@@ -5177,6 +5183,7 @@ fn app_settings(s: &Settings, k: &Kit) -> El {
         .child(startup(s, k))
         .child(screensaver)
         .child(folders)
+        .child(performance::view(s, k, layer))
 }
 
 fn meter_controls(s: &Settings, k: &Kit, page: Page) -> El {

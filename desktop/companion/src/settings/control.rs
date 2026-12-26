@@ -8,7 +8,7 @@ use crate::{
 use papertoy_profile_store::{DropPreset, Engine, PaperToyContent};
 use serde_json::{Value, json};
 
-fn seed(value: Option<u64>) -> u64 {
+pub(super) fn seed(value: Option<u64>) -> u64 {
     use std::hash::{BuildHasher, RandomState};
     value.unwrap_or_else(|| RandomState::new().hash_one(Instant::now()))
 }
@@ -20,7 +20,7 @@ impl Settings {
         }
     }
 
-    fn control_inner(
+    pub(super) fn control_inner(
         &mut self,
         Request { monitor, command }: Request,
         reply: &Reply,
@@ -170,6 +170,22 @@ impl Settings {
                 Action::DropLive(target, LiveAction::Remash(seed(value)))
             }
             Command::Undo if drop_live => Action::DropLive(target, LiveAction::UndoPreset),
+            Command::Knobs(mut knobs) => {
+                if !running {
+                    return Err(reject(
+                        "NotRunning",
+                        "No running wallpaper for performance controls.",
+                    ));
+                }
+                knobs.retain(|knob, _| {
+                    self.control_engine(target.as_deref().or(monitor.as_deref()))
+                        .is_some_and(|engine| knob.accepts(engine))
+                });
+                if knobs.is_empty() {
+                    return Ok(());
+                }
+                Action::PerformanceKnobs(target, knobs)
+            }
             _ => return Err(missing_drop()),
         };
         let live = matches!(action, Action::DropLive(..));
@@ -254,7 +270,7 @@ impl Settings {
             let (kind, preset, shader) = engine_info(engine);
             (name, json!({"running":running, "paused":!running && engine.is_some(), "engine":kind, "preset":preset, "shader":shader, "scene":scene, "beat_clock":beat_clock}))
         }).collect();
-        json!({"ok":true, "running":self.control_running(monitor), "paused": if monitor.is_some() { !self.control_running(monitor) && self.control_engine(monitor).is_some() } else { self.playback == Playback::Paused }, "ready":!self.playback_switch_disabled(), "playback":format!("{:?}",self.playback).to_ascii_lowercase(), "quiet":format!("{:?}", self.quiet).to_ascii_lowercase(), "monitors":monitors})
+        json!({"ok":true, "running":self.control_running(monitor), "paused": if monitor.is_some() { !self.control_running(monitor) && self.control_engine(monitor).is_some() } else { self.playback == Playback::Paused }, "ready":!self.playback_switch_disabled(), "playback":format!("{:?}",self.playback).to_ascii_lowercase(), "quiet":format!("{:?}", self.quiet).to_ascii_lowercase(), "monitors":monitors, "performance_status": self.performance.notice()})
     }
 }
 
@@ -323,6 +339,7 @@ fn engine_info(engine: Option<&Engine>) -> (Option<&'static str>, Value, Option<
                 | DropPreset::File { path }
                 | DropPreset::Milk2 { path, .. } => json!(path),
                 DropPreset::Mashup { seed, .. } => json!(format!("Mashup {seed}")),
+                DropPreset::MashupSlots { .. } => json!("Mashup DNA Mixer"),
             },
             None,
         ),

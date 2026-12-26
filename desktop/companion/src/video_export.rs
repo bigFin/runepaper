@@ -350,11 +350,11 @@ fn scene_source(
             s.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
             crate::pipes::style(engine),
         ),
-        Engine::Drop { .. } => (
-            Choice::Drop,
-            s.drop_renderer.clone().ok_or(crate::drop::MISSING)?,
-            crate::drop::style(engine),
-        ),
+        Engine::Drop { .. } => {
+            let bin = s.drop_renderer.clone().ok_or(crate::drop::MISSING)?;
+            let style = crate::drop::style_at(&bin, engine);
+            (Choice::Drop, bin, style)
+        }
         Engine::PaperX { .. } => (
             Choice::PaperX,
             s.paperx_renderer.clone().ok_or(paperx::MISSING)?,
@@ -386,11 +386,16 @@ fn draft_source(s: &Settings) -> Result<Source, String> {
             bin: s.pipes_renderer.clone().ok_or(crate::pipes::MISSING)?,
             style: crate::pipes::style(&s.pipes.engine_for(false)?).map_err(|e| e.to_string())?,
         },
-        Choice::Drop => Source::Native {
-            choice: Choice::Drop,
-            bin: s.drop_renderer.clone().ok_or(crate::drop::MISSING)?,
-            style: crate::drop::style(&s.drop_draft.engine(true)?).map_err(|e| e.to_string())?,
-        },
+        Choice::Drop => {
+            let bin = s.drop_renderer.clone().ok_or(crate::drop::MISSING)?;
+            let style = crate::drop::style_at(&bin, &s.drop_draft.engine(true)?)
+                .map_err(|e| e.to_string())?;
+            Source::Native {
+                choice: Choice::Drop,
+                bin,
+                style,
+            }
+        }
         Choice::PaperX => Source::Native {
             choice: Choice::PaperX,
             bin: s.paperx_renderer.clone().ok_or(paperx::MISSING)?,

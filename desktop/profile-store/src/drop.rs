@@ -19,6 +19,12 @@ pub enum DropPreset {
         #[serde(skip_serializing_if = "Option::is_none")]
         dir: Option<String>,
     },
+    MashupSlots {
+        motion: String,
+        overlays: String,
+        warp: String,
+        comp: String,
+    },
     File {
         path: String,
     },
@@ -53,6 +59,20 @@ mod mashup_seed {
 impl Default for DropPreset {
     fn default() -> Self {
         Self::Bundled {}
+    }
+}
+
+impl DropPreset {
+    pub fn mashup_slots(&self) -> Option<[&str; 4]> {
+        match self {
+            Self::MashupSlots {
+                motion,
+                overlays,
+                warp,
+                comp,
+            } => Some([motion, overlays, warp, comp]),
+            _ => None,
+        }
     }
 }
 
@@ -292,6 +312,14 @@ impl DropSettings {
         match &self.preset {
             DropPreset::Bundled {} | DropPreset::Mashup { dir: None, .. } => (),
             DropPreset::BundledPreset { name } => validate_bundled_preset(name)?,
+            preset @ DropPreset::MashupSlots { .. } => {
+                for name in preset.mashup_slots().unwrap() {
+                    validate_bundled_preset(name)?;
+                    if name.contains(',') {
+                        return Err("Mashup DNA preset names cannot contain commas.");
+                    }
+                }
+            }
             DropPreset::Mashup {
                 dir: Some(path), ..
             } => validate_path(path, None)?,

@@ -43,7 +43,7 @@ impl Document {
         let (bin, args, header, beat): (_, _, &[u8], _) = match self {
             Self::Drop(bin, engine) => (
                 bin,
-                crate::drop::style(engine)?,
+                crate::drop::style_at(bin, engine)?,
                 b"paperdrop-live/1 384 216 rgba8\n",
                 true,
             ),

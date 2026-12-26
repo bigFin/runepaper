@@ -486,6 +486,36 @@ fn control_worker_refuses_microphone_from_current_disk_and_rechecks_quiet_epoch(
     assert!(!c.active.is_running() && c.microphone_prompt.is_none());
 }
 
+#[test]
+fn active_osc_port_rejects_conflicting_wallpaper_before_replacing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = quiet_fixture(root.path());
+    c.work(Job(1, audio_apply(root.path(), AudioMode::Off, 100), 0))
+        .unwrap();
+    let old = c.saved.clone().unwrap();
+    let mut colliding = old.profile.single().unwrap().clone();
+    let store::Engine::PaperToy { audio, .. } = &mut colliding.engine else {
+        unreachable!()
+    };
+    audio.beat_clock.enabled = true;
+    audio.beat_clock.port = 41921;
+    c.performance_port.store(41921, Ordering::Release);
+    assert_eq!(
+        c.work(Job(2, Action::ApplyScene(colliding.clone().into()), 0))
+            .unwrap_err(),
+        crate::performance::PORT_CONFLICT
+    );
+    assert_eq!(c.saved.as_ref(), Some(&old));
+    assert!(c.active.is_running());
+    c.performance_port.store(0, Ordering::Release);
+    assert_ne!(
+        c.work(Job(3, Action::ApplyScene(colliding.into()), 0))
+            .err()
+            .as_deref(),
+        Some(crate::performance::PORT_CONFLICT)
+    );
+}
+
 fn monitor_apply(
     root: &Path,
     output: &str,
@@ -3945,6 +3975,201 @@ fn legacy_named_scene_recall_preserves_v3_and_replaces_the_assignment_set() {
         c.report(2, String::new(), false).running_outputs,
         BTreeSet::from(["DP-1".to_owned()])
     );
+}
+
+#[test]
+fn performance_knobs_preserve_legacy_native_wallpaper_when_adding_a_monitor() {
+    use crate::performance::Knob;
+    for paperx in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut c = multi_fixture(root);
+        c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+        c.pipes_renderer = Some(crate::pipes::mock_binary(root));
+        let (mut profile, knob, pid_file) = if paperx {
+            (
+                crate::paperx::fixture("glmatrix"),
+                Knob::Xglow,
+                "paperx-pid",
+            )
+        } else {
+            (crate::pipes::fixture(), Knob::PipesSpeed, "native")
+        };
+        profile.selected_output = DisplayTarget::Named("DP-1".into());
+        let apply = if paperx {
+            Action::ApplyPaperX
+        } else {
+            Action::ApplyPipes
+        };
+        c.work(Job(1, apply(profile.clone()), 0)).unwrap();
+        assert!(matches!(
+            c.saved.as_ref().unwrap().profile,
+            WallpaperProfile::LegacyNamed(_)
+        ));
+        let pid = fs::read_to_string(root.join(pid_file)).unwrap();
+        c.performance_knobs(None, [(knob, 0.75)].into()).unwrap();
+        let peer = |shader| monitor_apply(root, "DP-2", shader, AudioMode::Off, 100, None);
+        let fail_start = root.join("fail-start-DP-2");
+        fs::write(&fail_start, "").unwrap();
+        assert!(c.work(Job(2, peer("reject"), 0)).is_err());
+        fs::remove_file(fail_start).unwrap();
+        assert!(matches!(c.active, ActiveSet::Shared(Some(_))));
+        assert_eq!(fs::read_to_string(root.join(pid_file)).unwrap(), pid);
+        c.work(Job(3, peer("silent"), 0)).unwrap();
+        assert_eq!(
+            c.report(3, String::new(), false).running_outputs,
+            BTreeSet::from(["DP-1".into(), "DP-2".into()])
+        );
+        let peer_pid = monitor_pid(root, "DP-2");
+        assert!(Path::new("/proc").join(&pid).exists());
+        assert_eq!(fs::read_to_string(root.join(pid_file)).unwrap(), pid);
+        let slot = &c.active.named_mut().unwrap()["DP-1"];
+        assert_eq!(slot.applied, profile);
+        assert!(!slot.keeps_confirmed(&profile));
+        let result = ipc_job(&mut c, 4, Action::Resume, Some("DP-1"));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!Path::new("/proc").join(pid).exists());
+        assert!(c.active.named_mut().unwrap()["DP-1"].keeps_confirmed(&profile));
+        assert!(peer_pid.exists());
+        assert_eq!(monitor_pid(root, "DP-2"), peer_pid);
+    }
+}
+
+#[test]
+fn performance_knob_missing_ack_is_restored_by_resume() {
+    use crate::performance::Knob;
+    for independent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut c = multi_fixture(root);
+        c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+        let mut profile = crate::paperx::fixture("glmatrix");
+        let target = independent.then_some("DP-1");
+        if let Some(key) = target {
+            profile.selected_output = DisplayTarget::Named(key.into());
+        }
+        let action = Action::ApplyPaperX(profile);
+        c.work(Job(
+            1,
+            if independent {
+                Action::PerMonitor(Box::new(action))
+            } else {
+                action
+            },
+            0,
+        ))
+        .unwrap();
+        let pid_file = root.join("paperx-pid");
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let args = paperx_launch_settings(root);
+        let launcher = fs::read(c.dir.join("launcher.toml")).unwrap();
+        fs::write(root.join("stall-fx"), "").unwrap();
+        let knobs = || [(Knob::Xglow, 0.75)].into();
+        let err = c
+            .performance_knobs(target.map(str::to_owned), knobs())
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            fs::read_to_string(root.join("paperx-live-fx"))
+                .unwrap()
+                .contains("glow=0.75")
+        );
+        assert!(Path::new("/proc").join(&pid).exists());
+        assert!(
+            c.performance_knobs(target.map(str::to_owned), knobs())
+                .unwrap_err()
+                .contains("unconfirmed")
+        );
+        let result = ipc_job(&mut c, 2, Action::Resume, target);
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!Path::new("/proc").join(&pid).exists());
+        assert_ne!(fs::read_to_string(pid_file).unwrap(), pid);
+        assert_eq!(paperx_launch_settings(root), args);
+        assert_eq!(fs::read(c.dir.join("launcher.toml")).unwrap(), launcher);
+        let result = ipc_job(&mut c, 3, Action::Resume, target);
+        assert!(result.to_string().contains("already running"), "{result}");
+    }
+}
+
+fn paperx_launch_settings(root: &Path) -> String {
+    let launch = fs::read_to_string(root.join("paperx-args")).unwrap();
+    let mut args = launch.lines();
+    let mut settings = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--status-fd" {
+            assert!(args.next().unwrap().parse::<u32>().is_ok());
+        } else {
+            settings.push(arg);
+        }
+    }
+    settings.join("\n")
+}
+
+#[test]
+fn performance_knobs_require_fresh_mic_consent_when_restoring_confirmed_settings() {
+    use crate::performance::Knob;
+    for independent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut c = multi_fixture(root);
+        c.paperx_renderer = Some(crate::paperx::mock_binary(root));
+        fs::write(root.join("allow-audio"), "").unwrap();
+        let target = independent.then_some("DP-1");
+        let mut profile = crate::paperx::fixture("glmatrix");
+        if let Some(key) = target {
+            profile.selected_output = DisplayTarget::Named(key.into());
+        }
+        let store::Engine::PaperX { settings } = &mut profile.engine else {
+            unreachable!()
+        };
+        settings.audio_mode = AudioMode::Microphone;
+        let apply = || {
+            let action = Action::ApplyPaperX(profile.clone());
+            if independent {
+                Action::PerMonitor(Box::new(action))
+            } else {
+                action
+            }
+        };
+        assert!(
+            c.work(Job(1, apply(), 0))
+                .unwrap_err()
+                .contains("microphone")
+        );
+        c.work(Job(2, Action::ConfirmMicrophone(1), 0)).unwrap();
+        let pid_file = root.join("paperx-pid");
+        let args = paperx_launch_settings(root);
+        let scene = c.saved.as_ref().unwrap().profile.clone();
+        for (index, action) in [apply(), Action::ApplyScene(scene), Action::Resume]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 3 + 3 * index as u64;
+            let pid = fs::read_to_string(&pid_file).unwrap();
+            c.performance_knobs(target.map(str::to_owned), [(Knob::Xglow, 0.75)].into())
+                .unwrap();
+            let reply = ipc_job(&mut c, id, Action::Resume, target);
+            assert_eq!(reply["error"]["code"], crate::control::MIC, "{reply}");
+            assert!(
+                c.work(Job(id + 1, action, 0))
+                    .unwrap_err()
+                    .contains("microphone")
+            );
+            assert_eq!(fs::read_to_string(&pid_file).unwrap(), pid);
+            assert!(Path::new("/proc").join(&pid).exists());
+            c.work(Job(id + 2, Action::ConfirmMicrophone(id + 1), 0))
+                .unwrap();
+            assert!(!Path::new("/proc").join(&pid).exists());
+            assert_eq!(paperx_launch_settings(root), args);
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("paperx-mic-starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+    }
 }
 
 #[test]

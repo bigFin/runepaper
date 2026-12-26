@@ -25,6 +25,7 @@ mod lock_still;
 mod login;
 mod native;
 mod paperx;
+mod performance;
 mod pipes;
 mod playback_gate;
 mod preference_store;
@@ -395,6 +396,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pipes_renderer.is_some() || drop_renderer.is_some() || paperx_renderer.is_some();
     let video_renderer = renderer.clone();
     let mut owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    let (performance_plans, performance_rx) = std::sync::mpsc::channel();
+    let performance = settings::Performance::load(
+        &profile_dir,
+        performance_plans,
+        owned.performance_port.clone(),
+    );
     owned.wallpaper_feed = feed_dir.map(wire::WallpaperFeed::new);
     let wallpaper_topology = owned.topology.clone();
     owned.pipes_renderer = pipes_renderer.clone();
@@ -446,6 +453,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(papertoy_profile_store::DisplayTarget::Named),
         );
         let mut settings = Settings {
+            performance,
             favorites: favorites::Favorites::loading(),
             favorites_worker: Some(favorites_tx),
             scenes: scenes::Scenes::loading(),
@@ -884,6 +892,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let control_ui = app.handle();
+    let performance_worker = {
+        let stopping = stop.clone();
+        let status = app.handle();
+        let inputs = app.handle();
+        std::thread::Builder::new()
+            .name("runepaper-performance".into())
+            .spawn(move || {
+                performance::run(
+                    performance_rx,
+                    &stopping,
+                    |devices, message| {
+                        status.update(move |s, tx| {
+                            if !s.performance_notice(devices, message) {
+                                tx.live_only();
+                            }
+                        });
+                    },
+                    |generation, event, done| {
+                        inputs.update(move |s, tx| {
+                            if !s.performance_event(generation, event, done) {
+                                tx.live_only();
+                            }
+                        });
+                    },
+                );
+            })?
+    };
     let control_worker = control::start(&control_path, stop.clone(), move |request, reply| {
         control_ui.update(move |s, _| s.control(request, reply));
     })
@@ -894,6 +929,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok();
     let result = app.try_run().map_err(io::Error::other);
     stop.store(true, Ordering::Release);
+    performance_worker
+        .join()
+        .map_err(|_| "performance bridge panicked")?;
     if let Some(worker) = control_worker {
         let _ = worker.join();
     }

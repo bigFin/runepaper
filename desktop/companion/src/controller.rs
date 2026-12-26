@@ -21,7 +21,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
     mpsc::{Receiver, RecvTimeoutError},
 };
 use std::time::{Duration, Instant};
@@ -128,6 +128,7 @@ pub enum Action {
     ApplyDrop(ConfirmedProfile),
     ApplyPaperX(ConfirmedProfile),
     DropLive(Option<String>, crate::drop::LiveAction),
+    PerformanceKnobs(Option<String>, crate::performance::Knobs),
     Control(Box<Action>, Option<String>, crate::control::Reply),
     ApplyScene(WallpaperProfile),
     PlaylistNext(Box<Action>, bool),
@@ -519,6 +520,7 @@ pub struct Controller {
     pub pipes_renderer: Option<PathBuf>,
     pub drop_renderer: Option<PathBuf>,
     pub paperx_renderer: Option<PathBuf>,
+    pub performance_port: Arc<AtomicU16>,
     manual_screensaver: screensaver::Manual,
     saved: Option<SavedProfile>,
     restored: Option<RestoredDraft>,
@@ -654,6 +656,7 @@ impl Controller {
             pipes_renderer: None,
             drop_renderer: None,
             paperx_renderer: None,
+            performance_port: Default::default(),
             manual_screensaver: Default::default(),
             saved: None,
             restored: None,
@@ -753,6 +756,7 @@ impl Controller {
             renderer,
             applied: profile,
             generation,
+            performance: Default::default(),
         }));
     }
     fn meter_ticket(&self) -> Option<Ticket> {
@@ -1500,6 +1504,9 @@ impl Controller {
         }
         match action {
             Action::DropLive(..) => unreachable!("handled before wallpaper transactions"),
+            Action::PerformanceKnobs(..) => {
+                Err("Performance controls require the control policy.".into())
+            }
             Action::Control(..) => unreachable!("handled before wallpaper transactions"),
             #[cfg(test)]
             Action::Restore => self.restore(&self.playback_gate()?, id, false, true, emit),
@@ -1700,6 +1707,7 @@ impl Controller {
             Action::Pause | Action::DropLive(..) => {
                 self.work_reporting(Job(id, action, epoch), emit)
             }
+            Action::PerformanceKnobs(target, knobs) => self.performance_knobs(target, knobs),
             Action::Resume => {
                 let gate = self.playback_gate()?;
                 if self.recovery && self.defer_restore {
@@ -1778,6 +1786,58 @@ impl Controller {
             }
             _ => Err("Unsupported control action.".into()),
         }
+    }
+
+    fn performance_knobs(
+        &mut self,
+        target: Option<String>,
+        knobs: crate::performance::Knobs,
+    ) -> Result<String, String> {
+        use crate::performance::Knob;
+        let slot = match (&mut self.active, target) {
+            (ActiveSet::Shared(slot), None) => slot.as_mut(),
+            (ActiveSet::Independent(slots), Some(key)) => slots.get_mut(&key),
+            _ => None,
+        }
+        .ok_or("No running wallpaper for performance controls.")?;
+        let mut current = self.quiet.guard(&self.dir);
+        let mut guard = || {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            current()
+        };
+        if let OwnedRenderer::Drop(renderer) = &mut slot.renderer {
+            renderer
+                .performance_knobs(knobs, &mut guard)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let mut next = slot.performance_profile()?.clone();
+            for (knob, value) in knobs {
+                match (&mut next.engine, knob) {
+                    (store::Engine::PaperX { settings }, Knob::Xpulse) => {
+                        settings.beat_pulse = value
+                    }
+                    (store::Engine::PaperX { settings }, Knob::Xglow) => settings.beat_glow = value,
+                    (store::Engine::PaperX { settings }, Knob::Xvignette) => {
+                        settings.vignette = value
+                    }
+                    (store::Engine::Pipes { pulse, .. }, Knob::PipesPulse) => {
+                        *pulse =
+                            store::DropNumber::try_from(f64::from(value)).map_err(str::to_owned)?
+                    }
+                    (store::Engine::Pipes { speed, .. }, Knob::PipesSpeed) => {
+                        *speed = Some(
+                            store::DropNumber::try_from(f64::from(value)).map_err(str::to_owned)?,
+                        )
+                    }
+                    _ => return Err("No matching running engine for performance controls.".into()),
+                }
+            }
+            next.validate().map_err(str::to_owned)?;
+            slot.update_performance(next, guard)?;
+        }
+        Ok("Performance controls updated. Saved wallpaper is unchanged.".into())
     }
 
     fn install_bundle(
@@ -2062,11 +2122,18 @@ impl Controller {
         emit: &mut dyn FnMut(Report),
         quiet_exit: &mut Option<u64>,
     ) -> Result<String, String> {
-        if match &submission {
-            Submission::Request(c) | Submission::Retry(c) | Submission::Confirmed(c) => {
-                c.independent.is_some()
-            }
-        } {
+        let candidate = match &submission {
+            Submission::Request(c) | Submission::Retry(c) | Submission::Confirmed(c) => c,
+        };
+        let port = self.performance_port.load(Ordering::Acquire);
+        let conflict = candidate.independent.as_ref().map_or_else(
+            || port != 0 && candidate.profile.engine.beat_clock_port() == Some(port),
+            |change| crate::performance::port_conflicts(port, change.wallpaper()),
+        );
+        if conflict {
+            return Err(crate::performance::PORT_CONFLICT.into());
+        }
+        if candidate.independent.is_some() {
             return self.submit_independent(gate, id, submission, emit, quiet_exit);
         }
         // A gain change used to be shader-only: even an invalid shader left the
@@ -2653,8 +2720,8 @@ impl Controller {
         } else if let Some(settings) = drop_settings {
             // Validate arguments even for a pending microphone prompt. Actual
             // renderer startup still takes the separate consent flag below.
-            crate::drop::args(&c.profile, true).map_err(|e| e.to_string())?;
             let bin = self.drop_renderer.clone().ok_or(crate::drop::MISSING)?;
+            crate::drop::args_at(&bin, &c.profile, true).map_err(|e| e.to_string())?;
             if crate::drop::has_external_presets(settings) {
                 let stop = native_stop.insert(SaveStop::default());
                 self.check_drop_presets(settings, id, emit, stop, *quiet_exit)?;

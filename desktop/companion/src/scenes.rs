@@ -107,6 +107,10 @@ impl Scenes {
         self.scenes.iter()
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn get(&self, key: &str) -> Option<&Scene> {
         self.scenes.get(key)
     }

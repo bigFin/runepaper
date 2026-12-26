@@ -1957,6 +1957,12 @@ fn drop_starters_and_mashups_round_trip_in_v2_and_v3() {
             seed: 0,
             dir: Some("/missing custom presets".into()),
         },
+        DropPreset::MashupSlots {
+            motion: "01-motion.milk".into(),
+            overlays: "02-overlays.milk".into(),
+            warp: "03-warp.milk".into(),
+            comp: "04-comp.milk".into(),
+        },
     ] {
         let root = tempfile::tempdir().unwrap();
         let profile = ConfirmedProfile {
@@ -1998,6 +2004,40 @@ fn drop_starters_and_mashups_round_trip_in_v2_and_v3() {
         assert!(v3.is_v3());
         assert_eq!(v3.profile, independent);
     }
+}
+
+#[test]
+fn explicit_mashup_requires_four_literal_comma_free_basenames() {
+    let fields = ["motion", "overlays", "warp", "comp"];
+    for slot in fields {
+        for bad in [
+            "parent/a.milk",
+            "../a.milk",
+            "a,b.milk",
+            "absolute.MILK",
+            "a\\b.milk",
+            "",
+        ] {
+            let values = fields.map(|field| {
+                format!(
+                    "{field} = '{}'",
+                    if field == slot { bad } else { "valid.milk" }
+                )
+            });
+            let doc = format!(
+                "preset = {{ kind = 'mashup-slots', {} }}",
+                values.join(", ")
+            );
+            assert!(
+                toml::from_str::<DropSettings>(&doc)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{doc}"
+            );
+        }
+    }
+    assert!(toml::from_str::<DropSettings>("preset = { kind = 'mashup-slots', motion = 'm.milk', overlays = 'o.milk', warp = 'w.milk' }").is_err());
 }
 
 #[test]

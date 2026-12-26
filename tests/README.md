@@ -58,6 +58,22 @@ audio and uses tiles at the larger aspect ratios because the Test Beat CLI
 has a fixed framebuffer. Unmodified silent shaders are also exported into
 native-size ultrawide framebuffers.
 
+Run the Round 10 suite in a private network namespace because it exercises
+the default OSC and `PAPERBEAT/1` ports. Use the published PaperToy audio,
+PaperDrop and PaperPipes binaries and the built desktop package:
+
+```sh
+unshare -Urn bash -c 'ip link set lo up && exec "$@"' bash \
+  python3 tests/round10-package.py --package "$desktop" --renderer "$renderer" \
+  --drop "$paperdrop/bin/paperdrop" --pipes "$pipes/bin/paperpipes" \
+  --egl-vendor "$egl_vendor" --vulkan-icd "$vulkan_icd" --evidence "$new_evidence_dir"
+```
+
+Use `--only dna`, `--only auto`, or `--only mic` to replay one scenario with a
+fresh evidence directory. This suite uses synthetic OSC and clock traffic;
+RawMIDI's decoder and device checks are covered by the Rust tests, not by
+opening a physical MIDI controller.
+
 To verify optional runtime updates without contacting an update server or
 restarting a live tray, use a mock updater on the same private Sway fixture:
 

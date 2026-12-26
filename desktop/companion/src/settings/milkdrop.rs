@@ -23,6 +23,7 @@ enum PresetMode {
     File,
     Folder,
     Milk2,
+    Dna,
 }
 const PRESET_MODES: [PresetMode; 6] = [
     PresetMode::All,
@@ -55,6 +56,9 @@ pub(crate) struct DropDraft {
     starter: Option<String>,
     mashup_seed: rune::TextEdit,
     mashup_dir: rune::TextEdit,
+    dna: [String; 4],
+    dna_locks: [bool; 4],
+    dna_menu: Option<usize>,
     deck_b_mode: DeckBMode,
     deck_b: rune::TextEdit,
     deck_b_starter: Option<String>,
@@ -118,6 +122,7 @@ impl DropDraft {
         let mut starter = None;
         let mut mashup_seed = 0;
         let mut mashup_dir = None;
+        let mut dna = <[String; 4]>::default();
         let (mut milk2_override_blend, mut milk2_override_weight) = (false, false);
         let preset = match settings.preset {
             DropPreset::Bundled {} => PresetMode::All,
@@ -129,6 +134,15 @@ impl DropDraft {
                 mashup_seed = seed;
                 mashup_dir = dir;
                 PresetMode::Mashup
+            }
+            DropPreset::MashupSlots {
+                motion,
+                overlays,
+                warp,
+                comp,
+            } => {
+                dna = [motion, overlays, warp, comp];
+                PresetMode::Dna
             }
             DropPreset::File { path: file } => {
                 path = file;
@@ -161,6 +175,9 @@ impl DropDraft {
             starter,
             mashup_seed: rune::TextEdit::new(mashup_seed.to_string()),
             mashup_dir: rune::TextEdit::new(mashup_dir.unwrap_or_default()),
+            dna,
+            dna_locks: [false; 4],
+            dna_menu: None,
             deck_b_mode: if settings.deck_b_bundled.is_some() {
                 DeckBMode::Starter
             } else if settings.deck_b.is_some() {
@@ -297,12 +314,7 @@ impl DropDraft {
                         .clone()
                         .ok_or("Pick a starter preset for Deck A.")?,
                 },
-                PresetMode::Mashup => DropPreset::Mashup {
-                    seed: self
-                        .seed()
-                        .ok_or("Enter a whole mashup seed from 0 to 18446744073709551615.")?,
-                    dir: (!self.mashup_dir.text.is_empty()).then(|| self.mashup_dir.text.clone()),
-                },
+                PresetMode::Mashup | PresetMode::Dna => self.mashup_preset()?,
                 PresetMode::File => DropPreset::File { path: path() },
                 PresetMode::Milk2 => DropPreset::Milk2 {
                     path: path(),
@@ -359,6 +371,27 @@ impl DropDraft {
         };
         settings.validate()?;
         Ok(Engine::Drop { settings })
+    }
+
+    fn mashup_preset(&self) -> Result<DropPreset, &'static str> {
+        match self.preset {
+            PresetMode::Mashup => Ok(DropPreset::Mashup {
+                seed: self
+                    .seed()
+                    .ok_or("Enter a whole mashup seed from 0 to 18446744073709551615.")?,
+                dir: (!self.mashup_dir.text.is_empty()).then(|| self.mashup_dir.text.clone()),
+            }),
+            PresetMode::Dna if self.dna.iter().all(|name| !name.is_empty()) => {
+                let [motion, overlays, warp, comp] = self.dna.clone();
+                Ok(DropPreset::MashupSlots {
+                    motion,
+                    overlays,
+                    warp,
+                    comp,
+                })
+            }
+            _ => Err("Choose a bundled preset for each Mashup DNA slot."),
+        }
     }
 
     pub(crate) fn profile(&self) -> Result<ConfirmedProfile, String> {
@@ -422,7 +455,7 @@ pub(super) fn load_dropped(s: &mut Settings, path: PathBuf, milk2: bool) {
     edited(s, true);
 }
 
-pub(super) fn library(s: &Settings, k: &Kit) -> El {
+pub(super) fn library(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
     let d = &s.drop_draft;
     col()
         .min_w(0.)
@@ -430,7 +463,7 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
         .child(library_source(s, k))
         .child(native_sources(s, k))
         .child(scenes_bar(s, k))
-        .child(deck_a_card(s, k))
+        .child(deck_a_card(s, k, layer))
         .children((d.preset != PresetMode::Milk2).then(|| deck_b_card(s, k)))
         .child(
             section_card(k, "Audio reactivity")
@@ -489,7 +522,7 @@ pub(super) fn library(s: &Settings, k: &Kit) -> El {
         .children(d.profile().err().map(|message| caption(k, &message)))
 }
 
-fn deck_a_card(s: &Settings, k: &Kit) -> El {
+fn deck_a_card(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
     let d = &s.drop_draft;
     let selection = choices(
         k,
@@ -505,15 +538,21 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
         ],
         PRESET_MODES
             .iter()
-            .position(|mode| *mode == d.preset)
+            .position(|mode| {
+                *mode == d.preset || (*mode == PresetMode::Mashup && d.preset == PresetMode::Dna)
+            })
             .unwrap(),
         |s, i| {
             let d = &mut s.drop_draft;
             let next = PRESET_MODES[i];
+            if d.preset == PresetMode::Dna && next == PresetMode::Mashup {
+                return;
+            }
             if (d.preset == PresetMode::Milk2) != (next == PresetMode::Milk2) {
                 d.path = Default::default();
             }
             d.preset = next;
+            d.dna_menu = None;
             if next == PresetMode::Milk2 {
                 d.deck_b_mode = DeckBMode::Off;
                 d.milk2_override_blend = false;
@@ -530,6 +569,7 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
         PresetMode::All => None,
         PresetMode::Starter => Some(starters(s, k, false)),
         PresetMode::Mashup => Some(mashup_controls(s, k)),
+        PresetMode::Dna => Some(dna_controls(s, k, layer)),
         PresetMode::Milk2 => Some(milk2_file(s, k)),
         PresetMode::File | PresetMode::Folder => Some(field(
             k,
@@ -564,6 +604,129 @@ fn deck_a_card(s: &Settings, k: &Kit) -> El {
                     )
                     .child(caption(k, &s.milk2_export_notice).live_region(LiveRegion::Polite))
             }),
+        )
+}
+
+fn dna_names(starters: Option<&[crate::drop::Starter]>) -> impl Iterator<Item = &str> + Clone {
+    starters
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| !name.contains(','))
+}
+
+fn roll_dna(d: &mut DropDraft, names: &[&str], seed: u64) {
+    for (i, slot) in d.dna.iter_mut().enumerate() {
+        if d.dna_locks[i] {
+            continue;
+        }
+        let hash = blake3::hash(&[seed.to_le_bytes(), (i as u64).to_le_bytes()].concat());
+        let roll = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
+        let count = names.iter().filter(|name| **name != slot).count();
+        if count != 0 {
+            *slot = names
+                .iter()
+                .copied()
+                .filter(|name| *name != slot)
+                .nth((roll % count as u64) as usize)
+                .unwrap()
+                .into();
+        }
+    }
+}
+
+fn dna_controls(s: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
+    use rune_kit::{Select, SelectAppearance};
+    let d = &s.drop_draft;
+    let names: Vec<_> = dna_names(s.drop_starters.as_deref()).collect();
+    let mut panel = section_card(k, "Mashup DNA Mixer").child(caption(
+        k,
+        "Choose four bundled presets. Lock the parts you want to keep before rolling.",
+    ));
+    for (i, label) in ["Motion", "Overlays", "Warp", "Comp"]
+        .into_iter()
+        .enumerate()
+    {
+        panel = panel.child(
+            row()
+                .gap(space::S2)
+                .child(
+                    Select::new(&format!("drop-dna-{i}"), &names)
+                        .label(label)
+                        .placeholder(label)
+                        .current(
+                            Some(&d.dna[i])
+                                .filter(|name| !name.is_empty())
+                                .map(String::as_str),
+                        )
+                        .appearance(SelectAppearance::Field)
+                        .fill()
+                        .disabled(names.is_empty())
+                        .open(d.dna_menu == Some(i))
+                        .on_toggle(move |s: &mut Settings| {
+                            s.drop_draft.dna_menu = (s.drop_draft.dna_menu != Some(i)).then_some(i)
+                        })
+                        .on_close(|s: &mut Settings| s.drop_draft.dna_menu = None)
+                        .on_choose(move |s: &mut Settings, name, _| {
+                            s.drop_draft.dna[i] = name.into();
+                            s.drop_draft.dna_menu = None;
+                            edited(s, true);
+                        })
+                        .build(k, layer),
+                )
+                .child(
+                    crate::displays::choice(
+                        k,
+                        &format!("Lock {label}"),
+                        d.dna_locks[i],
+                        move |s: &mut Settings| {
+                            s.drop_draft.dna_locks[i] = !s.drop_draft.dna_locks[i];
+                        },
+                    )
+                    .key(format!("drop-dna-lock-{i}")),
+                ),
+        );
+    }
+    panel
+        .child(
+            row()
+                .gap(space::S2)
+                .flex_wrap()
+                .child(
+                    Button::new("Roll Unlocked")
+                        .disabled(names.is_empty() || d.dna_locks.iter().all(|&lock| lock))
+                        .on_press(|s: &mut Settings| {
+                            let names: Vec<_> = dna_names(s.drop_starters.as_deref()).collect();
+                            roll_dna(&mut s.drop_draft, &names, super::control::seed(None));
+                            edited(s, true);
+                        })
+                        .build(k)
+                        .key("drop-dna-roll")
+                        .press_on_return(),
+                )
+                .child(
+                    Button::new("Export .milk")
+                        .disabled(d.mashup_preset().is_err() || s.mashup_export_pending)
+                        .on_press(export_mashup)
+                        .build(k)
+                        .key("drop-export-mashup")
+                        .press_on_return(),
+                ),
+        )
+        .children(
+            (!s.mashup_export_notice.is_empty())
+                .then(|| caption(k, &s.mashup_export_notice).live_region(LiveRegion::Polite)),
+        )
+        .child(
+            Button::new("Use a Mashup Seed")
+                .on_press(|s: &mut Settings| {
+                    s.drop_draft.preset = PresetMode::Mashup;
+                    s.drop_draft.dna_menu = None;
+                    edited(s, true);
+                })
+                .build(k)
+                .key("drop-dna-use-seed")
+                .press_on_return(),
         )
 }
 
@@ -818,23 +981,39 @@ fn mashup_controls(s: &Settings, k: &Kit) -> El {
             |s| &mut s.drop_draft.mashup_dir,
             true,
         ))
+        .child(
+            Button::new("Mashup DNA Mixer")
+                .on_press(|s: &mut Settings| {
+                    let names = dna_names(s.drop_starters.as_deref());
+                    for (slot, name) in s.drop_draft.dna.iter_mut().zip(names.cycle()) {
+                        if slot.is_empty() {
+                            *slot = name.into();
+                        }
+                    }
+                    s.drop_draft.preset = PresetMode::Dna;
+                    edited(s, true);
+                })
+                .build(k)
+                .key("drop-dna-open")
+                .press_on_return(),
+        )
 }
 
 fn export_mashup(s: &mut Settings) {
-    let (Some(bin), Some(seed), Some(worker)) =
-        (s.drop_renderer.clone(), s.drop_draft.seed(), &s.validator)
-    else {
+    let (Some(bin), Ok(preset), Some(worker)) = (
+        s.drop_renderer.clone(),
+        s.drop_draft.mashup_preset(),
+        &s.validator,
+    ) else {
         return;
     };
-    if s.mashup_export_pending || s.drop_draft.preset != PresetMode::Mashup {
+    if s.mashup_export_pending {
         return;
     }
     let request = crate::drop::MashupExport {
         bin,
-        seed,
+        preset,
         profile: s.profile_dir.clone(),
-        source: (!s.drop_draft.mashup_dir.text.is_empty())
-            .then(|| s.drop_draft.mashup_dir.text.clone()),
         deadline: Instant::now() + Duration::from_secs(5),
     };
     s.mashup_export_pending = worker.try_send(Request::ExportMashup(request)).is_ok();
@@ -1389,6 +1568,12 @@ mod tests {
                 seed: u64::MAX,
                 dir: None,
             },
+            DropPreset::MashupSlots {
+                motion: "a.milk".into(),
+                overlays: "b.milk".into(),
+                warp: "c.milk".into(),
+                comp: "d.milk".into(),
+            },
             DropPreset::Mashup {
                 seed: 0,
                 dir: Some("/custom milk presets".into()),
@@ -1430,6 +1615,27 @@ mod tests {
             "Everforest Pulse"
         );
         assert_eq!(starter_label("10-aurora-warp.milk"), "Aurora Warp");
+    }
+
+    #[test]
+    fn dna_roll_never_changes_locked_slots_and_keeps_draft_and_preview_in_sync() {
+        let mut draft = DropDraft::default();
+        draft.preset = PresetMode::Dna;
+        let names = ["a.milk", "b.milk", "c.milk", "d.milk"];
+        draft.dna = names.map(str::to_owned);
+        draft.dna_locks = [true, false, true, false];
+        roll_dna(&mut draft, &names, 42);
+        for (i, rolled) in draft.dna.iter().enumerate() {
+            assert_eq!(rolled == names[i], draft.dna_locks[i]);
+            assert!(names.contains(&rolled.as_str()));
+        }
+        assert_eq!(draft.engine(true).unwrap(), draft.profile().unwrap().engine);
+        assert_eq!(
+            DropDraft::from_profile(draft.profile().unwrap())
+                .unwrap()
+                .dna,
+            draft.dna
+        );
     }
 
     #[test]

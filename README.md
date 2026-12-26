@@ -30,7 +30,9 @@ nix run github:bigFin/runepaper \
   --extra-trusted-public-keys bigfin-runepaper.cachix.org-1:Uv1aUJbYUzpOKX6o2QJuuB8AVGPkyi2iUK0FpK14Qk0=
 ```
 
-See [Nix binary cache setup](docs/nix-cache.md) for CI publishing details.
+See the [installation guide](docs/INSTALL.md) for optional engines, native
+tarballs, and distro dependencies. See [Nix binary cache setup](docs/nix-cache.md)
+for CI publishing details.
 
 ## What it does
 
@@ -153,6 +155,9 @@ would require microphone consent, the command exits nonzero and prints
 The private socket is `$XDG_RUNTIME_DIR/runepaper/control.sock`, accepts only
 your Linux user, and handles no commands outside the list in `runepaper-ctl
 --help`. `--socket PATH` overrides the client path for isolated testing.
+
+See the [Niri, Waybar, and Quickshell kit](docs/niri-quickshell.md) for desktop
+bindings and the opt-in OSC, RawMIDI, and Auto-Scene controls.
 
 ## Optional 3D Pipes wallpapers
 

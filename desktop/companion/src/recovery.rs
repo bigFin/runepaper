@@ -316,7 +316,7 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             } = settings;
             h.update(&[2]);
             match preset {
-                DropPreset::Bundled {} => {
+                DropPreset::Bundled {} | DropPreset::MashupSlots { .. } => {
                     h.update(&[0]);
                 }
                 DropPreset::File { path } => {
@@ -596,6 +596,12 @@ fn identity(revision: i64, profile: &ConfirmedProfile) -> blake3::Hash {
             h.update(b"drop speed\0");
             h.update(&settings.speed.to_le_bytes());
         }
+        if let Some(slots) = settings.preset.mashup_slots() {
+            h.update(b"drop mashup slots\0");
+            for name in slots {
+                text(&mut h, name);
+            }
+        }
     }
     h.finalize()
 }
@@ -872,6 +878,35 @@ mod tests {
             settings.deck_b_bundled = deck_b_bundled.map(str::to_owned);
             profile.validate().unwrap();
             assert_eq!(identity(7, &profile).to_string(), golden);
+        }
+    }
+
+    #[test]
+    fn mashup_dna_identity_is_ordered_and_includes_all_four_slots() {
+        let make = |slots: [&str; 4]| {
+            let mut profile = crate::drop::fixture();
+            let Engine::Drop { settings } = &mut profile.engine else {
+                unreachable!()
+            };
+            let [motion, overlays, warp, comp] = slots.map(str::to_owned);
+            settings.preset = store::DropPreset::MashupSlots {
+                motion,
+                overlays,
+                warp,
+                comp,
+            };
+            identity(7, &profile)
+        };
+        let slots = ["motion.milk", "overlays.milk", "warp.milk", "comp.milk"];
+        let hash = make(slots);
+        assert_ne!(hash, identity(7, &crate::drop::fixture()));
+        for i in 0..4 {
+            let mut edited = slots;
+            edited[i] = "other.milk";
+            assert_ne!(hash, make(edited));
+            let mut swapped = slots;
+            swapped.swap(i, (i + 1) % 4);
+            assert_ne!(hash, make(swapped));
         }
     }
 
